@@ -36,7 +36,13 @@ because they appear in the completion summary):
 | `TERMINATED` | 0 | the coordinator cancelled the watcher (SIGINT/SIGTERM) |
 | `ERROR` | 2 | the watcher cannot do its job: transport down on 3 consecutive polls, a worktree unreadable on 3 consecutive polls, malformed configuration, lock trouble |
 
-Lifecycle and rules:
+macOS portability facts (verified on a macOS host): `flock` does not exist there -
+run the template WITHOUT `WATCHER_LOCK` (its optional single-instance guard is
+Linux-only); and `stat -c %Y` is GNU syntax that fails on BSD stat, so
+`SILENCE_NUDGE` detection errors out - pass `-` as the session-JSONL field and
+cover liveness with NEW_COMMIT/WORKER_EXIT plus `SLICE_TIMEOUT` check-ins
+instead of editing the shipped script. Silence coverage is then lost on that
+host - disclose that honestly rather than claiming it.
 
 1. **Pin fresh identities at spawn.** Discover worker terminals via
    `orca-ide terminal list --json` (exact handle AND incarnationId AND worktreePath
@@ -83,8 +89,17 @@ Guardrails:
   (<=1024 bytes), progress logs go to stderr.
 - One watcher instance per campaign slice (the template's optional lock file exits
   `ERROR` instead of double-nudging when a second instance starts).
+- After a coordinator-host or Orca app restart, a watcher `ERROR` (exit 2, "terminal
+  list failed ... transport down") is the EXPECTED outcome and is NOT worker evidence:
+  the agent TUI may have survived with the SAME handle and incarnationId. On such an
+  exit, re-run `terminal list --json`, re-verify handle + incarnation + worktree +
+  agentIdentity plus session-JSONL growth, and respawn the watcher with the same
+  verified handles - never diagnose worker death or restart the worker from a
+  transport error alone.
 - Use the shipped template as-is during execution; improving it mid-campaign is a
-  separate maintenance task (SKILL.md section 9).
+  separate maintenance task (SKILL.md section 9). A portability fix that makes the
+  template runnable on the host OS at all (Linux-only commands on macOS) is setup
+  repair, not an improvement - apply it and say so.
 
 ## Option B - the native session heartbeat (verified against installed Hermes source)
 

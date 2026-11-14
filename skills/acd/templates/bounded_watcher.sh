@@ -56,8 +56,9 @@
 #                           if mid-silence wakeups matter for the campaign.
 #   WATCHER_SILENCE_SECONDS session-JSONL quiet threshold (1500 = 25m)
 #   WATCHER_NUDGE_TEXT      the single bounded status nudge text (default below)
-#   WATCHER_LOCK            optional lock file; a second watcher instance with
-#                           the same lock exits ERROR instead of double-nudging
+#   WATCHER_LOCK            optional lock (atomic mkdir lock, portable across
+#                           Linux/macOS); a second watcher instance with the
+#                           same lock exits ERROR instead of double-nudging
 #   ORCA_CLI_COMMAND        Orca executable (default "orca-ide"; inside Orca
 #                           terminals "orca", dev checkouts "orca-dev")
 #
@@ -106,16 +107,15 @@ finish() {
 
 trap 'finish TERMINATED "watcher" "received SIGINT/SIGTERM; coordinator cancelled the slice"' INT TERM
 
-# Single-instance guard (optional). flock is util-linux; POSIX-only like the
-# observer's own lock.
+# Single-instance guard (optional): atomic mkdir lock, portable across Linux
+# and macOS (flock is util-linux and absent on stock macOS). A stale lock dir
+# from a SIGKILLed watcher must be removed by hand before the next spawn.
 if [[ -n "$LOCK" ]]; then
-  if ! : > "$LOCK" 2>/dev/null; then
-    finish ERROR "watcher" "lock file unusable: $LOCK"
-  fi
-  exec 9>"$LOCK"
-  if ! flock -n 9; then
+  LOCKDIR="${LOCK}.d"
+  if ! mkdir "$LOCKDIR" 2>/dev/null; then
     finish ERROR "watcher" "another watcher instance already holds $LOCK"
   fi
+  trap 'rm -rf "$LOCKDIR" 2>/dev/null' EXIT
 fi
 
 # Parse WATCHER_WATCHED into parallel arrays: WTS / LOGS / HANDLES.
@@ -141,7 +141,7 @@ for h in "${HANDLES[@]}"; do
   [[ "$h" != "-" ]] && HAVE_HANDLES=1
 done
 
-declare -A WT_BASELINE=() WT_FAILS=() LOG_FAILS=()
+declare -a WT_BASELINE=() WT_FAILS=() LOG_FAILS=()  # indexed, NOT -A: stock macOS bash 3.2 has no associative arrays
 TRANSPORT_FAILS=0
 
 # A pinned terminal handle that vanished from the fresh listing means the
@@ -197,7 +197,7 @@ check_silence() {
   for idx in "${!LOGS[@]}"; do
     logpath="${LOGS[$idx]}"
     [[ "$logpath" == "-" ]] && continue
-    if ! mtime="$(stat -c %Y "$logpath" 2>/dev/null)"; then
+    if ! mtime="$(stat -c %Y "$logpath" 2>/dev/null || stat -f %m "$logpath" 2>/dev/null)"; then
       LOG_FAILS[$idx]=$(( ${LOG_FAILS[$idx]:-0} + 1 ))
       log "session jsonl unreadable: $logpath (fail ${LOG_FAILS[$idx]}/$MAX_FAILS)"
       if (( LOG_FAILS[$idx] >= MAX_FAILS )); then

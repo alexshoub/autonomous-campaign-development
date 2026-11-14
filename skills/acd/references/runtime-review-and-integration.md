@@ -69,6 +69,25 @@ Reviewer rules:
   variants), and regressions introduced by the fix.
 - Scope stays fixed: out-of-scope systemic findings are reported to the coordinator for
   scheduling as follow-up work; the reviewer does not roam, fix, or expand the task.
+- PASS-triage: a PASS verdict does not force immediate integration. If a finding (any
+  severity) touches the task's CORE security or acceptance criterion, dispatch a scoped
+  fix round before the squash and re-review the repair - a PASS is judged on expected
+  inputs and can coexist with the security contract broken on malformed/unexpected ones
+  (for example a privacy allowlist that holds for well-formed updates but leaks content
+  to logs for malformed ones). The reviewer's explicit "fix next round" recommendation
+  is binding triage input, not optional color.
+- Coordinator Addendum pattern: when reviewers route small mechanical completions to the coordinator (a one-line wiring the task's allowlist excluded, a missed lint line, a missing retention call), do NOT spawn a new task and do NOT edit source yourself - collect them into a 'COORDINATOR ADDENDUM' section of the next fitting task's brief (the repo-wide final task is the natural holder), each with the reviewer's exact recipe, a test, and a disclosure requirement. Record every post-hoc scope approval in campaign state (`post_hoc_scope_approvals`) and restate it in the relevant review brief so the reviewer judges the disclosed deviation instead of filing it as a violation. Reserve user escalation for contract decisions with behavioral alternatives; a mechanical completion of an already-approved acceptance criterion needs only a recorded decision.
+- Frozen-task-file defects: when the frozen task file itself is wrong or self-contradictory (names a
+  nonexistent symbol/command, wrong URL, or a shared contract / acceptance criterion that
+  can only be implemented in a file the task's own scope allowlist excludes), do NOT let
+  the executor improvise and do NOT edit the frozen file (re-hashing it would invalidate
+  consent). A factual mismatch is resolved by the executor's SEMANTIC equivalent plus an
+  explicit report disclosure; a contract-vs-allowlist contradiction is a CONTRACT
+  decision for the user - present both options with their user-facing consequences,
+  record the decision in campaign state, deliver it to the executor as the authoritative
+  answer, and name the approved extension (with its constraints) in the review brief so
+  the reviewer judges the disclosed deviation instead of filing it as a violation. The
+  correction lands in the report or a follow-up plan revision, never silently.
 - Exactly one active review per candidate; dispatch it exactly once (dedupe by commit).
 - Freeze the writer before review: the verdict binds to the exact commit/tree/build; any
   new commit invalidates it and requires a fresh review.
@@ -114,15 +133,54 @@ evidence pointers.
   prospective candidate first.
 - Integration conflicts and fixes are delegated to an OMP agent (coordinator never edits
   source), followed by runtime retest and independent review of the integrated candidate.
+- A conflicted SQUASH merge has NO MERGE_HEAD: `git merge --abort` fails with "no merge to
+  abort" - restore the tip with `git reset --hard HEAD` (the first squash of the pair, if
+  already committed, survives; only the conflicted staging is discarded). Route the
+  resolution to the OWNING executor: steer it to `git merge <campaign-branch>` INSIDE its
+  own task worktree, resolve the conflict preserving EVERY side's contract (name each
+  contract explicitly in the steer), run the full suite green, commit the merge - then
+  the coordinator re-squashes the resolved branch. One writer who owns both sides of the
+  conflict beats a coordinator hand-resolve or a fresh agent that must reverse-engineer
+  two intents.
+- When two tasks legitimately touch the same shared file (approved extensions, shared
+  contracts), expect the conflict at the SECOND integration: check the already-integrated
+  diff for overlap with the incoming task's files before squashing, and budget the
+  resolution round instead of discovering it mid-merge.
 - After the squash: run a post-merge runtime smoke on the ACTUAL campaign tree before
   releasing dependent tasks. A failed smoke blocks all dependent work; fix through an OMP
   agent, then repeat testing/review. Never silently reset published or durable history.
+- A post-integration FIX to an already-squashed task lands as ONE commit on the task
+  branch; integrate it with a single-commit diff instead of re-squashing the whole
+  branch: `git -C <task-worktree> diff <fix>~1 <fix> | git apply --3way` in the campaign
+  tree, then commit. A branch that carries its own merge commits (e.g. a prior conflict
+  resolution) re-squashes its ENTIRE history against a campaign tip that already contains
+  most of it - guaranteed content conflicts in files the fix never touched.
+- A post-merge smoke can fail on TEST ISOLATION, not product code: a polluter test that
+  writes CWD-relative files (e.g. a default `data/evidence.db`) is invisible in its own
+  worktree and only trips a guard test another task added - and guard ordering is
+  alphabetical, so an m-named guard may skip before an s-named polluter even runs.
+  Diagnose by per-file bisect (delete the artifact, run each test file, check which
+  recreates it), verify the LIVE production database is byte-untouched before treating
+  it as an integration failure, route the hermeticity fix to the polluter's owning
+  executor, and record any remaining order-masked polluter as a named hygiene-task item
+  so the final repo-wide pass kills the class.
 
 ## End of campaign
 
 1. Every task TODO done; every required runtime scenario exercised.
 2. Full campaign acceptance plus seams runtime test at the EXACT campaign tip, then
-   independent final review at that same tip.
+   independent final review at that same tip. The final review brief is a DIFFERENT
+   artifact from a per-task review brief - design it campaign-wide: (1) walk EVERY
+   finding ID of the source audit against the whole campaign diff (in-scope -> closed
+   and verified; out-of-scope -> Non-goal untouched), do not trust the 13 per-task
+   verdicts to cover the union; (2) a seams checklist of cross-task interactions on the
+   tip (each shared contract composed with its neighbors); (3) sample-read the risky
+   hunks of the union diff yourself-ranked files (main/store/correlate/bot) instead of
+   delegating to per-task verdicts; (4) require a residual-risk statement that names
+   every carryover finding and confirms it is recorded in campaign state, not lost;
+   (5) the verdict line means MERGEABLE at this exact tip. Bind all commands to the
+   tip SHA and a fresh basetemp, including the repo-wide lint pass and the live-diagnose
+   scenario.
 3. If the original target moved since the start: integrate the latest target into the
    campaign through the same fix/test/review rules and re-run final runtime verification.
    Never clobber the target or assume old acceptance still applies.
@@ -130,12 +188,71 @@ evidence pointers.
    coordinator only). Default final merge is `--no-ff` to retain task squash commits and
    mark the campaign boundary - this choice was recorded in the plan approval.
 5. Post-final-merge runtime smoke ON the target.
-6. Archive receipts and evidence outside every disposable worktree; stop scoped test
+6. LIVE DATA MIGRATION (data-heavy campaigns): if the campaign shipped schema migrations, the live production database is migrated by the COORDINATOR after the campaign merge, with the migration chain's own discipline - never by committed code paths and never by an executor. Runbook: (1) run the backup step FIRST and verify the backup is a real PRE-migration snapshot (open read-only: legacy schema still present, original row counts, integrity ok) - a backup taken after the first migration is not a restore point; (2) apply the migration chain in order on the live DB; (3) verify: idempotency rerun is a no-op, PRAGMA integrity_check ok, row-count deltas match the reviewed migration's counters, poisoned/target rows actually gone; (4) record backup path + results in campaign state and the user report. ORDERING RULE: migrations must land BEFORE the first production run of the new code (reviewers will flag the deploy-window OperationalError class otherwise) - since merge-to-target is not deployment, the safe sequence is merge -> migrate live -> operator restarts production.
+6b. PRODUCTION-CHECKOUT DISCIPLINE (the merged-to checkout IS the production
+    deployment directory - a service/launchd job runs the runtime from it):
+    - After the live in-place migration, re-run the FULL suite, not just the
+      migration tests: guard tests encode environment assumptions ("live DB is
+      unmigrated"), and the migration invalidates the premise silently AFTER the
+      smoke snapshot was green. Update such guards to accept the known production
+      schema version (skip with a disclosure naming the version) and still FAIL on
+      unexpected state - never delete the guard, its test-leak purpose stands.
+    - A production restart loads the code existing AT restart time. Every source
+      edit after the last restart leaves production stale: once the final code
+      state is reached, restart the service once more and verify the NEW PID and
+      start time before claiming production runs the fix.
+7. Archive receipts and evidence outside every disposable worktree; stop scoped test
    resources; remove the campaign worktree only after the smoke passes.
-7. Write `{prefix}_REPORT.md`. The campaign is done only when ALL stage TODOs are done.
-8. Push/publication/deployment remain disabled unless separately approved. Merge is not
+8. Write `{prefix}_REPORT.md`. The campaign is done only when ALL stage TODOs are done.
+9. Push/publication/deployment remain disabled unless separately approved. Merge is not
    user delivery: if packaged/installable delivery was requested, runtime acceptance
    includes it.
+
+## Post-campaign follow-up routing (carryover findings)
+
+When the user asks to close a residual-risk finding from the report, recommend the
+route by COHESION, not size: one defect class = one rule applied across N files (a
+contract inversion like "total failure must raise, never collapse into []") is ONE
+task - fix it directly in the target checkout with the full gates (full suite,
+repo lint, injection/scenario tests), rewriting the tests that pin the OLD contract
+to expect the new one, and offer an independent review afterwards. A batch of
+INDEPENDENT tasks with dependencies or shared-contract negotiation is a campaign.
+Never spin planning machinery for a single class, and never hand-wave a multi-task
+batch as a "quick fix".
+
+### Off-campaign independent review (uncommitted hotfix in the target checkout)
+
+When that route ends with "offer an independent review afterwards", commission it
+WITHOUT campaign machinery - no worktrees, no DAG, no state files. What is skipped is
+the machinery, never the reviewer discipline: the independent-review contract above
+(unbiased packet, read-only, explicit complete verdict) applies unchanged.
+
+- Brief: `plans/<slug>/review_brief_r<N>.md` under the repo's ignored plans area.
+  Anatomy: the author's claims listed AS CLAIMS with an explicit "the author's numbers
+  are not authoritative - recount and rerun"; HARD LIMITS (no edits/commits, no live
+  Telegram/SMTP/LLM, and NAME any production process that runs from the same checkout
+  so a read-only reviewer skips live fetches instead of flagging or running them);
+  self-run verification commands with a fresh basetemp and a hermeticity check (delete
+  the known repo-relative artifact, run, assert it did not reappear); the deliverable
+  path with EXACTLY one final `VERDICT: PASS|FAIL` line.
+- Dispatch: verify the named reviewer mechanism actually resolves in the runtime
+  before trusting its label - a profile name carried over from a previous campaign may
+  not exist; substitute honestly (keep the resolved model ID, record the
+  substitution). For a single review the user explicitly requested, a headless
+  `omp --model <resolved> -p "<brief pointer>"` run in a background terminal with
+  completion notification is acceptable - disclose it, log stdout to a tmp file, and
+  archive the deliverable to the evidence path the moment it lands (it exists only in
+  the transcript until written to disk).
+- Reconcile the author's report yourself WHILE the reviewer runs - do not wait for the
+  verdict to check claims: count tests via `pytest --collect-only -q`, rerun the full
+  suite/lint/scenario gate, and reconcile itemized lists against their stated totals
+  (an itemization summing to a different number than the headline claim is a REPORT
+  error - flag it separately from code correctness, and feed the reviewer the raw
+  claims, not your corrections, so its check stays independent).
+- Verify a "production was restarted on the fixed code" claim by comparing process
+  start time against source mtimes: `ps -o lstart -p <pid>` must postdate the newest
+  mtime in the source tree the process imports - a restart before the last edit leaves
+  production stale.
 
 ## Cleanup
 

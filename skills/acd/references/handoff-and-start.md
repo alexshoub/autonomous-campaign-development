@@ -55,6 +55,14 @@ invalidate the plan approval), and the manifest itself (no recursive self-hash).
 manifest is written once by the planning session and is immutable afterwards; its own
 SHA-256 is recorded in STATE (`plan_manifest.sha256`) and again in the start record.
 
+Distinguish bookkeeping gaps from consent drift at START. Drift means a frozen file's
+recomputed hash DIFFERS from the manifest; a merely ABSENT STATE field (for example a
+planning session that forgot `plan_manifest.sha256`) leaves consent intact: recompute all
+frozen hashes against the manifest - if every one matches, record the manifest hash in the
+start record, flag the omission in `start.startup_checks.gaps`, and proceed. Never
+reconstruct a "matching" hash from edited files, and never pause the campaign over an
+absent bookkeeping field the frozen payload itself does not require.
+
 ## START (first execution start)
 
 Execution begins only in a DISTINCT, NEW, CLEAN coordinator session when the user
@@ -62,7 +70,12 @@ explicitly says START (the exact prompt from the HANDOFF; a paraphrase naming th
 campaign and manifest is acceptable). File presence alone is never authorization. On
 START, in order:
 
-1. Record this session's runtime identity (`sessions.execution.identity`).
+1. Record this session's runtime identity (`sessions.execution.identity`). Where the
+   runtime issues no session ID, record a CONSTRUCTED identity (timestamp + cwd + a
+   host/process anchor such as the terminal launch id) and carry a fresh_context note
+   stating what attests freshness: the operator's exact pasted START prompt plus a
+   transcript containing no planning history. Do not claim a system-issued session id
+   you do not have - say what the identity is and what attests it.
 2. Recompute every file hash in the manifest and the manifest's own hash; both must
    match STATE. Any mismatch means the approved plan changed: consent is invalidated -
    stop and reconcile with the user (re-approve or restore the frozen files). Never
