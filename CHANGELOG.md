@@ -1,10 +1,10 @@
 # Changelog
 
-## 1.7.0 — 2026-11-14 (local merge line)
+## 1.7.1 — 2026-11-16 (local merge line)
 
-Merge of upstream 1.6.0 (reuse-first planning) into the local divergence line
-(previously 1.6.15, based on upstream 1.5.0). Upstream reuse-first/OSS-evaluation
-content is fully retained; local campaign lessons remain intact.
+Merge of upstream 1.7.0 (OCR exclusive code-review engine) into the local
+divergence line (v1.7.0-local, 2026-11-14). Upstream OCR content is fully
+retained (see the 1.7.0 entry below); local campaign lessons remain intact.
 
 Local additions carried in this line (accumulated since the 1.5.0 base):
 
@@ -18,6 +18,49 @@ Local additions carried in this line (accumulated since the 1.5.0 base):
 - references/coordinator-heartbeat.md, handoff-and-start.md,
   hermes-orca-omp.md, runtime-review-and-integration.md,
   validation-tabletop.md and planning templates: local edits.
+
+## 1.7.0-local — 2026-11-14
+
+Previous local merge: upstream 1.6.0 (reuse-first planning) into the local
+line (previously 1.6.15, based on upstream 1.5.0); see the lists above — the
+local-additions inventory is shared between both local merge points.
+
+## 1.7.0 — 2026-11-15
+
+Focus: OCR code-review engine. When alibaba/open-code-review (`ocr` CLI) is installed
+and working, ALL campaign code review runs exclusively through OCR instead of
+inquisitor-style reviewer sessions; the reviewer model from the questionnaire becomes
+OCR's model. Planning critique and runtime testing are unchanged.
+
+### Added
+
+- Section-0 code-review engine gate at planning start: detect OCR (PATH plus npm global
+  bin dirs under sandboxed PATHs), offer installation once if absent
+  (`npm install -g @alibaba-group/open-code-review`), verify `ocr llm test`, and record
+  `review_engine` (`ocr` | `session`) in HANDOFF and STATE.
+- `references/ocr-review.md`: full OCR protocol — commit-mode per-task review
+  (`--effort low`, JSON output, `--background-file` packet, `--preview` coverage check,
+  `--max-tokens-budget` guard), range-mode final review (`--effort medium`),
+  coordinator-derived verdicts (critical/high/medium block; low never blocks;
+  partial/failed/budget/skipped runs are never verdicts; positioning-failed findings
+  stay valid), `--resume` crash recovery, secrets via `api_key_cmd` (no keys in config
+  or shell args), and token-economy rationale. `ocr scan` and delegation mode are
+  explicitly excluded; OCR is an MCP client, not a server — the CLI is the integration
+  surface.
+- STATE template: `models.review_engine`, `models.ocr` (binary/version/provider), and
+  per-task `review.engine`/`ocr_session_id`/`ocr_output` evidence fields (schema_version
+  unchanged). HANDOFF/PLAN/TODO templates record the engine decision and gate.
+- Tabletop scenarios 51-56 (engine selection, install offer, not-a-verdict states,
+  blocking severities, positioning failures, no-fallback rule) and static OCR checks;
+  new `tests/test_ocr_review_contract.py`.
+
+### Changed
+
+- Exclusive-engine rule: with OCR recorded, no inquisitor code-review sessions are
+  commissioned and OCR failures are remediated or escalated — never silently swapped
+  for another engine. Reviewer dispatch, START capability checks, crash-window review
+  recovery, and the review contract all route through the engine gate.
+- SKILL.md version bumped to 1.7.0; README requirements/contents updated.
 
 ## 1.6.0 — 2026-11-13
 
