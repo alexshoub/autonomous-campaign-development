@@ -1071,23 +1071,20 @@ Endgame and cleanup contract:
   is present, relaunch through the shipped wrapper script
   ([scripts/omp_cleanwrap.sh](scripts/omp_cleanwrap.sh)) that strips `--extension <path>`
   from its args and `exec`s omp with clean flags — a bare retry of the same command
-  reproduces the hang. Kill any pre-existing orphan omp holding stale serena/codegraph
-  children first. With the extension stripped the TUI renders a near-empty alt-screen
-  (no splash art): composer readiness is proven by the serena log's "MCP server lifetime
-  setup complete" + ListTools lines (the logs live at `~/.serena/logs/<date>/mcp_*.txt`,
-  one file per spawned MCP process — the worktree's own `.serena/` holds only project
-  config and NEVER carries logs, so globbing it for logs makes readiness read as a
-  permanent hang), NOT by visible banner/banner-gone text - the banner
+  reproduces the hang. Kill any pre-existing orphan omp first. With the extension
+  stripped the TUI renders a near-empty alt-screen
+  (no splash art): screen text proves nothing either way - the connect
   line can persist in scrollback of a HEALTHY ready session (composer status line below
-  it) and can be absent on a hung one; screen text proves nothing either way. The
+  it) and can be absent on a hung one.
   The reliable acceptance check after `terminal send --enter` is session-JSONL growth within
     ~60s: a prompt fired into a not-ready composer is SWALLOWED (lost, not queued), so
     silence after a send carries no duplicate-execution risk - verify by JSONL, and on
-    silence just re-send after the readiness evidence (serena log) is green. A boot can
-    REUSE already-running serena MCP daemons and write NO new log file for this dispatch -
-    a zero-fresh-serena-log result is not a failed boot; JSONL growth after the send is
-    the definitive acceptance evidence, so never re-dispatch on the missing-log signal
-    alone (the duplicate writer it creates is worse than an unconfirmed readiness line).
+    silence just re-send. JSONL growth after the send is
+    the definitive acceptance evidence. (History 18.11.2026: serena/codegraph MCP servers
+    removed from `~/.omp/agent/mcp.json`, so the old serena-log readiness proof
+    ("MCP server lifetime setup complete" in `~/.serena/logs/<date>/mcp_*.txt`) no longer
+    exists; boots could also REUSE already-running serena daemons and write no new log -
+    a zero-fresh-log result was never a failed boot, JSONL growth always was the real test.)
 - Poll readiness in SHORT passes: an agent-tool code cell has a hard ~5-minute cap that
   kills the interpreter AND its persisted state, so a `time.sleep` wait-for-composer loop
   inside one call loses everything it accumulated - check once per call (or run the sleep

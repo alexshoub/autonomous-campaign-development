@@ -13,7 +13,7 @@
 #
 # Requires omp on PATH (resolve the absolute binary if it is not). With the
 # extension stripped the TUI renders a near-empty alt-screen - that is expected;
-# prove readiness via serena logs + session-JSONL growth, never by screen text.
+# prove readiness via session-JSONL growth, never by screen text.
 
 OMP_BIN="$(command -v omp || echo /Users/alexshoub/.local/bin/omp)"
 args=()
