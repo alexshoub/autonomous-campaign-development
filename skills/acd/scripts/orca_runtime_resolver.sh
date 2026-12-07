@@ -53,7 +53,11 @@ while IFS= read -r dir; do
   [ -f "$dir/orca-runtime.json" ] || continue
   rid="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("runtimeId",""))' "$dir/orca-runtime.json" 2>/dev/null)"
   rpid="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("pid",""))' "$dir/orca-runtime.json" 2>/dev/null)"
-  if [ "$rid" = "$RUNTIME_ID" ] && [ -n "$rpid" ] && kill -0 "$rpid" 2>/dev/null; then
+  if [ "$rid" = "$RUNTIME_ID" ] && [ -n "$rpid" ] && kill -0 "$rpid" 2>/dev/null \
+    && ps -ww -p "$rpid" -o command= 2>/dev/null | grep -q 'Orca\.app'; then
+    # kill -0 only proves SOME process owns the pid: a recycled pid on a stale
+    # orca-runtime.json must not shadow live instances — the pid's command line
+    # must actually look like the Orca app (desktop binary or a helper).
     MATCH="$dir"; RUNTIME_PID="$rpid"; break
   fi
 done < "$CANDIDATES"
@@ -82,5 +86,7 @@ esc_squoted() {  # esc_squoted <value> -> value safe inside '...'
   printf "ORCA_CLI_PATH='%s'\n" "$(esc_squoted "$CLI")"
   printf "ORCA_PROFILE_DIR='%s'\n" "$(esc_squoted "$MATCH")"
   printf "ORCA_RUNTIME_PID='%s'\n" "$(esc_squoted "$RUNTIME_PID")"
-} > "$OUT"
+} > "${OUT}.tmp.$$" \
+  && mv -f "${OUT}.tmp.$$" "$OUT" \
+  || { rm -f "${OUT}.tmp.$$" 2>/dev/null; echo "ERROR: cannot write env file $OUT — aborting so a STALE env file is never consumed" >&2; exit 2; }
 echo "resolved: profile=$MATCH pid=$RUNTIME_PID" >&2

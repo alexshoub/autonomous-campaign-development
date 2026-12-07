@@ -21,14 +21,20 @@ BIN="$ROOT/bin"; mkdir -p "$BIN"
 
 # live pid for every fixture's orca-runtime.json (the controller kill -0 checks it).
 # stdout/stdin detached: a background job holding the suite's stdout would stall pipes.
+# STUB_OWNER_PID: a NON-Orca process owned by the suite (the M-F recycled-pid case).
 SLEEP_PID=""
+STUB_OWNER_PID=""
 ensure_live_pid() {
   if [ -z "$SLEEP_PID" ] || ! kill -0 "$SLEEP_PID" 2>/dev/null; then
     sleep 3600 </dev/null >/dev/null 2>&1 & SLEEP_PID=$!
   fi
+  if [ -z "$STUB_OWNER_PID" ] || ! kill -0 "$STUB_OWNER_PID" 2>/dev/null; then
+    sleep 3600 </dev/null >/dev/null 2>&1 & STUB_OWNER_PID=$!
+  fi
 }
 cleanup() {
   [ -n "$SLEEP_PID" ] && kill "$SLEEP_PID" 2>/dev/null
+  [ -n "$STUB_OWNER_PID" ] && kill "$STUB_OWNER_PID" 2>/dev/null
   rm -rf "$ROOT"
 }
 trap cleanup EXIT
@@ -47,22 +53,29 @@ trap cleanup EXIT
 #                    on each read, upsert that state_meta field (the gateway's durable
 #                    write after the send). status flips the field in place; any other
 #                    field inserts a COMPLETE loop row first (loops.py LoopState shape).
-#   FK_DEL_LOOP      when set: on each read, DELETE the loop:local-abc row (the
-#                    gateway's durable write after `/loop stop` — row goes absent).
+#   FK_DEL_LOOP_AFTER <n> + FK_DB <db>:
+#                    from the n-th `agent read` on (counter file in the profile dir),
+#                    DELETE the loop:local-abc row — emulates the gateway's durable
+#                    delete AFTER the send, landing on a chosen poll (1 baseline read
+#                    included in the count; 2 = first poll, 3 = second poll).
 #   FK_POLL_LOG      when set: append one line per controller read to that file
 #                    (poll-budget regression: counts how many polls actually ran).
 FAKE_ORCA="$BIN/orca"
 cat > "$FAKE_ORCA" <<'FAKE'
 #!/bin/bash
+# profile dir = dirname of the pinned ORCA_USER_DATA_PATH's runtime file parent:
+# the controller passes its whole env down, so ORCA_USER_DATA_PATH is authoritative.
+FK_PDIR="${ORCA_USER_DATA_PATH%/*}"
 case "$*" in
   *"agent show"*)
     printf '{"result": {"_meta": {"runtimeId": "%s"}}}\n' "${FK_SHOW_RUNTIME:-rid-test}";;
   *"agent read"*)
     printf '%s\n' "read" >> "${FK_POLL_LOG:-/dev/null}"
-    # FK_DEL_LOOP emulates the gateway's durable delete AFTER the send: it fires
-    # from the SECOND read on (the first read = the controller's baseline still
-    # sees the row).
-    if [ -n "${FK_DEL_LOOP:-}" ] && [ -n "${FK_DB:-}" ] && [ -f "$ORCA_USER_DATA_PATH/.oneshot" ]; then
+    # FK_DEL_LOOP_AFTER emulates the gateway's durable delete AFTER the send: fires
+    # from the n-th read on (1 = the controller's baseline read still sees the row).
+    READ_N=$(($(cat "$FK_PDIR/.readn" 2>/dev/null || echo 0) + 1))
+    printf '%s' "$READ_N" > "$FK_PDIR/.readn"
+    if [ -n "${FK_DEL_LOOP_AFTER:-}" ] && [ -n "${FK_DB:-}" ] && [ "$READ_N" -ge "$FK_DEL_LOOP_AFTER" ]; then
       sqlite3 "$FK_DB" "DELETE FROM state_meta WHERE key = 'loop:local-abc';" 2>/dev/null
     fi
     if [ -n "${FK_MUTATE_DB:-}" ] && [ -n "${FK_DB:-}" ]; then
@@ -75,8 +88,8 @@ case "$*" in
       fi
       sqlite3 "$FK_DB" "$SQL" 2>/dev/null
     fi
-    if [ -n "${FK_READ_TEXT:-}" ] && [ ! -f "$ORCA_USER_DATA_PATH/.oneshot" ]; then
-      : > "$ORCA_USER_DATA_PATH/.oneshot"
+    if [ -n "${FK_READ_TEXT:-}" ] && [ ! -f "$FK_PDIR/.oneshot" ]; then
+      : > "$FK_PDIR/.oneshot"
       printf '{"result": {"entries": [{"text": "%s"}]}}\n' "${FK_FIRST_TEXT:-baseline tail}"
     else
       printf '{"result": {"entries": [{"text": "%s"}]}}\n' "${FK_READ_TEXT:-baseline tail}"
@@ -99,17 +112,36 @@ echo "SENT ok: (fake)"
 FAKE
 chmod +x "$FAKE_NODE"
 
+# M-E hang stub: a "node" that execs the script it is given (like real node runs
+# chat-send-campaign.js), so the hang payload is a child bash script that sleeps.
+HANG_NODE="$BIN/hang-node"
+cat > "$HANG_NODE" <<'FAKE'
+#!/bin/bash
+sleep 300
+FAKE
+chmod +x "$HANG_NODE"
+cat > "$BIN/hang-exec-node" <<'FAKE'
+#!/bin/bash
+exec "$1" "${@:2}"
+FAKE
+chmod +x "$BIN/hang-exec-node"
+
 export PATH="$BIN:$PATH"
 
 OUT=""; RC=""; FXSTATE=""; S=""; FKSTATE_SNAPSHOT=""
 
 run_cc() {  # run_cc <served> <args...> -> sets globals RC (exit code) and OUT (output).
-  # Env assignments prefixed on the run_cc CALL (FK_READ_TEXT, FK_NODE_LOG,
-  # SET_CONFIRM_POLL_N/SECS) land in this function's environment and propagate
-  # through the $() into the controller subprocess.
+  # Env assignments prefixed on the run_cc CALL (FK_* knobs, PATH, SEND_TIMEOUT_SECS,
+  # SET_CONFIRM_*) must reach the controller subprocess. bash keeps function-call
+  # prefixed assignments alive AFTER the call, so EVERY knob var is forwarded on
+  # EVERY call (empty = unset-equivalent: the controller's ${VAR:-default} and the
+  # fake CLI's -n guards treat "" exactly like unset — no state leaks between tests).
   local served="$1"; shift
-  OUT=$(SET_CONFIRM_POLL_N="${SET_CONFIRM_POLL_N:-2}" SET_CONFIRM_POLL_SECS="${SET_CONFIRM_POLL_SECS:-1}" \
-    "$CC" "$served" "$@" 2>&1)
+  OUT=$(eval "SET_CONFIRM_POLL_N=\"\${SET_CONFIRM_POLL_N:-}\" SET_CONFIRM_POLL_SECS=\"\${SET_CONFIRM_POLL_SECS:-}\" \
+    SEND_TIMEOUT_SECS=\"\${SEND_TIMEOUT_SECS:-}\" FK_READ_TEXT=\"\${FK_READ_TEXT:-}\" FK_FIRST_TEXT=\"\${FK_FIRST_TEXT:-}\" \
+    FK_NODE_LOG=\"\${FK_NODE_LOG:-}\" FK_POLL_LOG=\"\${FK_POLL_LOG:-}\" FK_DB=\"\${FK_DB:-}\" FK_MUTATE_DB=\"\${FK_MUTATE_DB:-}\" \
+    FK_DEL_LOOP_AFTER=\"\${FK_DEL_LOOP_AFTER:-}\" FK_SHOW_RUNTIME=\"\${FK_SHOW_RUNTIME:-}\" PATH=\"\$PATH\" \
+    \"\$CC\" \"\$served\" $* " 2>&1)
   RC=$?
 }
 
@@ -160,10 +192,15 @@ $haystack
   esac
 }
 
-# durable row JSON templates (float interval = loop rows; int = legacy heartbeat rows)
-LOOP_ACTIVE_60='{"prompt": "Run the ACD watch-shift: read INSTR_PLACEHOLDER and follow it exactly", "status": "active", "mode": "interval", "interval_seconds": 60.0}'
-LOOP_ACTIVE_1800='{"prompt": "Run the ACD watch-shift: read INSTR_PLACEHOLDER and follow it exactly", "status": "active", "mode": "interval", "interval_seconds": 1800.0}'
-LOOP_PAUSED_60='{"prompt": "Run the ACD watch-shift: read INSTR_PLACEHOLDER and follow it exactly", "status": "paused", "mode": "interval", "interval_seconds": 60.0}'
+# durable row JSON templates (float interval = loop rows; int = legacy heartbeat rows).
+# The loop-row prompt is the FULL WIRE prompt (the gateway stores the exact text of the
+# sent /loop message body minus the trailing flags): "Run the ACD watch-shift: read
+# <instr> and follow it exactly (ESTOP check, STATE read first, watcher arm/check,
+# auto-stop)". check_loop_row matches it EXACTLY since fix-round r2 (M-C).
+WIRE_SUFFIX=" and follow it exactly (ESTOP check, STATE read first, watcher arm/check, auto-stop)"
+LOOP_ACTIVE_60="{\"prompt\": \"Run the ACD watch-shift: read INSTR_PLACEHOLDER${WIRE_SUFFIX}\", \"status\": \"active\", \"mode\": \"interval\", \"interval_seconds\": 60.0}"
+LOOP_ACTIVE_1800="{\"prompt\": \"Run the ACD watch-shift: read INSTR_PLACEHOLDER${WIRE_SUFFIX}\", \"status\": \"active\", \"mode\": \"interval\", \"interval_seconds\": 1800.0}"
+LOOP_PAUSED_60="{\"prompt\": \"Run the ACD watch-shift: read INSTR_PLACEHOLDER${WIRE_SUFFIX}\", \"status\": \"paused\", \"mode\": \"interval\", \"interval_seconds\": 60.0}"
 HB_ACTIVE_1800='{"prompt": "Run the ACD watch-shift: read HB_INSTR and follow it exactly", "status": "active", "interval_seconds": 1800}'
 HB_ACTIVE_60='{"prompt": "Run the ACD watch-shift: read HB_INSTR and follow it exactly", "status": "active", "interval_seconds": 60}'
 
@@ -365,7 +402,7 @@ INSTR=$(instr_for ok)
 new_fixture "" ""
 LOG="$ROOT/nodelog6"; rm -f "$LOG"
 FK_NODE_LOG="$LOG" FK_DB="$FXSTATE" \
-FK_MUTATE_DB="loop:local-abc|prompt|Run the ACD watch-shift: read $INSTR and follow it exactly" \
+FK_MUTATE_DB="loop:local-abc|prompt|Run the ACD watch-shift: read $INSTR and follow it exactly (ESTOP check, STATE read first, watcher arm/check, auto-stop)" \
 FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
 run_cc "$S" set "$INSTR" 1m
 assert "set_confirmed_native_plus_durable" 0 "$RC" "$OUT"
@@ -485,7 +522,7 @@ echo "== stop =="
 INSTR=$(instr_for stop)
 ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
 new_fixture "$ROW" ""
-FK_DB="$FXSTATE" FK_DEL_LOOP=1 FK_READ_TEXT='✓ Loop stopped.' run_cc "$S" stop
+FK_DB="$FXSTATE" FK_DEL_LOOP_AFTER=2 FK_READ_TEXT='✓ Loop stopped.' run_cc "$S" stop
 assert "stop_confirmed_ok" 0 "$RC" "$OUT"
 assert_contains "stop_confirmed_output" "STOP ok" "$OUT"
 LEFT=$(sqlite3 "$FXSTATE" "SELECT count(*) FROM state_meta WHERE key='loop:local-abc';")
@@ -502,11 +539,11 @@ LEFT=$(sqlite3 "$FXSTATE" "SELECT count(*) FROM state_meta WHERE key='loop:local
 assert "stop_native_without_durable_row_stays" 1 "$LEFT" "loop row must survive an unconfirmed stop"
 
 # durable absence WITHOUT any native candidate -> NOT confirmed either (both
-# signals required; FK_DEL_LOOP fires on reads but the tail stays baseline)
+# signals required; FK_DEL_LOOP_AFTER fires on reads but the tail stays baseline)
 INSTR=$(instr_for stopdur)
 ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
 new_fixture "$ROW" ""
-FK_DB="$FXSTATE" FK_DEL_LOOP=1 run_cc "$S" stop
+FK_DB="$FXSTATE" FK_DEL_LOOP_AFTER=2 run_cc "$S" stop
 assert "stop_durable_without_native_exit1" 1 "$RC" "$OUT"
 
 # TRUE stale native candidate (HIGH-1): the ✓ Loop stopped. tail was already in
@@ -533,7 +570,7 @@ assert "stop_stale_candidate_row_present_exit1" 1 "$RC" "$OUT"
 
 # 'No active loop.' candidate + durable absent -> ALREADY (exit 0)
 new_fixture "" ""
-FK_DB="$FXSTATE" FK_DEL_LOOP=1 FK_READ_TEXT='No active loop.' run_cc "$S" stop
+FK_DB="$FXSTATE" FK_DEL_LOOP_AFTER=2 FK_READ_TEXT='No active loop.' run_cc "$S" stop
 assert "stop_already_ok" 0 "$RC" "$OUT"
 assert_contains "stop_already_output" "ALREADY" "$OUT"
 
@@ -552,6 +589,108 @@ assert "stop_unconfirmed_full_budget" "3" \
   "$(wc -l < "$PLOG" | tr -d ' ')" "1 baseline read + 2 polls (POLL_N=2): errexit abort after ONE poll is the bug"
 assert "stop_unconfirmed_elapsed" 0 \
   "$([ "$(wc -l < "$PLOG" | tr -d ' ')" -ge 3 ] && echo 0 || echo 1)" "budget consumed"
+
+# M-B regression: native lands EARLY but the durable delete lands LATE (poll 2 of 2)
+# — pre-r2 the poll broke on the first candidate and checked durable exactly once,
+# insta-FATAL. The durable check must be re-evaluated within the budget: still exit 0.
+INSTR=$(instr_for stoplate)
+ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
+new_fixture "$ROW" ""
+PLOG="$ROOT/stoplatepolls"; rm -f "$PLOG"
+FK_POLL_LOG="$PLOG" FK_DB="$FXSTATE" FK_DEL_LOOP_AFTER=3 \
+  FK_READ_TEXT='✓ Loop stopped.' run_cc "$S" stop
+assert "stop_late_durable_after_native_ok" 0 "$RC" "$OUT"
+assert "stop_late_durable_still_stop_ok_line" 1 "$(printf '%s' "$OUT" | grep -c 'STOP ok\|ALREADY')" "one ok verdict"
+
+# M-E regression: chat-send hangs -> the controller must NOT wedge forever; the
+# bounded watchdog kills node after SEND_TIMEOUT_SECS (default 60s; test pins 1s).
+# For this test ONLY, $BIN/node is swapped for an EXEC-ing "node" (real node runs
+# chat-send-campaign.js as a program): CHAT_SEND_JS is the sleeping payload, so
+# killing NODE (SEND_PID) terminates the sleep too. Restored afterwards.
+INSTR=$(instr_for hangrow); ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
+new_fixture "$ROW" ""
+mv "$BIN/node" "$BIN/node.bak"
+mv "$BIN/hang-exec-node" "$BIN/node"
+sed -i '' "s|CHAT_SEND_JS='.*'|CHAT_SEND_JS='$HANG_NODE'|" "$S/campaign-chat.env"
+T0=$(date +%s)
+SEND_TIMEOUT_SECS=1 run_cc "$S" stop
+T1=$(date +%s)
+mv "$BIN/node" "$BIN/hang-exec-node"
+mv "$BIN/node.bak" "$BIN/node"
+assert "send_hang_bounded_exit1" 1 "$RC" "$OUT"
+assert_contains "send_hang_bounded_message" "FATAL: send exceeded 1s (SEND_TIMEOUT_SECS)" "$OUT"
+assert "send_hang_bounded_timely" 0 "$([ $((T1 - T0)) -le 10 ] && echo 0 || echo 1)" "abort within 10s, not 300s"
+
+# --- M-D: exit-code contract (missing python3 / missing pins -> exit 2) ----------
+echo "== exit-code contract (M-D) =="
+
+# python3 absent from PATH (isolated bin dir with only sqlite3) -> FATAL exit 2,
+# never an abort (127) or REFUSED
+new_fixture "" ""
+mkdir -p "$ROOT/no-py3"
+ln -sf "$(command -v sqlite3)" "$ROOT/no-py3/sqlite3"
+PATH="$ROOT/no-py3" run_cc "$S" status
+assert "missing_python3_exit2" 2 "$RC" "$OUT"
+# every required pin: unset -> explicit exit 2 (never a set -u abort, exit 1)
+for PIN in CAMPAIGN_CHAT_ID ORCA_ASAR_DIR CHAT_SEND_JS ORCA_USER_DATA_PATH ORCA_CLI_PATH ORCA_RUNTIME_ID HERMES_STATE_DB; do
+  new_fixture "" ""
+  sed -i '' "/^$PIN=/d" "$S/campaign-chat.env"
+  run_cc "$S" status
+  assert "missing_pin_${PIN}_exit2" 2 "$RC" "$OUT"
+done
+
+# --- M-A: sqlite read failure is ENVIRONMENT, never fail-open absent --------------
+echo "== durable read failure (M-A) =="
+
+# NOTE: corrupt/locked-at-boot dbs exit 2 at the STARTUP probe on every version, so
+# they cannot discriminate this finding. The injected failure bypasses the probe and
+# hits exactly the mid-run row reads: state_meta table DROPPED after boot checks —
+# sqlite_master probe ok, meta reads error. PRE-fix the `|| true` swallowed the
+# error -> row absent -> stop printed ALREADY (fail-open); post-fix: exit 2.
+INSTR=$(instr_for nodtable)
+ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
+new_fixture "$ROW" ""
+sqlite3 "$FXSTATE" "DROP TABLE state_meta;"
+run_cc "$S" stop
+assert "read_error_stop_exit2" 2 "$RC" "$OUT"
+assert_contains "read_error_stop_message" "durable read failed" "$OUT"
+
+# the same failure must fail the SET foreign-timer guard loudly (never skip it):
+# pre-fix the read looked absent -> send would replace a possibly-live timer.
+new_fixture "" ""
+sqlite3 "$FXSTATE" "DROP TABLE state_meta;"
+LOG="$ROOT/nodtablelog"; rm -f "$LOG"
+FK_NODE_LOG="$LOG" run_cc "$S" set "$(instr_for nodtable)" 1m
+assert "read_error_set_guard_exit2" 2 "$RC" "$OUT"
+assert "read_error_set_guard_no_send" 1 "$(send_logged "$LOG")"
+
+# --- M-C: prompt EXACT match (prefix of stored path must not own-match) ----------
+echo "== exact prompt match (M-C) =="
+
+# stored row carries /x/instr.md; requested instruction file is /x (a strict PREFIX
+# of the stored path). PRE-fix substring matching reported ALREADY for the WRONG
+# timer; exact equality must refuse it as a foreign timer, no send.
+mkdir -p "$ROOT/prefixdir"
+STORED_INSTR="$ROOT/prefixdir/instr.md"
+INSTR="$ROOT/prefixdir/instr"
+printf 'watch the thing\n' > "$STORED_INSTR"
+ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$STORED_INSTR}
+new_fixture "$ROW" ""
+printf 'watch the thing\n' > "$INSTR"
+LOG="$ROOT/prefixlog"; rm -f "$LOG"
+FK_NODE_LOG="$LOG" run_cc "$S" set "$INSTR" 1m
+assert "prefix_path_foreign_refused" 3 "$RC" "$OUT"
+assert_contains "prefix_path_refused_message" "foreign loop" "$OUT"
+assert "prefix_path_no_send" 1 "$(send_logged "$LOG")"
+LEFT=$(sqlite3 "$FXSTATE" "SELECT count(*) FROM state_meta WHERE key='loop:local-abc';")
+assert "prefix_path_row_left_in_place" 1 "$LEFT" "stored row untouched"
+
+# symmetric positive control: the EXACT stored path still reports ALREADY (reuse)
+LOG="$ROOT/prefixok"; rm -f "$LOG"
+FK_NODE_LOG="$LOG" run_cc "$S" set "$STORED_INSTR" 1m
+assert "exact_path_own_timer_reuse" 0 "$RC" "$OUT"
+assert_contains "exact_path_already_line" "ALREADY" "$OUT"
+assert "exact_path_no_send" 1 "$(send_logged "$LOG")"
 
 # --- hygiene ----------------------------------------------------------------------
 echo "== hygiene =="
@@ -582,8 +721,13 @@ STUB
 chmod +x "$RDIR/stub/pgrep"
 cat > "$RDIR/stub/ps" <<STUB
 #!/bin/bash
-# flattened eww line exactly as macOS emits it; value contains a space
+# flattened eww line exactly as macOS emits it; value contains a space; the pid's
+# command must look like the Orca app (M-F identity check). The pid-scoped line
+# answers BOTH call forms: `ps eww -p` (env scan) and `ps -ww -p … -o command=`.
 echo "provider-exec --x y ORCA_USER_DATA_PATH=$RDIR/spaced profile OTHER_ENV=1"
+case \$* in
+  *-p\ $RPID*) echo "/Applications/Orca.app/Contents/MacOS/Orca --joined" ;;
+esac
 STUB
 chmod +x "$RDIR/stub/ps"
 
@@ -622,6 +766,9 @@ cat > "$RDIR/stub/ps" <<STUB
 #!/bin/bash
 # flattened eww line whose value carries BOTH a space and a single quote
 echo "provider-exec --x y ORCA_USER_DATA_PATH=$QDIR OTHER_ENV=1"
+case \$* in
+  *-p\ $RPID*) echo "/Applications/Orca.app/Contents/MacOS/Orca --joined" ;;
+esac
 STUB
 chmod +x "$RDIR/stub/ps"
 QOUT="$RDIR/out-quoted.env"
@@ -652,6 +799,64 @@ fi
 assert "wrapper_raw_placeholder_warns" 0 "$WRV" "$WLOG"
 assert_contains "wrapper_warning_mentions_placeholder" "@OVERLAY_PATH@" "$WLOG"
 assert_contains "wrapper_warning_on_stderr_nonfatal" "ARGS: [--model] [m] [--no-extensions]" "$WLOG"
+
+# HIGH-A contract: the env-file write must fail LOUD. Unwritable OUT dir -> resolver
+# exits non-zero and a PRE-EXISTING watcher.env is NOT touched (pre-fix the redirect
+# failed silently, the script still printed "resolved:" and exited 0, and the wrapper
+# would source a STALE env file).
+ADIR="$RDIR/atomic"; mkdir -p "$ADIR/ro-out" "$ADIR/ff"
+ensure_live_pid
+ADIR_PID="$STUB_OWNER_PID"   # a live pid OWNED BY THE SUITE (a sleep, not Orca)
+SSTALE="$ADIR/ro-out/watcher.env"; printf 'ORCA_PROFILE_DIR=/stale/old\n' > "$SSTALE"
+printf '{"runtimeId": "%s", "pid": "%d"}' "$RID" "$ADIR_PID" > "$ADIR/ff/orca-runtime.json"
+cat > "$ADIR/pgrep" <<STUB
+#!/bin/bash
+echo $ADIR_PID
+STUB
+chmod +x "$ADIR/pgrep"
+cat > "$ADIR/ps" <<STUB
+#!/bin/bash
+case "\$1 \$2 \$3" in
+  *"-p $ADIR_PID"*) echo "provider-exec --x y ORCA_USER_DATA_PATH=$ADIR/ff OTHER_ENV=1"; echo "/Applications/Orca.app/Contents/MacOS/Orca --joined" ;;
+esac
+STUB
+chmod +x "$ADIR/ps"
+chmod 555 "$ADIR/ro-out"
+A_LOG=$(PATH="$ADIR:$PATH" HOME="$ROOT/no-home" /bin/bash "$HERE/orca_runtime_resolver.sh" "$RID" "$ADIR/ro-out/watcher.env" 2>&1)
+A_RV=$?
+chmod 755 "$ADIR/ro-out"
+assert "atomic_write_unwritable_out_nonzero" 1 "$([ "$A_RV" -ne 0 ] && echo 1 || echo 0)" "rc=$A_RV: $A_LOG"
+assert "atomic_write_stale_env_untouched" "ORCA_PROFILE_DIR=/stale/old" "$(cat "$SSTALE")"
+assert_contains "atomic_write_error_loud" "cannot write env file" "$A_LOG"
+
+# M-F contract: a stale orca-runtime.json naming a RECYCLED pid owned by a NON-Orca
+# process must be skipped — the later LIVE Orca-pid candidate still wins.
+FDIR="$RDIR/pidid"; mkdir -p "$FDIR/stale profile" "$FDIR/live profile" "$FDIR/bin"
+ensure_live_pid
+F_LIVE_PID="$SLEEP_PID"
+F_STALE_PID="$STUB_OWNER_PID"   # owned by a plain `sleep`, alive, NOT Orca
+RID2="rid-pidid"
+printf '{"runtimeId": "%s", "pid": "%d"}' "$RID2" "$F_STALE_PID" > "$FDIR/stale profile/orca-runtime.json"
+printf '{"runtimeId": "%s", "pid": "%d"}' "$RID2" "$F_LIVE_PID" > "$FDIR/live profile/orca-runtime.json"
+cat > "$FDIR/bin/pgrep" <<STUB
+#!/bin/bash
+printf '%s\n' "$F_STALE_PID" "$F_LIVE_PID"
+STUB
+chmod +x "$FDIR/bin/pgrep"
+cat > "$FDIR/bin/ps" <<STUB
+#!/bin/bash
+case "\$1 \$2 \$3" in
+  *"-p $F_STALE_PID"*) echo "provider-exec --x y ORCA_USER_DATA_PATH=$FDIR/stale profile OTHER_ENV=1"; echo "/usr/bin/sleep 100" ;;
+  *"-p $F_LIVE_PID"*)  echo "provider-exec --x y ORCA_USER_DATA_PATH=$FDIR/live profile OTHER_ENV=1"; echo "/Applications/Orca.app/Contents/MacOS/Orca --joined" ;;
+esac
+STUB
+chmod +x "$FDIR/bin/ps"
+F_OUT="$FDIR/out.env"
+F_LOG=$(PATH="$FDIR/bin:$RDIR/stub:$PATH" HOME="$ROOT/no-home" /bin/bash "$HERE/orca_runtime_resolver.sh" "$RID2" "$F_OUT" 2>&1)
+F_RV=$?
+assert "pidid_stale_recycled_pid_skipped" 0 "$F_RV" "$F_LOG"
+assert "pidid_live_orca_candidate_matched" "$FDIR/live profile" \
+  "$(sed -n "s/^ORCA_PROFILE_DIR='\\(.*\\)'\$/\\1/p" "$F_OUT" 2>/dev/null)"
 
 echo
 echo "SUMMARY: PASS=$PASS FAIL=$FAIL"
