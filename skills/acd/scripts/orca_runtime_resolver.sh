@@ -62,9 +62,25 @@ rm -f "$CANDIDATES"
 [ -z "$MATCH" ] && { echo "ERROR: no live profile matches runtime id $RUNTIME_ID" >&2; exit 2; }
 
 # 4) Quoted env file — consumer sources it; no eval.
+#    Values are escaped for the single-quoted shell context: every literal '
+#    becomes '\'' (close-quote, escaped literal, reopen) so a profile dir like
+#    /Users/x/it's-quoted/prof round-trips byte-exact when the consumer sources
+#    the file (and arm_watcher_wrapper.template stays injection-safe).
+esc_squoted() {  # esc_squoted <value> -> value safe inside '...'
+  # every literal ' becomes '\'' (close-quote, escaped literal, reopen). Built
+  # with a loop, NOT ${v//\'/…}: the patsub replacement-quoting rules differ
+  # between bash 3.2 (macOS /bin/bash, the production runner) and 5.x.
+  local v="$1" out=""
+  while [ "$v" != "${v/*\'*/x}" ]; do
+    out="$out${v%%\'*}'\''"
+    v="${v#*\'}"
+  done
+  printf '%s' "$out$v"
+}
+
 {
-  printf "ORCA_CLI_PATH='%s'\n" "$CLI"
-  printf "ORCA_PROFILE_DIR='%s'\n" "$MATCH"
-  printf "ORCA_RUNTIME_PID='%s'\n" "$RUNTIME_PID"
+  printf "ORCA_CLI_PATH='%s'\n" "$(esc_squoted "$CLI")"
+  printf "ORCA_PROFILE_DIR='%s'\n" "$(esc_squoted "$MATCH")"
+  printf "ORCA_RUNTIME_PID='%s'\n" "$(esc_squoted "$RUNTIME_PID")"
 } > "$OUT"
 echo "resolved: profile=$MATCH pid=$RUNTIME_PID" >&2

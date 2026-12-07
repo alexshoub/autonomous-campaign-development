@@ -6,6 +6,10 @@
 #
 # Usage: bash skills/acd/scripts/test_campaign_controller.sh
 # Output: "PASS <name>" / "FAIL <name>: <detail>" lines + summary; exit nonzero on any FAIL.
+# NOTE: in-place env edits below use macOS/BSD sed (`sed -i ''`); GNU sed needs `sed -i`.
+# The controller and resolver run under THIS bash (>=4 for patsub/[[..]] semantics);
+# on macOS install a newer bash and invoke the suite with it explicitly.
+[ "${BASH_VERSINFO[0]:-0}" -ge 4 ] || { echo "FATAL: bash >= 4 required (macOS /bin/bash is 3.2)"; exit 2; }
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CC="$HERE/campaign_controller.sh"
@@ -35,12 +39,18 @@ trap cleanup EXIT
 #   FK_SHOW_RUNTIME  _meta.runtimeId for `agent show` (default rid-test)
 #   FK_READ_TEXT     chat tail for `agent read` (default "baseline tail").
 #                    ONE-SHOT: the FIRST read (the controller's baseline) answers with the
-#                    plain default; from the second read on FK_READ_TEXT answers — emulating
-#                    a fresh native reply landing after the send.
+#                    plain default (or FK_FIRST_TEXT when set — emulates a stale stop
+#                    marker already sitting in the tail BEFORE the send); from the second
+#                    read on FK_READ_TEXT answers — emulating a fresh native reply
+#                    landing after the send.
 #   FK_MUTATE_DB "<key>|<field>|<value>" + FK_DB <db>:
 #                    on each read, upsert that state_meta field (the gateway's durable
 #                    write after the send). status flips the field in place; any other
 #                    field inserts a COMPLETE loop row first (loops.py LoopState shape).
+#   FK_DEL_LOOP      when set: on each read, DELETE the loop:local-abc row (the
+#                    gateway's durable write after `/loop stop` — row goes absent).
+#   FK_POLL_LOG      when set: append one line per controller read to that file
+#                    (poll-budget regression: counts how many polls actually ran).
 FAKE_ORCA="$BIN/orca"
 cat > "$FAKE_ORCA" <<'FAKE'
 #!/bin/bash
@@ -48,6 +58,13 @@ case "$*" in
   *"agent show"*)
     printf '{"result": {"_meta": {"runtimeId": "%s"}}}\n' "${FK_SHOW_RUNTIME:-rid-test}";;
   *"agent read"*)
+    printf '%s\n' "read" >> "${FK_POLL_LOG:-/dev/null}"
+    # FK_DEL_LOOP emulates the gateway's durable delete AFTER the send: it fires
+    # from the SECOND read on (the first read = the controller's baseline still
+    # sees the row).
+    if [ -n "${FK_DEL_LOOP:-}" ] && [ -n "${FK_DB:-}" ] && [ -f "$ORCA_USER_DATA_PATH/.oneshot" ]; then
+      sqlite3 "$FK_DB" "DELETE FROM state_meta WHERE key = 'loop:local-abc';" 2>/dev/null
+    fi
     if [ -n "${FK_MUTATE_DB:-}" ] && [ -n "${FK_DB:-}" ]; then
       KEY="${FK_MUTATE_DB%%|*}"; REST="${FK_MUTATE_DB#*|}"
       FIELD="${REST%%|*}"; VAL="${REST#*|}"
@@ -60,7 +77,7 @@ case "$*" in
     fi
     if [ -n "${FK_READ_TEXT:-}" ] && [ ! -f "$ORCA_USER_DATA_PATH/.oneshot" ]; then
       : > "$ORCA_USER_DATA_PATH/.oneshot"
-      printf '{"result": {"entries": [{"text": "baseline tail"}]}}\n'
+      printf '{"result": {"entries": [{"text": "%s"}]}}\n' "${FK_FIRST_TEXT:-baseline tail}"
     else
       printf '{"result": {"entries": [{"text": "%s"}]}}\n' "${FK_READ_TEXT:-baseline tail}"
     fi;;
@@ -210,6 +227,30 @@ new_fixture "" ""
 sqlite3 "$FXSTATE" "UPDATE sessions SET id = 'x'' OR 1=1 --' WHERE chat_id = 'test-chat';"
 run_cc "$S" status
 assert "session_id_second_order_injection_refused" 3 "$RC" "$OUT"
+
+# MEDIUM-2 (dual-id resolution): HERMES_CHAT_ID pins the gateway's LOCAL session
+# chat_id; durable lookups must resolve through it (sessions row keyed on the
+# local id), not fall back to the campaign pin.
+new_fixture "" ""
+sed -i '' "s/CAMPAIGN_CHAT_ID='test-chat'/CAMPAIGN_CHAT_ID='test-chat'\nHERMES_CHAT_ID='local-xyz'/" "$S/campaign-chat.env"
+sqlite3 "$FXSTATE" "INSERT INTO sessions VALUES('local-xyz', 'local-xyz', 1.0);" \
+  "INSERT INTO state_meta VALUES('loop:local-xyz', '{\"prompt\": \"p\", \"status\": \"active\", \"interval_seconds\": 60}');"
+run_cc "$S" status
+assert "hermes_chat_id_resolves_session" 0 "$RC" "$OUT"
+assert "hermes_chat_id_rows_loop_active" "ROWS: loop=active legacy=absent" "$(printf '%s' "$OUT" | grep '^ROWS:')"
+
+# MEDIUM-2 regression: the no-row refusal must name the id ACTUALLY searched —
+# the RESOLUTION id (HERMES_CHAT_ID), never the campaign pin.
+new_fixture "" ""
+sed -i '' "s/CAMPAIGN_CHAT_ID='test-chat'/CAMPAIGN_CHAT_ID='test-chat'\nHERMES_CHAT_ID='local-xyz'/" "$S/campaign-chat.env"
+sqlite3 "$FXSTATE" "DELETE FROM sessions WHERE chat_id = 'local-xyz';"
+run_cc "$S" status
+assert "hermes_chat_id_no_row_refused" 3 "$RC" "$OUT"
+assert_contains "refusal_names_resolution_id" "resolves chat_id local-xyz" "$OUT"
+case "$OUT" in
+  *"resolves chat_id test-chat"*) FAIL=$((FAIL+1)); echo "FAIL refusal_wrong_id: output still names the campaign pin";;
+  *) PASS=$((PASS+1)); echo "PASS refusal_wrong_id";;
+esac
 
 # M8 regression (discriminating): the profile dir carries a SINGLE QUOTE in its name.
 # PRE-fix code interpolated $LIVE_RT into `open('$LIVE_RT')` — with a quote inside,
@@ -440,23 +481,77 @@ assert "resume_unconfirmed_exit1" 1 "$RC" "$OUT"
 # --- stop -------------------------------------------------------------------------
 echo "== stop =="
 
+# native candidate + durable absent -> STOP ok (exit 0): BOTH signals present
 INSTR=$(instr_for stop)
 ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
 new_fixture "$ROW" ""
-FK_READ_TEXT='✓ Loop stopped.' run_cc "$S" stop
+FK_DB="$FXSTATE" FK_DEL_LOOP=1 FK_READ_TEXT='✓ Loop stopped.' run_cc "$S" stop
 assert "stop_confirmed_ok" 0 "$RC" "$OUT"
 assert_contains "stop_confirmed_output" "STOP ok" "$OUT"
+LEFT=$(sqlite3 "$FXSTATE" "SELECT count(*) FROM state_meta WHERE key='loop:local-abc';")
+assert "stop_confirmed_row_gone" 0 "$LEFT" "loop row must be absent after confirmed stop"
 
+# native-only tail (row STILL PRESENT) -> NOT a stop: durable is the mandatory
+# tiebreak, exit 1 (HIGH-1: the native line alone must never confirm)
+INSTR=$(instr_for stopnat)
+ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
+new_fixture "$ROW" ""
+FK_READ_TEXT='✓ Loop stopped.' run_cc "$S" stop
+assert "stop_native_without_durable_exit1" 1 "$RC" "$OUT"
+LEFT=$(sqlite3 "$FXSTATE" "SELECT count(*) FROM state_meta WHERE key='loop:local-abc';")
+assert "stop_native_without_durable_row_stays" 1 "$LEFT" "loop row must survive an unconfirmed stop"
+
+# durable absence WITHOUT any native candidate -> NOT confirmed either (both
+# signals required; FK_DEL_LOOP fires on reads but the tail stays baseline)
+INSTR=$(instr_for stopdur)
+ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
+new_fixture "$ROW" ""
+FK_DB="$FXSTATE" FK_DEL_LOOP=1 run_cc "$S" stop
+assert "stop_durable_without_native_exit1" 1 "$RC" "$OUT"
+
+# TRUE stale native candidate (HIGH-1): the ✓ Loop stopped. tail was already in
+# the chat BEFORE this stop (FK_FIRST_TEXT = baseline read), the row is absent,
+# and the tail never changes — no FRESH candidate ever lands. The durable-absence
+# tiebreak still makes this ALREADY (exit 0): the timer IS gone; a stale marker
+# must never turn into a STOP ok, and freshness must not veto a durable ALREADY.
 new_fixture "" ""
-FK_READ_TEXT='No active loop.' run_cc "$S" stop
+FK_FIRST_TEXT='✓ Loop stopped.' FK_READ_TEXT='✓ Loop stopped.' run_cc "$S" stop
+assert "stop_stale_candidate_row_absent_already" 0 "$RC" "$OUT"
+assert_contains "stop_stale_candidate_already_line" "ALREADY" "$OUT"
+case "$OUT" in
+  *"STOP ok"*) FAIL=$((FAIL+1)); echo "FAIL stop_stale_not_stop_ok: stale marker must not confirm STOP ok";;
+  *) PASS=$((PASS+1)); echo "PASS stop_stale_not_stop_ok";;
+esac
+
+# stale native candidate with the row STILL PRESENT -> nothing confirms: NOT
+# ok, NOT ALREADY — full budget then FATAL exit 1 (the HIGH-1 false-confirm case)
+INSTR=$(instr_for stopstale)
+ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
+new_fixture "$ROW" ""
+FK_FIRST_TEXT='✓ Loop stopped.' FK_READ_TEXT='✓ Loop stopped.' run_cc "$S" stop
+assert "stop_stale_candidate_row_present_exit1" 1 "$RC" "$OUT"
+
+# 'No active loop.' candidate + durable absent -> ALREADY (exit 0)
+new_fixture "" ""
+FK_DB="$FXSTATE" FK_DEL_LOOP=1 FK_READ_TEXT='No active loop.' run_cc "$S" stop
 assert "stop_already_ok" 0 "$RC" "$OUT"
 assert_contains "stop_already_output" "ALREADY" "$OUT"
 
+# HIGH-2 regression: NOTHING matches -> the unconfirmed path must consume the
+# FULL budget (the pre-fix errexit abort gave up after ONE poll) and then exit 1
+# with the FATAL message. Poll count comes from the fake CLI's poll log.
 INSTR=$(instr_for stopf)
 ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
 new_fixture "$ROW" ""
-FK_READ_TEXT='still running' run_cc "$S" stop
+PLOG="$ROOT/stoppolls"; rm -f "$PLOG"
+FK_POLL_LOG="$PLOG" FK_READ_TEXT='still running' run_cc "$S" stop
 assert "stop_unconfirmed_exit1" 1 "$RC" "$OUT"
+assert_contains "stop_unconfirmed_message" "FATAL: stop not confirmed within budget" "$OUT"
+# poll log: EVERY `agent read` logs a line — 1 baseline + POLL_N polls
+assert "stop_unconfirmed_full_budget" "3" \
+  "$(wc -l < "$PLOG" | tr -d ' ')" "1 baseline read + 2 polls (POLL_N=2): errexit abort after ONE poll is the bug"
+assert "stop_unconfirmed_elapsed" 0 \
+  "$([ "$(wc -l < "$PLOG" | tr -d ' ')" -ge 3 ] && echo 0 || echo 1)" "budget consumed"
 
 # --- hygiene ----------------------------------------------------------------------
 echo "== hygiene =="
@@ -517,6 +612,46 @@ assert "resolver_pid_pinned" "$RPID" \
 # and the out-env file SOURCES cleanly with the spaced value intact
 SOURCED_PROFILE=$( { . "$ROUT" >/dev/null 2>&1; printf '%s' "$ORCA_PROFILE_DIR"; } )
 assert "resolver_out_env_sources_unsplit" "$RDIR/spaced profile" "$SOURCED_PROFILE"
+
+# MEDIUM-3 regression: a profile dir with a SINGLE QUOTE (and spaces) must
+# round-trip byte-exact — pre-fix the writer emitted ORCA_PROFILE_DIR='…it's…'
+# and sourcing the out-env file broke (syntax error; injection vector).
+QDIR="$RDIR/it's-quoted dir"; mkdir -p "$QDIR"
+printf '{"runtimeId": "%s", "pid": "%d"}' "$RID" "$RPID" > "$QDIR/orca-runtime.json"
+cat > "$RDIR/stub/ps" <<STUB
+#!/bin/bash
+# flattened eww line whose value carries BOTH a space and a single quote
+echo "provider-exec --x y ORCA_USER_DATA_PATH=$QDIR OTHER_ENV=1"
+STUB
+chmod +x "$RDIR/stub/ps"
+QOUT="$RDIR/out-quoted.env"
+if QOUT_LOG=$(PATH="$RDIR/stub:$PATH" HOME="$ROOT/no-home" /bin/bash "$HERE/orca_runtime_resolver.sh" "$RID" "$QOUT" 2>&1); then
+  QRES_RV=0
+else
+  QRES_RV=$?; printf '%s' "$QOUT_LOG"
+fi
+assert "resolver_quoted_profile_resolves" 0 "$QRES_RV" "$QOUT_LOG"
+SOURCED_QUOTED=$( { . "$QOUT" >/dev/null 2>&1; printf '%s' "$ORCA_PROFILE_DIR"; } )
+assert "resolver_quoted_profile_sources_exact" "$QDIR" "$SOURCED_QUOTED"
+
+# MEDIUM-1 contract: the wrapper's runtime placeholder warning. Sourcing the
+# wrapper logic with a fake omp — the substitution case is deploy-time and needs
+# no test; the RAW-placeholder case must warn on stderr, be non-fatal, and pass
+# through the CLI args.
+WDIR="$RDIR/wrap"; mkdir -p "$WDIR"
+cat > "$WDIR/omp" <<'STUB'
+#!/bin/bash
+printf 'ARGS:'; printf ' [%s]' "$@"; printf '\n'
+STUB
+chmod +x "$WDIR/omp"
+if WLOG=$(OMP_BIN="$WDIR/omp" PATH="$WDIR:$PATH" /bin/bash "$HERE/omp_cleanwrap.sh" --model m --no-extensions 2>&1); then
+  WRV=0
+else
+  WRV=$?; printf '%s' "$WLOG"
+fi
+assert "wrapper_raw_placeholder_warns" 0 "$WRV" "$WLOG"
+assert_contains "wrapper_warning_mentions_placeholder" "@OVERLAY_PATH@" "$WLOG"
+assert_contains "wrapper_warning_on_stderr_nonfatal" "ARGS: [--model] [m] [--no-extensions]" "$WLOG"
 
 echo
 echo "SUMMARY: PASS=$PASS FAIL=$FAIL"

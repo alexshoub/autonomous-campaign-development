@@ -35,7 +35,9 @@
 # --forever a loop renders exactly like a legacy row, loops.py:422 vs 695).
 # pause/resume need fresh native reply + durable tiebreak on the touched row
 # (loop:<sid> when present, else heartbeat:<sid>): paused / active respectively.
-# stop: "✓ Loop stopped." = ok; "No active loop." = ALREADY (ok). No double stop.
+# stop: the native tail ("✓ Loop stopped." / "No active loop.") is only the
+# CANDIDATE signal; stop_check (durable row_state loop == absent) is the MANDATORY
+# tiebreak: stopped+absent = STOP ok, No-active+absent = ALREADY (exit 0), else 1.
 set -euo pipefail
 SERVED="${1:?usage: campaign_controller.sh <served-dir> set|status|pause|resume|stop [args]}"
 . "$SERVED/campaign-chat.env"
@@ -90,12 +92,14 @@ resolve_session_id() {
     | sqlite3 "file:${HERMES_STATE_DB}?mode=ro" 2>/dev/null | tail -n 1
 }
 SESSION_ID=$(resolve_session_id) || SESSION_ID=""
-[ -n "$SESSION_ID" ] || { echo "REFUSED: no session row resolves chat_id $CAMPAIGN_CHAT_ID"; exit 3; }
 # The resolved id keys every durable WHERE (meta_value interpolates it); a
 # DB-supplied id outside [A-Za-z0-9_-]+ is second-order injection — refuse.
 case "$SESSION_ID" in
   *[!A-Za-z0-9_-]*) echo "REFUSED: resolved session id outside [A-Za-z0-9_-]+"; exit 3;;
 esac
+
+# name the id ACTUALLY searched (the resolution id, not the campaign pin)
+[ -n "$SESSION_ID" ] || { echo "REFUSED: no session row resolves chat_id $RESOLUTION_CHAT_ID"; exit 3; }
 
 meta_value() {  # meta_value <key> -> raw value or ""
   sqlite3 "file:${HERMES_STATE_DB}?mode=ro" \
@@ -217,8 +221,11 @@ echo "== send to campaign chat $CAMPAIGN_CHAT_ID (runtime $ORCA_RUNTIME_ID, prof
 # freshness baselines MUST be captured BEFORE the send: the native reply can land
 # within seconds, and a later baseline would already contain it
 case "$CMD" in
-  set|status|pause|resume) B_TAIL=$(read_tail);;
+  set|status|pause|resume|stop) B_TAIL=$(read_tail);;
 esac
+# stop: durable PRE-SEND fact for the ALREADY branch (no loop row = nothing to stop)
+PRE_LOOP=""
+[ "$CMD" = "stop" ] && PRE_LOOP=$(row_state loop)
 CAMPAIGN_CHAT_ID="$CAMPAIGN_CHAT_ID" \
 ORCA_ASAR_DIR="$ORCA_ASAR_DIR" \
 ORCA_USER_DATA_PATH="$ORCA_USER_DATA_PATH" \
@@ -276,23 +283,18 @@ case "$CMD" in
     echo "FATAL: $CMD not confirmed within budget ($POLL_N x ${POLL_SECS}s): no fresh native [$MARK] + durable $TIEBREAK_PREFIX:<$SESSION_ID> status=$WANT"
     exit 1;;
   stop)
-    stop_check() { [ "$(row_state loop)" = "absent" ]; }
-    TAIL=$(read_tail)
-    LAST="$TAIL"
+    stop_check() { [ "$(row_state loop)" = "absent" ]; }   # durable confirm: loop row GONE
+    # errexit-safe poll (HIGH-2): candidate tests ride inside `if` so a non-matching tail cannot abort
     for i in $(seq 1 "$POLL_N"); do
-      sleep "$POLL_SECS"
-      LAST=$(read_tail)
-      [ -n "$LAST" ] && [ "$LAST" != "${B_TAIL:-}" ] && { printf '%s' "$LAST" | grep -qE '✓ Loop stopped\.|No active loop\.' && break; }
+      sleep "$POLL_SECS"; LAST=$(read_tail)
+      if [ -n "$LAST" ] && [ "$LAST" != "${B_TAIL:-}" ] && printf '%s' "$LAST" | grep -qE '✓ Loop stopped\.|No active loop\.'; then break; fi
     done
-    if printf '%s' "$LAST" | grep -q '✓ Loop stopped\.'; then
-      echo "STOP ok: NATIVE: $LAST"
-      exit 0
+    # ALREADY keys on durable PRE-SEND fact (PRE_LOOP); a PRESENT row demands BOTH fresh native AND durable absence.
+    if [ "$PRE_LOOP" = "absent" ]; then echo "ALREADY: no active loop — nothing to stop"; echo "NATIVE: $LAST"; exit 0; fi
+    if [ "$LAST" != "${B_TAIL:-}" ] && printf '%s' "$LAST" | grep -qE '✓ Loop stopped\.|No active loop\.' && stop_check; then
+      case "$LAST" in *'No active loop.'*) echo "ALREADY: fresh No-active + durable absent";; *) echo "STOP ok";; esac
+      echo "NATIVE: $LAST"; exit 0
     fi
-    if printf '%s' "$LAST" | grep -q 'No active loop\.'; then
-      echo "ALREADY: no active loop — nothing to stop"
-      echo "NATIVE: $LAST"
-      exit 0
-    fi
-    echo "FATAL: stop not confirmed within budget ($POLL_N x ${POLL_SECS}s)"
+    echo "FATAL: stop not confirmed within budget ($POLL_N x ${POLL_SECS}s): no fresh native [✓ Loop stopped.|No active loop.] + durable loop:<$SESSION_ID> absent"
     exit 1;;
 esac
