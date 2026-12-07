@@ -581,12 +581,16 @@ INSTR=$(instr_for stopf)
 ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
 new_fixture "$ROW" ""
 PLOG="$ROOT/stoppolls"; rm -f "$PLOG"
+# pin the budget: SET_CONFIRM_POLL_N used to leak 2 from an earlier test via bash
+# function-call assignment persistence; run_cc now forwards uniformly (empty=unset),
+# so this test pins its own budget explicitly (2 polls x 0s for speed).
+SET_CONFIRM_POLL_N=2 SET_CONFIRM_POLL_SECS=0 \
 FK_POLL_LOG="$PLOG" FK_READ_TEXT='still running' run_cc "$S" stop
 assert "stop_unconfirmed_exit1" 1 "$RC" "$OUT"
 assert_contains "stop_unconfirmed_message" "FATAL: stop not confirmed within budget" "$OUT"
 # poll log: EVERY `agent read` logs a line — 1 baseline + POLL_N polls
 assert "stop_unconfirmed_full_budget" "3" \
-  "$(wc -l < "$PLOG" | tr -d ' ')" "1 baseline read + 2 polls (POLL_N=2): errexit abort after ONE poll is the bug"
+  "$(wc -l < "$PLOG" | tr -d ' ')" "1 baseline read + 2 polls (pinned POLL_N=2): errexit abort after ONE poll is the bug"
 assert "stop_unconfirmed_elapsed" 0 \
   "$([ "$(wc -l < "$PLOG" | tr -d ' ')" -ge 3 ] && echo 0 || echo 1)" "budget consumed"
 
