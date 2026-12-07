@@ -67,6 +67,39 @@ open-source library coverage in phase 2.
 This evidence informs, but does not replace, user intent. Finish phase 1 with a proposed
 functional scope and acceptance outcomes; do not create task files or a DAG.
 
+Verify every NAMED surface the design will drive - a slash command a controller/sender
+will type, a durable-state key a confirmation check will read - against the TARGET build
+itself, never against handoff docs or memory: grep the pinned checkout's retired-command
+registry (a retired name answers a notice string and runs nothing on any surface, while
+the durable rows it left behind keep firing through their own drivers), and read the live
+ancillary rows read-only (`loop:`/`heartbeat:`/`goal:` rows key on the session's opaque
+id, resolvable from the sessions table by the pinned chat id - never the chat id itself,
+and the active-row inventory frequently contradicts the documentation). A design frozen
+on a dead surface or a wrong key surfaces only as a first-runtime failure.
+
+During discovery, distinguish the TRACKED source of every artifact the campaign will
+touch from its INSTALLED copy (an installed skill under the Hermes home, home-data
+tooling, generated configs). An edit made only to the installed copy is volatile: a
+skill sync, reinstall, or home rebuild silently drops it, and the mandatory step or
+fix disappears exactly when a later session needs it. If the intended edit point exists
+only as an installed copy, the plan must pin the content as tracked files in a
+repository (the fork's `skills/<name>/` or equivalent) and treat applying it to the
+installed location as a deployment step made FROM those tracked sources - and discovery
+must verify whether a previously installed edit was already lost this way before
+assuming it is still in effect. Diff EVERY artifact file between the tracked and
+installed copies - `references/` and `templates/` included, not just the main SKILL file:
+either side can be ahead, and when the installed copy is ahead, backport it into the
+tracked source AS THE BASE before planning edits - planning from the tracked side's
+older text silently targets the retired surface, and the next sync reverts the installed
+copy to it.
+
+Run ALL code discovery (grep, symbol trace, suite probe) against the EXECUTION
+worktree, resolved via `git worktree list` — not the main checkout: when the main
+checkout is a planning-package home (frozen `[freeze]` commits on a planning branch
+while campaign code lives on the execution branch's worktree), the main checkout's
+source tree silently carries PRE-campaign code, and a grep there returns false
+"missing" conclusions that propagate into INTENT as wrong facts.
+
 ## 2. Web research and architecture
 
 Web research is MANDATORY for every campaign. Scale breadth and depth to novelty, size,
@@ -132,6 +165,22 @@ Produce an architecture proposal grounded in BOTH repository evidence and resear
 - map each significant decision to intent, repository evidence, and/or cited research;
 - identify assumptions and unresolved technical unknowns; resolve them before DAG creation
   or escalate decisions that materially affect the requested outcome.
+
+When a gate contract names a precondition stored by a LATER stage of the same run (e.g.
+a formulated question written by `insert_or_refresh` during the run), spell out the
+fresh-input path — publication → formulation → verification → re-decide — and evaluate
+the predicate at the stage where the artifact already exists, stating explicitly that
+prior-run artifacts are NOT an entry condition. A critic reads "requires a saved question"
+plus "matrix fires before the researcher call" as entry-impossible for every first-time
+input and files it blocking. If rule branches must produce the same artifact type from
+different sources (an LLM formulation in one branch, a deterministic config-lexicon
+string in another), give each branch its own source in the contract — a validator wording
+that allows only one branch's source contradicts the visibility requirement of the others.
+When a rule spans two independent layers (e.g. card decision vs research-task status),
+scope per-point rules to the LAYER that owns the decision and say so ("card-level awaiting
+rows created by the re-decide matrix") — a blanket table-wide "new rows only when X"
+contradicts the unchanged sibling-layer path that legitimately creates such rows on the
+fresh-input path, and the critic files the conflict.
 
 Architecture is a means to satisfy intent, never authority to redefine it. If a preferred
 pattern conflicts with an explicit user desire, revise the architecture while preserving the
@@ -202,6 +251,11 @@ edges and exclusive resources explicit. Pin approved dependencies (exact package
 constraint, purpose) in the shared contracts; workers never install unapproved packages, and
 manifest + lockfile updates live in a dedicated prerequisite task or a serialized
 exclusive-resource slot so concurrent child worktrees never fight over lockfiles.
+Fix the CAMPAIGN-WIDE live-call cap in the acceptance contract at freeze, not per-task
+budgets alone: total + per-task split + reserve + mandatory per-call journal + explicit
+stop action at cap-minus-margin (stop, journal state, request operator extension). An
+operator asked to approve "a budget fixed later" bounces the gate, and summed per-task
+caps drift upward unnoticed.
 Decomposition must not introduce functionality that
 contradicts or exceeds approved intent without returning to the appropriate earlier phase.
 

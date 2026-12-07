@@ -279,7 +279,8 @@ execution session before any claim of autonomous monitoring. Option A: spawn the
 bounded event watcher with `notify=true` and prove the chain - at least one event
 exit AND one `SLICE_TIMEOUT` exit, each -> completion notification -> coordinator
 turn acting on the exit summary. Option B: a terminal controller (the operator, approved
-automation, or the safely pinned owning coordinator) installs `/heartbeat every 5m`
+automation, or the safely pinned owning coordinator) installs
+`/loop every 5m <instruction> --later --forever`
 with a bounded campaign instruction through the guarded, identity-verified Orca
 terminal path - the slash interface is user-side input and the coordinator model
 cannot type it - then TWO automatic no-nudge cycles with duty receipts,
@@ -288,6 +289,40 @@ heartbeat, an unverified watcher spawn, or a missing controller means the campai
 is NOT autonomous: say so. Full wakeup contract:
 [references/coordinator-heartbeat.md](references/coordinator-heartbeat.md). Full START
 contract: [references/handoff-and-start.md](references/handoff-and-start.md).
+
+**Mandatory chat-kind coordinator step (before the session is called autonomous).**
+For a chat-kind coordinator (the campaign chat served through the Orca chat
+gateway), immediately after kickoff and BEFORE declaring the session autonomous:
+
+1. Create the served directory with the campaign pins: `campaign-chat.env`
+   pinning `CAMPAIGN_CHAT_ID`, `ORCA_ASAR_DIR`, `CHAT_SEND_JS`,
+   `ORCA_USER_DATA_PATH`, `ORCA_CLI_PATH`, `ORCA_RUNTIME_ID`, and
+   `HERMES_STATE_DB` (state.db path, read-only use only), plus the dispatch-pinned
+   `runtime.json` (0700 on the directory).
+2. Copy the instruction template, instantiating the metavariables at copy time
+   (a plain `cp` does NOT instantiate them):
+
+   ```bash
+   sed -e 's/{prefix}/<prefix>/g' -e "s|<served>|<served-dir>|g" \
+     skills/acd/templates/chatkind_loop_instruction.md > <served-dir>/chatkind_loop_instruction.md
+   ```
+   (`{prefix}` becomes the campaign prefix, `<served>` the served dir path; the
+   template carries the same note.)
+3. Arm the backup loop timer through the controller with CONFIRMATION REQUIRED:
+
+   ```bash
+   campaign_controller.sh <served-dir> set <served-dir>/chatkind_loop_instruction.md 30m
+   ```
+
+   Exit 0 (native + durable all-field confirmation) is the only success; 1m is
+   allowed ONLY for acceptance runs, never for a production campaign.
+4. Run `campaign_controller.sh <served-dir> status` to capture the legacy
+   situation (`ROWS: loop=… legacy=…`) BEFORE the session is called autonomous.
+
+The watcher (Option A) stays the PRIMARY mechanism; the loop is a BACKUP tick
+only - it restores a vanished watcher (pid+start match) and watches lifecycle; it
+never replaces watcher verification. The chat-kind session is autonomous only when
+the watcher chain is proven AND the backup loop is confirmed.
 
 ### 8. Topology
 
@@ -362,13 +397,16 @@ sanctioned mechanisms - the observer never wakes anyone:
   idle token drain, no manual cleanup. Guardrails: at most ONE nudge per slice;
   the watcher never kills, merges, switches models, or remediates beyond that
   nudge; one watcher instance per slice.
-- **Option B: native session heartbeat.** `/heartbeat every 5m` with a bounded
+- **Option B: native session heartbeat.** `/loop every 5m <instruction>
+  --later --forever` with a bounded
   instruction in the execution session: sole-writer fresh poll per cycle,
   timestamped duty receipts, WATCH task membership updated at every
   dispatch/integration transition; installed and cleared only through the guarded
   terminal-controller path, with controller identity and duty receipts persisted
-  in state; the controller clears or pauses the heartbeat at
-  completed/paused/needs-user states so idle cycles never burn tokens.
+  in state; the controller stops the loop at
+  completed/paused/needs-user states so idle cycles never burn tokens
+  (`/loop stop`; twice on a dual-row session - pausing the loop does NOT unlock
+  legacy controls).
 
 Full contract (both options, verification standards, forbidden patterns):
 [references/coordinator-heartbeat.md](references/coordinator-heartbeat.md).
@@ -619,9 +657,9 @@ Endgame and cleanup contract:
   can distinguish a genuine START from merely pasted handoff contents; an operator
   who has to assemble the command himself costs a round trip and risks the fresh
   session treating the handoff dump as informative, not as START.
-- Pretending to type: printing `/heartbeat ...` in a coordinator reply, or running
+- Pretending to type: printing `/loop ...` in a coordinator reply, or running
   heartbeat strings as shell commands, is not control - the slash is installed,
-  paused, and cleared only by an identity-verified terminal controller
+  paused, and stopped only by an identity-verified terminal controller
   (`orca-ide terminal list/send` to the exact owner terminal plus read-back of the
   native response; no SQL/state edits; ambiguous identity means no send); with no
   controller the campaign is not autonomous - request operator assist.
@@ -1293,10 +1331,11 @@ Endgame and cleanup contract:
   least one full event exit AND one `SLICE_TIMEOUT` exit, each -> coordinator-turn
   cycle acting on the exit summary, fresh handle verification at every respawn, and
   NO respawn at terminal campaign states - a timeout-only run never exercises event
-  detection and proves nothing about events. Option B: two automatic no-nudge heartbeat cycles with
+  detection and proves nothing about events. Option B: two automatic no-nudge loop-timer
+  cycles with
   observer-timestamped duty receipts, completion/stall handling, stop control,
   installed via the guarded terminal-controller path with controller identity and
-  duty receipts persisted in state; the controller clears/pauses it at terminal
+  duty receipts persisted in state; the controller stops it at terminal
   campaign states, reading the actual response back from the terminal.
 - Start boundary: state lifecycle, sessions, and start records are coherent - start
   exists only in a distinct execution session whose recorded manifest hash matches the

@@ -83,6 +83,41 @@ Prerequisites: {{prereqs_or_null}}. Known blockers: {{blockers_or_null}}.
   authoritative; budget enforcement stays with the coordinator, not the scripts).
 - Remediation ladder: [../references/state-and-recovery.md](../references/state-and-recovery.md#remediation-and-non-convergence).
 
+## Wakeup mechanism + chat-kind loop pins (START checklist - do NOT skip)
+
+The execution session is NOT autonomous until EVERY box below is checked and the
+evidence is recorded in `{{prefix}}_EVENTS.jsonl`. For a chat-kind coordinator
+(campaign chat served through the Orca chat gateway) ALL boxes are mandatory;
+for a TUI-only coordinator the watcher boxes alone suffice.
+
+- [ ] **Watcher (Option A, PRIMARY)**: bounded watcher armed from
+      [../templates/bounded_watcher.sh](../templates/bounded_watcher.sh) via
+      `arm_watcher_wrapper.template` with FRESHLY verified handles; chain proven -
+      at least one event exit AND one `SLICE_TIMEOUT` exit, each -> completion
+      notification -> coordinator turn acting on the exit summary
+      ([../references/coordinator-heartbeat.md](../references/coordinator-heartbeat.md)).
+- [ ] **Served directory**: `<served-dir>` created (0700) with `campaign-chat.env`
+      pinning `CAMPAIGN_CHAT_ID`, `ORCA_ASAR_DIR`, `CHAT_SEND_JS`,
+      `ORCA_USER_DATA_PATH`, `ORCA_CLI_PATH`, `ORCA_RUNTIME_ID`, `HERMES_STATE_DB`
+      (read-only use only), plus the dispatch-pinned `runtime.json`.
+- [ ] **Instruction copied**: `cp skills/acd/templates/chatkind_loop_instruction.md
+      <served-dir>/`.
+- [ ] **Backup loop timer armed with CONFIRMATION**:
+      `campaign_controller.sh <served-dir> set <served-dir>/chatkind_loop_instruction.md 30m`
+      exited 0 (native `↻ Loop set (every 30m)` + durable `loop:<sid>` all-field
+      match, status=active). 1m is allowed ONLY for acceptance runs, never a
+      production campaign.
+- [ ] **Legacy situation captured**: `campaign_controller.sh <served-dir> status`
+      run and its `ROWS: loop=… legacy=…` recorded BEFORE the session is called
+      autonomous; a foreign timer means escalate/isolate, never overwrite.
+- [ ] **Auto-stop invariant acknowledged**: the routine tick never ends with
+      `LOOP_COMPLETE`; at paused/needs_operator/completed lifecycle the tick runs
+      `campaign_controller.sh <served-dir> pause` and replies `AUTO-STOP done | …`.
+- [ ] **Stop control proven**: `/loop stop` through the controller on the same
+      verified path answers `✓ Loop stopped.` (or `No active loop.` = ALREADY);
+      on a dual-row session the SECOND stop reaches the legacy row - pausing the
+      loop does NOT unlock legacy controls.
+
 ## Exact START prompt
 
 Hand this prompt to the user; the user pastes it into a NEW, clean coordinator session.
