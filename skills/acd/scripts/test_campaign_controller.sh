@@ -81,6 +81,11 @@ case "$*" in
     if [ -n "${FK_DEL_LOOP_AFTER:-}" ] && [ -n "${FK_DB:-}" ] && [ "$READ_N" -ge "$FK_DEL_LOOP_AFTER" ]; then
       sqlite3 "$FK_DB" "DELETE FROM state_meta WHERE key = 'loop:local-abc';" 2>/dev/null
     fi
+    # FK_DROP_TABLE_AFTER <n>: on the n-th read, DROP state_meta AFTER answering — emulates
+    # the table vanishing BETWEEN durable reads so the NEXT read fails mid-poll (R1).
+    if [ -n "${FK_DROP_TABLE_AFTER:-}" ] && [ -n "${FK_DB:-}" ] && [ "$READ_N" -ge "$FK_DROP_TABLE_AFTER" ]; then
+      sqlite3 "$FK_DB" "DROP TABLE IF EXISTS state_meta;" 2>/dev/null
+    fi
     if [ -n "${FK_MUTATE_DB:-}" ] && [ -n "${FK_DB:-}" ]; then
       KEY="${FK_MUTATE_DB%%|*}"; REST="${FK_MUTATE_DB#*|}"
       FIELD="${REST%%|*}"; VAL="${REST#*|}"
@@ -996,6 +1001,107 @@ if [ -n "$REAL_NODE" ] && "$REAL_NODE" --version >/dev/null 2>&1; then
 else
   echo "SKIP chatsend M1 tests: no usable node on PATH"
 fi
+
+# --- r5 micro-round ---------------------------------------------------------------
+echo "== r5 =="
+
+# R1: stop poll ENVIRONMENT propagation. A read failure DURING the poll must exit 2
+# immediately ("durable read failed (stop poll)"), never demote to ordinary failed
+# rounds. Pre-r5 the poll's stop_check swallowed row_state's exit 2 inside $() —
+# the failed read read as "absent" and the budget burned to the FATAL exit 1.
+# Injection: FK_DROP_TABLE_AFTER=3 drops state_meta during read 3 (the FIRST poll
+# read; read 1 = baseline, read 2 = PRE_LOOP — both still see the intact table), so
+# read 4's (poll 2's) durable read fails MID-POLL with the poll loop already running.
+INSTR=$(instr_for r1prop)
+ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
+new_fixture "$ROW" ""
+PLOG="$ROOT/r1polls"; rm -f "$PLOG"
+FK_POLL_LOG="$PLOG" FK_DB="$FXSTATE" FK_DROP_TABLE_AFTER=3 SET_CONFIRM_POLL_N=4 SET_CONFIRM_POLL_SECS=0 \
+  FK_READ_TEXT='still running' run_cc "$S" stop
+assert "r1_stop_poll_read_failure_exit2" 2 "$RC" "$OUT"
+assert_contains "r1_stop_poll_message" "durable read failed (stop poll)" "$OUT"
+
+# R2: ALREADY must exit BEFORE the poll loop — the durable fact was captured pre-send;
+# no loop row = nothing to stop, the poll budget must not be burned. Poll log must hold
+# ONLY the baseline read (1 line) when PRE_LOOP=absent.
+new_fixture "" ""
+PLOG="$ROOT/r2polls"; rm -f "$PLOG"
+FK_POLL_LOG="$PLOG" FK_READ_TEXT='No active loop.' run_cc "$S" stop
+assert "r2_already_exits_before_poll" 0 "$RC" "$OUT"
+assert_contains "r2_already_line" "ALREADY: no active loop" "$OUT"
+assert "r2_already_no_poll_budget_burned" "1" \
+  "$(wc -l < "$PLOG" | tr -d ' ')" "poll log must hold ONLY the baseline read (pre-send); zero poll reads"
+
+# R3: status settles the native tail against the PRE-SEND baseline (short poll,
+# min(POLL_N,3)); the reported line must be the SETTLED one, not the first stale read.
+# Fresh text lands on read 2: pre-r5 a single immediate read reported the stale line.
+INSTR=$(instr_for r3settle)
+ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
+new_fixture "$ROW" ""
+PLOG="$ROOT/r3polls"; rm -f "$PLOG"
+FK_POLL_LOG="$PLOG" FK_FIRST_TEXT='loop: active every 1m' FK_READ_TEXT='loop: status fresh after lag' \
+  SET_CONFIRM_POLL_N=3 SET_CONFIRM_POLL_SECS=0 run_cc "$S" status
+assert "r3_status_settled_exit0" 0 "$RC" "$OUT"
+assert_contains "r3_status_reports_settled_line" "NATIVE: loop: status fresh after lag" "$OUT"
+assert "r3_status_rows_intact" "ROWS: loop=active legacy=absent" "$(printf '%s' "$OUT" | grep '^ROWS:')"
+
+# R5: resolver atomic-write failure branch must exit EXPLICITLY (set -u has no set -e:
+# a group's status is its last command — a successful trailing statement masked the
+# failure). Unwritable target dir -> non-zero rc + loud message; stale env untouched.
+AR5="$RDIR/r5atomic"; mkdir -p "$AR5/ro-out" "$AR5/ff"
+ensure_live_pid
+AR5_PID="$STUB_OWNER_PID"
+SR5="$AR5/ro-out/watcher.env"; printf 'ORCA_PROFILE_DIR=/stale/r5\n' > "$SR5"
+printf '{"runtimeId": "%s", "pid": "%d"}' "$RID" "$AR5_PID" > "$AR5/ff/orca-runtime.json"
+cat > "$AR5/pgrep" <<STUB
+#!/bin/bash
+echo $AR5_PID
+STUB
+chmod +x "$AR5/pgrep"
+cat > "$AR5/ps" <<STUB
+#!/bin/bash
+case "\$1 \$2 \$3" in
+  *"-p $AR5_PID"*) echo "provider-exec --x y ORCA_USER_DATA_PATH=$AR5/ff OTHER_ENV=1"; echo "/Applications/Orca.app/Contents/MacOS/Orca --profile $AR5/ff" ;;
+esac
+STUB
+chmod +x "$AR5/ps"
+chmod 555 "$AR5/ro-out"
+R5_LOG=$(PATH="$AR5:$RDIR/stub:$PATH" HOME="$ROOT/no-home" /bin/bash "$HERE/orca_runtime_resolver.sh" "$RID" "$AR5/ro-out/watcher.env" 2>&1)
+R5_RV=$?
+chmod 755 "$AR5/ro-out"
+assert "r5_atomic_write_failure_exits_explicit" 1 "$([ "$R5_RV" -ne 0 ] && echo 1 || echo 0)" "rc=$R5_RV: $R5_LOG"
+assert_contains "r5_atomic_write_failure_message" "cannot write env file" "$R5_LOG"
+assert "r5_atomic_write_stale_env_untouched" "ORCA_PROFILE_DIR=/stale/r5" "$(cat "$SR5")"
+
+# R4: a recycled pid whose command does NOT look like the pinned runtime's own orca
+# invocation (plain sleep holding an Orca.app substring is exercised by pidid above;
+# here the command lacks BOTH the resolved CLI path and any orca binary token) must be
+# SKIPPED even though the pid is alive and grep-able as Orca-ish. The live candidate wins.
+ensure_live_pid
+R4_LIVE_PID="$SLEEP_PID"
+R4_STALE_PID="$STUB_OWNER_PID"
+printf '{"runtimeId": "%s", "pid": "%d"}' "$RID" "$R4_STALE_PID" > "$RDIR/notmycli profile/orca-runtime.json" 2>/dev/null || { mkdir -p "$RDIR/notmycli profile"; printf '{"runtimeId": "%s", "pid": "%d"}' "$RID" "$R4_STALE_PID" > "$RDIR/notmycli profile/orca-runtime.json"; }
+mkdir -p "$RDIR/live4 profile"
+printf '{"runtimeId": "%s", "pid": "%d"}' "$RID" "$R4_LIVE_PID" > "$RDIR/live4 profile/orca-runtime.json"
+cat > "$RDIR/stub4bin_pgrep" <<STUB
+#!/bin/bash
+printf '%s\n' "$R4_STALE_PID" "$R4_LIVE_PID"
+STUB
+mkdir -p "$RDIR/bin4"; mv "$RDIR/stub4bin_pgrep" "$RDIR/bin4/pgrep"; chmod +x "$RDIR/bin4/pgrep"
+cat > "$RDIR/bin4/ps" <<STUB
+#!/bin/bash
+case "\$1 \$2 \$3" in
+  *"-p $R4_STALE_PID"*) echo "provider-exec --x y ORCA_USER_DATA_PATH=$RDIR/notmycli profile OTHER_ENV=1"; echo "/Applications/Orca.app/Contents/MacOS/TotallyUnrelatedHelper --worker" ;;
+  *"-p $R4_LIVE_PID"*)  echo "provider-exec --x y ORCA_USER_DATA_PATH=$RDIR/live4 profile OTHER_ENV=1"; echo "/Applications/Orca.app/Contents/MacOS/Orca --profile $RDIR/live4 profile" ;;
+esac
+STUB
+chmod +x "$RDIR/bin4/ps"
+R4_OUT="$RDIR/out-r4.env"
+R4_LOG=$(PATH="$RDIR/bin4:$RDIR/stub:$PATH" HOME="$ROOT/no-home" /bin/bash "$HERE/orca_runtime_resolver.sh" "$RID" "$R4_OUT" 2>&1)
+R4_RV=$?
+assert "r4_lookalike_stale_pid_skipped" 0 "$R4_RV" "$R4_LOG"
+assert "r4_lookalike_live_candidate_matched" "$RDIR/live4 profile" \
+  "$(sed -n "s/^ORCA_PROFILE_DIR='\\(.*\\)'\$/\\1/p" "$R4_OUT" 2>/dev/null)"
 
 echo
 echo "SUMMARY: PASS=$PASS FAIL=$FAIL"

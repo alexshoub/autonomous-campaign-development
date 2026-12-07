@@ -54,10 +54,16 @@ while IFS= read -r dir; do
   rid="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("runtimeId",""))' "$dir/orca-runtime.json" 2>/dev/null)"
   rpid="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("pid",""))' "$dir/orca-runtime.json" 2>/dev/null)"
   if [ "$rid" = "$RUNTIME_ID" ] && [ -n "$rpid" ] && kill -0 "$rpid" 2>/dev/null \
-    && ps -ww -p "$rpid" -o command= 2>/dev/null | grep -q 'Orca\.app'; then
-    # kill -0 only proves SOME process owns the pid: a recycled pid on a stale
-    # orca-runtime.json must not shadow live instances — the pid's command line
-    # must actually look like the Orca app (desktop binary or a helper).
+    && PCMD="$(ps -ww -p "$rpid" -o command= 2>/dev/null)" \
+    && case "$PCMD" in
+      # the candidate's command line must look like the pinned runtime's OWN orca
+      # invocation: names the resolved CLI binary, or is the Orca desktop binary,
+      # or carries an orca-named binary token — not merely any Orca.app-ish process.
+      *"$CLI"*|*Orca\.app/Contents/MacOS/Orca*) true;;
+      *) printf '%s' "$PCMD" | grep -Eq '(^|[ /])orca(-[A-Za-z0-9]+)*( |$)';;
+    esac; then
+    # kill -0 only proves SOME process owns the pid: a recycled pid on a stale orca-runtime.json
+    # must not shadow live instances (r5 R4). Mismatch -> candidate skipped as stale.
     MATCH="$dir"; RUNTIME_PID="$rpid"; break
   fi
 done < "$CANDIDATES"
@@ -82,11 +88,22 @@ esc_squoted() {  # esc_squoted <value> -> value safe inside '...'
   printf '%s' "$out$v"
 }
 
-{
-  printf "ORCA_CLI_PATH='%s'\n" "$(esc_squoted "$CLI")"
-  printf "ORCA_PROFILE_DIR='%s'\n" "$(esc_squoted "$MATCH")"
-  printf "ORCA_RUNTIME_PID='%s'\n" "$(esc_squoted "$RUNTIME_PID")"
-} > "${OUT}.tmp.$$" \
-  && { [ ! -d "$OUT" ] && mv -f "${OUT}.tmp.$$" "$OUT" || { rm -f "${OUT}.tmp.$$"; echo "ERROR: env file target $OUT is an existing directory" >&2; exit 2; }; } \
-  || { rm -f "${OUT}.tmp.$$" 2>/dev/null; echo "ERROR: cannot write env file $OUT — aborting so a STALE env file is never consumed" >&2; exit 2; }
+# 5) Atomic write with EXPLICIT failure exits. Under `set -u` (no `set -e`) a { … }
+#    group's exit status is only its LAST command — a failed statement followed by a
+#    successful one inside the same group would MASK the failure. Every failure path
+#    here ends in its own `exit`, and a stale env file is never left consumable.
+write_env() {
+  { printf "ORCA_CLI_PATH='%s'\n" "$(esc_squoted "$CLI")"
+    printf "ORCA_PROFILE_DIR='%s'\n" "$(esc_squoted "$MATCH")"
+    printf "ORCA_RUNTIME_PID='%s'\n" "$(esc_squoted "$RUNTIME_PID")"
+  } > "${OUT}.tmp.$$" \
+    || { rm -f "${OUT}.tmp.$$" 2>/dev/null; echo "ERROR: cannot write env file $OUT — aborting so a STALE env file is never consumed" >&2; exit 2; }
+  if [ -d "$OUT" ]; then
+    rm -f "${OUT}.tmp.$$" 2>/dev/null
+    echo "ERROR: env file target $OUT is an existing directory" >&2; exit 2
+  fi
+  mv -f "${OUT}.tmp.$$" "$OUT" \
+    || { rm -f "${OUT}.tmp.$$" 2>/dev/null; echo "ERROR: cannot write env file $OUT — aborting so a STALE env file is never consumed" >&2; exit 2; }
+}
+write_env
 echo "resolved: profile=$MATCH pid=$RUNTIME_PID" >&2

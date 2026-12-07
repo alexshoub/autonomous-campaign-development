@@ -1,31 +1,29 @@
 #!/bin/bash
-# campaign_controller.sh — the ONLY wakeup-timer sender for a campaign chat-kind session. Speaks the
-# LIVE /loop surface exclusively: /heartbeat and /hb are RETIRED on Hermes 0.23.6 (commands.py:382-410).
+# campaign_controller.sh — the ONLY wakeup-timer sender for a campaign chat-kind session; the LIVE
+# /loop surface exclusively (/heartbeat and /hb are RETIRED on Hermes 0.23.6, commands.py:382-410).
 # Per-campaign pins live in <served-dir>/campaign-chat.env: CAMPAIGN_CHAT_ID, ORCA_ASAR_DIR,
 # CHAT_SEND_JS, ORCA_USER_DATA_PATH, ORCA_CLI_PATH, ORCA_RUNTIME_ID, HERMES_STATE_DB (+ optional HERMES_CHAT_ID).
 # ONE verified profile for EVERYTHING (agent show, send, read): ORCA_USER_DATA_PATH; runtime file
-# $ORCA_USER_DATA_PATH/orca-runtime.json. Verifications before ANY send: target session ==
-# CAMPAIGN_CHAT_ID (chat-send-campaign.js double-checks); runtime binding (pinned orca-runtime.json
-# runtimeId == ORCA_RUNTIME_ID with a live pid; `orca agent show` _meta.runtimeId == pinned);
-# sqlite3 + python3 present; HERMES_STATE_DB pinned/existing/openable; ALL durable reads READ-ONLY
-# (`file:...?mode=ro`).
-# Usage: campaign_controller.sh <served-dir> set <instruction-path> [interval]|status|pause|resume|stop
-#   interval default 30m (tests may pass shorter, e.g. 1m); non-set -> the literal /loop <cmd>
+# $ORCA_USER_DATA_PATH/orca-runtime.json. Before ANY send: target == CAMPAIGN_CHAT_ID
+# (chat-send-campaign.js double-checks); runtime binding (pinned orca-runtime.json runtimeId ==
+# ORCA_RUNTIME_ID with a live pid; `orca agent show` _meta.runtimeId == pinned); sqlite3 + python3
+# present; HERMES_STATE_DB pinned/existing/openable; ALL durable reads READ-ONLY (`file:...?mode=ro`).
+# Usage: campaign_controller.sh <served-dir> set <instruction-path> [interval]|status|pause|resume|stop —
+#   interval default 30m (tests may pass 1m); non-set -> the literal /loop <cmd>
 # Return contract: 0 ok (confirmed; stop confirmed or ALREADY); 3 REFUSED (pin violation, foreign
 # timer, interval below minimum, unusable env pin); 1 NO CONFIRMATION (nothing landed within the
 # poll budget); 2 ENVIRONMENT (sqlite3/python3/node missing, pins unusable, durable read failed,
-# malformed durable row, unparsable runtime json, unreadable campaign-chat.env).
+# malformed row, unparsable runtime json, unreadable campaign-chat.env).
 # set runs as ONE tracked process: pre-checks -> baseline tail -> send -> poll (native candidate +
 # MANDATORY durable all-field verify) until confirmation or budget; interval compared NUMERICALLY
 # (loop rows float "1800.0", legacy heartbeat rows int "1800"), status must be active. FAILED
 # DURABLE READS AND MALFORMED PRESENT ROWS ARE ENVIRONMENT (exit 2) EVERYWHERE — never fail-open
-# as absent (that would skip the foreign-timer guard / fake stop ALREADY).
-# status prints NATIVE verbatim plus "ROWS: loop=<absent|active|paused> legacy=<absent|active|paused>"
-# derived ONLY from durable DB facts (render discrimination is impossible: with --forever a loop
-# renders exactly like a legacy row, loops.py:422 vs 695). pause/resume need fresh native reply +
-# durable tiebreak on the touched row (loop:<sid> when present, else heartbeat:<sid>).
-# stop: native tail ("✓ Loop stopped." / "No active loop.") is CANDIDATE only; stop_check (durable
-# row_state loop == absent) is the MANDATORY tiebreak: stopped+absent = STOP ok, No-active+absent = ALREADY, else 1.
+# as absent (that would skip the foreign-timer guard / fake stop ALREADY). status settles NATIVE
+# against the pre-send baseline before printing (r5); ROWS come only from durable DB facts
+# (with --forever a loop renders exactly like a legacy row, loops.py:422 vs 695); pause/resume
+# tiebreak on loop:<sid> when present, else heartbeat:<sid>.
+# stop: native tail is CANDIDATE only; durable loop row == absent is the MANDATORY tiebreak (r5: inline re-check
+# every round, exit 2 on read failure): stopped+absent=STOP ok, No-active+absent=ALREADY.
 set -euo pipefail
 SERVED="${1:?usage: campaign_controller.sh <served-dir> set|status|pause|resume|stop [args]}"
 CMD="${2:?usage: campaign_controller.sh <served-dir> set|status|pause|resume|stop [args]}"
@@ -34,8 +32,7 @@ POLL_N="${SET_CONFIRM_POLL_N:-12}"; POLL_SECS="${SET_CONFIRM_POLL_SECS:-5}"; MIN
 # --- environment pins (exit 2) ------------------------------------------------
 command -v sqlite3 >/dev/null 2>&1 || { echo "FATAL: sqlite3 CLI not found"; exit 2; }
 command -v python3 >/dev/null 2>&1 || { echo "FATAL: python3 CLI not found"; exit 2; }
-# every required pin checked EXPLICITLY (exit 2), never a set -u abort (exit 1). Pins come from
-# campaign-chat.env; the ambient env is IRRELEVANT (a leaked pin must not satisfy a deleted one).
+# every required pin checked EXPLICITLY (exit 2), never a set -u abort (exit 1); ambient env IRRELEVANT (a leaked pin must not satisfy a deleted pin): unset BEFORE sourcing, re-check after.
 ENV_FILE="$SERVED/campaign-chat.env"
 [ -f "$ENV_FILE" ] || { echo "FATAL: campaign-chat.env missing: $ENV_FILE"; exit 2; }
 unset CAMPAIGN_CHAT_ID ORCA_ASAR_DIR CHAT_SEND_JS ORCA_USER_DATA_PATH ORCA_CLI_PATH ORCA_RUNTIME_ID HERMES_STATE_DB HERMES_CHAT_ID 2>/dev/null || true
@@ -69,11 +66,10 @@ SHOW=$(ORCA_USER_DATA_PATH="$ORCA_USER_DATA_PATH" "$ORCA_CLI_PATH" agent show "$
 [ "$SHOW" = "$ORCA_RUNTIME_ID" ] || { echo "REFUSED: chat $CAMPAIGN_CHAT_ID runtimeId ($SHOW) != pinned $ORCA_RUNTIME_ID"; exit 3; }
 
 # --- durable helpers (READ-ONLY state db) -------------------------------------
-# Sessions resolve by BOUND lookup (sqlite3 .param on stdin; on macOS sqlite3 the dot-commands
-# must ride the input stream, not -cmd before the ro URI). The charset guard runs first: a value
-# that could break the quoted dot-command never reaches it, and a failed .param runs no statement.
-# RESOLUTION_PIN: durable lookups key on sessions.chat_id — CAMPAIGN_CHAT_ID itself on gateway-routed
-# chats; on ACP-bridged chats the gateway registers its OWN local-… chat_id, named by optional HERMES_CHAT_ID.
+# Sessions resolve by BOUND lookup (sqlite3 .param on stdin; on macOS the dot-commands must ride
+# the input stream). Charset guard first: a value that could break the quoted dot-command never
+# reaches it. RESOLUTION_PIN: lookups key on sessions.chat_id — CAMPAIGN_CHAT_ID on gateway-routed
+# chats; ACP-bridged chats get the gateway's OWN local-… id, named by HERMES_CHAT_ID if set.
 RESOLUTION_CHAT_ID="${HERMES_CHAT_ID:-$CAMPAIGN_CHAT_ID}"
 case "$RESOLUTION_CHAT_ID" in
   *[!A-Za-z0-9_-]*|"") echo "REFUSED: resolution chat id outside [A-Za-z0-9_-]+"; exit 3;;
@@ -86,17 +82,16 @@ resolve_session_id() {
   printf '%s' "$out" | tail -n 1
 }
 SESSION_ID=$(resolve_session_id)
-# resolved id keys every durable WHERE (meta_value binds the key via .param): a DB-supplied id
-# outside [A-Za-z0-9_-]+ is second-order injection — refuse.
+# a DB-supplied id outside [A-Za-z0-9_-]+ is second-order injection — refuse (it keys every durable WHERE)
 case "$SESSION_ID" in
   *[!A-Za-z0-9_-]*) echo "REFUSED: resolved session id outside [A-Za-z0-9_-]+"; exit 3;;
 esac
 # refusal names the id ACTUALLY searched (the resolution id), not the campaign pin
 [ -n "$SESSION_ID" ] || { echo "REFUSED: no session row resolves chat_id $RESOLUTION_CHAT_ID"; exit 3; }
 
-# meta_value: sqlite3 FAILURE (SQLITE_BUSY on concurrent gateway commits, lock, corruption) exits 2
-# — a failed read NEVER fails open as "absent" (that would skip the set step-0 foreign-timer guard,
-# fake a stop ALREADY). Key bound via .param (never interpolated into SQL) — same as resolve_session_id.
+# meta_value: sqlite3 FAILURE (SQLITE_BUSY on concurrent gateway commits, lock, corruption) exits 2 —
+# a failed read NEVER fails open as "absent" (would skip the foreign-timer guard / fake stop ALREADY).
+# Key bound via .param (never interpolated into SQL).
 meta_value() {  # meta_value <key> -> raw value or ""
   local out
   out=$(printf ".param init\n.param set :k '%s'\nSELECT value FROM state_meta WHERE key = :k;\n" "$1" \
@@ -114,9 +109,8 @@ except Exception: raise SystemExit(1)
 v=d.get(sys.argv[1]); print("" if v is None else v)' "$2"
 }
 
-# row_state <prefix> -> "active" | "paused" | "absent" (any other status -> absent). meta_value's
-# exit-2 dies only the $() SUBSHELL — re-check the capture: a failed durable read surfaces as
-# exit 2 here too, never as absent; a PRESENT row whose json does not parse is exit 2, never absent.
+# row_state <prefix> -> "active" | "paused" | "absent" (other -> absent). meta_value's exit-2 dies
+# only its $() subshell — re-check the capture; malformed PRESENT row is exit 2, never absent.
 row_state() {
   local raw st
   raw=$(meta_value "$1:$SESSION_ID") || exit 2
@@ -128,9 +122,9 @@ row_state() {
 # numeric_eq <a> <b> -> 0 when equal as numbers (float "1800.0" vs int "1800")
 numeric_eq() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a+0 == b+0) }'; }
 
-# check_loop_row <prompt-exact> <interval> <status> -> 0 iff the loop:<sid> row carries ALL
-# fields: session key, prompt EQUALITY (row stores the full path — a strict prefix of it must
-# not substring-match as its own), numeric interval, status. Failed read / malformed row -> 2.
+# check_loop_row <prompt-exact> <interval> <status> -> 0 iff the loop:<sid> row carries ALL fields:
+# prompt EQUALITY (a strict prefix of the stored path must not own-match), numeric interval, status.
+# Failed read / malformed row -> 2.
 check_loop_row() {
   local raw prompt interval st
   raw=$(meta_value "loop:$SESSION_ID") || exit 2
@@ -196,8 +190,8 @@ if [ "$CMD" = "set" ]; then
 fi
 
 # --- one send, then one tracked confirmation process ---------------------------
-# PATH node wins (honors pinned/aliased); ~/.hermes/tools fallback. for-loop over the glob, NOT
-# `ls <glob>`: a no-match glob aborts via errexit BEFORE the own FATAL below.
+# PATH node wins (honors pinned/aliased); ~/.hermes/tools fallback via for-loop over the glob (an
+# `ls <glob>` no-match aborts via errexit BEFORE the own FATAL below).
 NODE="$(command -v node 2>/dev/null || true)"
 if [ -z "$NODE" ]; then for c in "$HOME"/.hermes/tools/node-*/bin/node; do [ -x "$c" ] && NODE="$c" && break; done; fi
 [ -n "$NODE" ] || { echo "FATAL: node not found"; exit 2; }
@@ -228,9 +222,8 @@ if [ "$SEND_RC" -ne 0 ]; then
 fi
 
 # --- confirmation poll: ONE tracked process per command ------------------------
-# The durable checker is ONE OF THIS SCRIPT'S OWN FUNCTIONS, by name from a fixed set (never caller data).
-# A checker's exit 2 (read failure / malformed row) is ENVIRONMENT: it must ABORT the command as
-# exit 2 immediately, never be demoted to an ordinary failed poll round.
+# The checker is one of THIS SCRIPT'S OWN functions (never caller data); its exit 2 is ENVIRONMENT:
+# ABORT the command as exit 2 immediately, never demote it to an ordinary failed poll round.
 run_durable() {  # sets DURABLE_RC: 0 ok, 1 not-confirmed, 2 environment
   local fn="$1"; shift
   set +e; ( "$fn" "$@" ); DURABLE_RC=$?; set -e
@@ -265,9 +258,15 @@ case "$CMD" in
     echo "FATAL: set not confirmed within budget ($POLL_N x ${POLL_SECS}s): no fresh native «↻ Loop set» + durable loop:<$SESSION_ID> all-fields match — installation NOT counted"
     exit 1;;
   status)
-    NATIVE_OUT=$(read_tail)
+    # R3: the first post-send read can be STALE (gateway lag) — settle against the pre-send
+    # baseline: up to min(POLL_N,3) rounds until the tail DIFFERS or is unchanged (settled).
+    SETTLE_N=$(( POLL_N < 3 ? POLL_N : 3 )); SETTLE=$(read_tail)
+    for i in $(seq 1 "$SETTLE_N"); do
+      [ -n "$SETTLE" ] && [ "$SETTLE" != "${B_TAIL:-}" ] && break
+      sleep "$POLL_SECS"; SETTLE=$(read_tail)
+    done
     if ! LOOP_S=$(row_state loop) || ! LEGACY_S=$(row_state heartbeat); then echo "FATAL: durable read failed (status scan)" >&2; exit 2; fi
-    echo "NATIVE: $NATIVE_OUT"
+    echo "NATIVE: $SETTLE"
     echo "ROWS: loop=$([ "$LOOP_S" != "absent" ] && echo "$LOOP_S" || echo absent) legacy=$([ "$LEGACY_S" != "absent" ] && echo "$LEGACY_S" || echo absent)"
     exit 0;;
   pause|resume)
@@ -279,18 +278,19 @@ case "$CMD" in
     echo "FATAL: $CMD not confirmed within budget ($POLL_N x ${POLL_SECS}s): no fresh native [$MARK] + durable $TIEBREAK_PREFIX:<$SESSION_ID> status=$WANT"
     exit 1;;
   stop)
-    stop_check() { [ "$(row_state loop)" = "absent" ]; }   # durable confirm: loop row GONE
-    # errexit-safe poll (HIGH-2/r2 M-B; r4 F5): stop_check re-evaluated EVERY round until budget
-    # exhaustion; a candidate only breaks the WAIT (the gateway delete may land AFTER the render).
-    # LATCH: candidate+absent together is sticky — a regressing read never un-confirms.
-    LAST=""; CAND=""; LATCHED=0
+    # errexit-safe poll (HIGH-2/r2 M-B; r4 F5; r5 R1): the durable absence check is an INLINE capture
+    # re-check EVERY round — a $(row_state loop) helper dies only its subshell on a failed read, so the
+    # poll would misread ENVIRONMENT failure as a failed round. A candidate breaks the WAIT (the gateway
+    # delete may land AFTER the render); the break rides the candidate, so a regressing read can never
+    # un-confirm (LATCH). R2: ALREADY keys on the durable PRE-SEND fact — no row, nothing to stop: exit
+    # BEFORE burning the budget; a PRESENT row demands BOTH fresh native AND durable absence.
+    if [ "$PRE_LOOP" = "absent" ]; then echo "ALREADY: no active loop — nothing to stop"; echo "NATIVE: ${B_TAIL:-}"; exit 0; fi
+    LAST=""; CAND=""
     for i in $(seq 1 "$POLL_N"); do
       sleep "$POLL_SECS"; LAST=$(read_tail)
-      if stop_check && [ -n "$LAST" ] && [ "$LAST" != "${B_TAIL:-}" ] && printf '%s' "$LAST" | grep -qE '✓ Loop stopped\.|No active loop\.'; then CAND="$LAST"; LATCHED=1; break; fi
-      if [ "$LATCHED" = 1 ]; then break; fi
+      ST=$(row_state loop) || { echo "FATAL: durable read failed (stop poll)" >&2; exit 2; }
+      if [ "$ST" = "absent" ] && [ -n "$LAST" ] && [ "$LAST" != "${B_TAIL:-}" ] && printf '%s' "$LAST" | grep -qE '✓ Loop stopped\.|No active loop\.'; then CAND="$LAST"; break; fi
     done
-    # ALREADY keys on durable PRE-SEND fact (PRE_LOOP); a PRESENT row demands BOTH fresh native AND durable absence.
-    if [ "$PRE_LOOP" = "absent" ]; then echo "ALREADY: no active loop — nothing to stop"; echo "NATIVE: $LAST"; exit 0; fi
     if [ -n "$CAND" ]; then
       case "$CAND" in *'No active loop.'*) echo "ALREADY: fresh No-active + durable absent";; *) echo "STOP ok";; esac
       echo "NATIVE: $CAND"; exit 0
