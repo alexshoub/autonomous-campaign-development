@@ -31,9 +31,12 @@ while [ $# -gt 0 ]; do
 done
 export PI_CONFIG_FILES="${PI_CONFIG_FILES:+$PI_CONFIG_FILES:}@OVERLAY_PATH@"
 # non-fatal LOUD warning when the deploy substitution never happened: omp then
-# hard-errors on the missing overlay file, and the failure is self-explaining
+# hard-errors on the missing overlay file, and the failure is self-explaining.
+# The sentinel is SPLIT so a global @OVERLAY_PATH@ text replace cannot rewrite the
+# pattern itself (a raw literal here ALWAYS matched, warning on every good launch).
+sentinel="@OVERLAY""_PATH@"
 case "$PI_CONFIG_FILES" in
-  *@OVERLAY_PATH@*)
-    echo "WARNING [omp_cleanwrap.sh]: PI_CONFIG_FILES still contains the literal @OVERLAY_PATH@ placeholder — deploy substitution (writer-omp-overlay.yml path) was NOT applied; omp will fail on the missing overlay file." >&2;;
+  *"$sentinel"*)
+    echo "WARNING [omp_cleanwrap.sh]: PI_CONFIG_FILES still contains the literal placeholder — deploy substitution (writer-omp-overlay.yml path) was NOT applied; omp will fail on the missing overlay file." >&2;;
 esac
 exec "$OMP_BIN" "${args[@]}"

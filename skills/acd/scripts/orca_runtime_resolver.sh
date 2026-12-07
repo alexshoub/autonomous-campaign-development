@@ -87,6 +87,6 @@ esc_squoted() {  # esc_squoted <value> -> value safe inside '...'
   printf "ORCA_PROFILE_DIR='%s'\n" "$(esc_squoted "$MATCH")"
   printf "ORCA_RUNTIME_PID='%s'\n" "$(esc_squoted "$RUNTIME_PID")"
 } > "${OUT}.tmp.$$" \
-  && mv -f "${OUT}.tmp.$$" "$OUT" \
+  && { [ ! -d "$OUT" ] && mv -f "${OUT}.tmp.$$" "$OUT" || { rm -f "${OUT}.tmp.$$"; echo "ERROR: env file target $OUT is an existing directory" >&2; exit 2; }; } \
   || { rm -f "${OUT}.tmp.$$" 2>/dev/null; echo "ERROR: cannot write env file $OUT — aborting so a STALE env file is never consumed" >&2; exit 2; }
 echo "resolved: profile=$MATCH pid=$RUNTIME_PID" >&2

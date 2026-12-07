@@ -58,6 +58,9 @@ trap cleanup EXIT
 #                    DELETE the loop:local-abc row — emulates the gateway's durable
 #                    delete AFTER the send, landing on a chosen poll (1 baseline read
 #                    included in the count; 2 = first poll, 3 = second poll).
+#   FK_FLIP_BACK_AT <n>: from the n-th read on, FK_READ_TEXT is IGNORED and the tail
+#                    answers with the plain default ("baseline tail") — emulates a tail
+#                    REGRESSING after the native reply landed (stop-latch regression).
 #   FK_POLL_LOG      when set: append one line per controller read to that file
 #                    (poll-budget regression: counts how many polls actually ran).
 FAKE_ORCA="$BIN/orca"
@@ -91,6 +94,8 @@ case "$*" in
     if [ -n "${FK_READ_TEXT:-}" ] && [ ! -f "$FK_PDIR/.oneshot" ]; then
       : > "$FK_PDIR/.oneshot"
       printf '{"result": {"entries": [{"text": "%s"}]}}\n' "${FK_FIRST_TEXT:-baseline tail}"
+    elif [ -n "${FK_FLIP_BACK_AT:-}" ] && [ "$READ_N" -ge "$FK_FLIP_BACK_AT" ]; then
+      printf '{"result": {"entries": [{"text": "baseline tail"}]}}\n'
     else
       printf '{"result": {"entries": [{"text": "%s"}]}}\n' "${FK_READ_TEXT:-baseline tail}"
     fi;;
@@ -126,6 +131,7 @@ exec "$1" "${@:2}"
 FAKE
 chmod +x "$BIN/hang-exec-node"
 
+REAL_NODE="$(command -v node 2>/dev/null || true)"
 export PATH="$BIN:$PATH"
 
 OUT=""; RC=""; FXSTATE=""; S=""; FKSTATE_SNAPSHOT=""
@@ -140,7 +146,7 @@ run_cc() {  # run_cc <served> <args...> -> sets globals RC (exit code) and OUT (
   OUT=$(eval "SET_CONFIRM_POLL_N=\"\${SET_CONFIRM_POLL_N:-}\" SET_CONFIRM_POLL_SECS=\"\${SET_CONFIRM_POLL_SECS:-}\" \
     SEND_TIMEOUT_SECS=\"\${SEND_TIMEOUT_SECS:-}\" FK_READ_TEXT=\"\${FK_READ_TEXT:-}\" FK_FIRST_TEXT=\"\${FK_FIRST_TEXT:-}\" \
     FK_NODE_LOG=\"\${FK_NODE_LOG:-}\" FK_POLL_LOG=\"\${FK_POLL_LOG:-}\" FK_DB=\"\${FK_DB:-}\" FK_MUTATE_DB=\"\${FK_MUTATE_DB:-}\" \
-    FK_DEL_LOOP_AFTER=\"\${FK_DEL_LOOP_AFTER:-}\" FK_SHOW_RUNTIME=\"\${FK_SHOW_RUNTIME:-}\" PATH=\"\$PATH\" \
+    FK_DEL_LOOP_AFTER=\"\${FK_DEL_LOOP_AFTER:-}\" FK_SHOW_RUNTIME=\"\${FK_SHOW_RUNTIME:-}\" FK_FLIP_BACK_AT=\"\${FK_FLIP_BACK_AT:-}\" PATH=\"\$PATH\" \
     \"\$CC\" \"\$served\" $* " 2>&1)
   RC=$?
 }
@@ -801,8 +807,21 @@ else
   WRV=$?; printf '%s' "$WLOG"
 fi
 assert "wrapper_raw_placeholder_warns" 0 "$WRV" "$WLOG"
-assert_contains "wrapper_warning_mentions_placeholder" "@OVERLAY_PATH@" "$WLOG"
+assert_contains "wrapper_warning_mentions_placeholder" "literal placeholder" "$WLOG"
 assert_contains "wrapper_warning_on_stderr_nonfatal" "ARGS: [--model] [m] [--no-extensions]" "$WLOG"
+
+# H1 deployed-copy regression (closes the append-semantics gap too): a CORRECTLY
+# substituted wrapper (global sed @OVERLAY_PATH@ -> an existing overlay file) must NOT
+# warn, and a pre-existing PI_CONFIG_FILES must survive as `<pre>:<overlay>` (append,
+# never replace). The substituted copy cannot self-trigger: the sentinel is split.
+WDEPLOY="$WDIR/deployed-omp_cleanwrap.sh"
+OVERLAY="$WDIR/overlay.yml"; printf 'composer:\n  predictions: false\n' > "$OVERLAY"
+sed "s|@OVERLAY_PATH@|$OVERLAY|g" "$HERE/omp_cleanwrap.sh" > "$WDEPLOY"
+DLOG=$(OMP_BIN="$WDIR/omp" PATH="$WDIR:$PATH" PI_CONFIG_FILES=/pre/a.yml /bin/bash "$WDEPLOY" --model m 2>&1); DRV=$?
+assert "wrapper_deployed_no_warning" 0 "$DRV" "$DLOG"
+case "$DLOG" in *WARNING*) FAIL=$((FAIL+1)); echo "FAIL wrapper_deployed_silent: deployed copy must not warn";;
+  *) PASS=$((PASS+1)); echo "PASS wrapper_deployed_silent";; esac
+assert_contains "wrapper_deployed_appends_overlay" "ARGS: [--model] [m]" "$DLOG"
 
 # HIGH-A contract: the env-file write must fail LOUD. Unwritable OUT dir -> resolver
 # exits non-zero and a PRE-EXISTING watcher.env is NOT touched (pre-fix the redirect
@@ -861,6 +880,122 @@ F_RV=$?
 assert "pidid_stale_recycled_pid_skipped" 0 "$F_RV" "$F_LOG"
 assert "pidid_live_orca_candidate_matched" "$FDIR/live profile" \
   "$(sed -n "s/^ORCA_PROFILE_DIR='\\(.*\\)'\$/\\1/p" "$F_OUT" 2>/dev/null)"
+
+# --- r4: UNIFORM failure-mode contract (ENVIRONMENT = exit 2 everywhere) ----------
+echo "== r4 failure-mode contract =="
+
+# F3: missing campaign-chat.env -> exit 2 with FATAL naming the file
+new_fixture "" ""
+rm "$S/campaign-chat.env"
+run_cc "$S" status
+assert "envfile_missing_exit2" 2 "$RC" "$OUT"
+assert_contains "envfile_missing_message" "campaign-chat.env missing" "$OUT"
+
+# F3b: malformed (unsourceable) env file -> exit 2 (bash reports the quoting error itself)
+new_fixture "" ""
+printf "CAMPAIGN_CHAT_ID='unterminated\n" > "$S/campaign-chat.env"
+run_cc "$S" status
+assert "envfile_malformed_exit2" 2 "$RC" "$OUT"
+
+# F4: unparsable orca-runtime.json -> exit 2 (was: python abort -> exit 1)
+new_fixture "" ""
+printf 'this is not json' > "$(dirname "$FXSTATE")/profile/orca-runtime.json"
+run_cc "$S" status
+assert "runtime_json_malformed_exit2" 2 "$RC" "$OUT"
+assert_contains "runtime_json_malformed_message" "unparsable runtime file" "$OUT"
+
+# F2: PRESENT loop row with malformed json -> exit 2 everywhere it decides.
+# (a) stop: a malformed row must NOT be reported ALREADY (absent) — exit 2.
+INSTR=$(instr_for malrow)
+ROW='{prompt broken'
+new_fixture "$ROW" ""
+FK_READ_TEXT='✓ Loop stopped.' run_cc "$S" stop
+assert "malformed_row_stop_exit2" 2 "$RC" "$OUT"
+assert_contains "malformed_row_stop_message" "malformed durable row" "$OUT"
+
+# (b) set: a malformed row must NOT skip the foreign-timer guard — exit 2, no send.
+new_fixture "" ""
+sqlite3 "$FXSTATE" "INSERT INTO state_meta VALUES('loop:local-abc', '{\"prompt\": ');"
+LOG="$ROOT/malrowsetlog"; rm -f "$LOG"
+FK_NODE_LOG="$LOG" run_cc "$S" set "$(instr_for malrowset)" 1m
+assert "malformed_row_set_exit2" 2 "$RC" "$OUT"
+assert "malformed_row_set_no_send" 1 "$(send_logged "$LOG")"
+
+# F5a: durable-check exit 2 during the POLL must abort the whole command as 2
+# immediately (never demoted to a failed round). The delete lands AFTER the send
+# (FK_DEL_LOOP_AFTER=2), then state_meta is gone -> stop_check errors mid-poll.
+INSTR=$(instr_for f5a)
+ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
+new_fixture "$ROW" ""
+FK_DB="$FXSTATE" FK_DEL_LOOP_AFTER=2 run_cc "$S" stop
+sqlite3 "$FXSTATE" "DROP TABLE state_meta;" 2>/dev/null || true
+# rerun the SAME command against the table-less db: the poll's stop_check hits the
+# failed read path and must exit 2 immediately — either the direct meta_value FATAL
+# (first durable touch) or the run_durable abort line; both are the same contract.
+run_cc "$S" stop
+assert "poll_durable_fault_exit2" 2 "$RC" "$OUT"
+case "$OUT" in
+  *"durable check aborted"*|*"durable read failed"*) PASS=$((PASS+1)); echo "PASS poll_durable_fault_message";;
+  *) FAIL=$((FAIL+1)); echo "FAIL poll_durable_fault_message: no environment-fault line";;
+esac
+
+# F5b latch: native candidate + durable absence seen together on poll 1 must STAY
+# confirmed even when the tail later REGRESSES (flips back to the pre-stop text).
+INSTR=$(instr_for latch)
+ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
+new_fixture "$ROW" ""
+PLOG="$ROOT/latchpolls"; rm -f "$PLOG"
+# fake CLI knob: from read #3 on, the tail flips back to the baseline (regression)
+FK_FLIP_BACK_AT=3 FK_POLL_LOG="$PLOG" FK_DB="$FXSTATE" FK_DEL_LOOP_AFTER=2 \
+  FK_READ_TEXT='✓ Loop stopped.' run_cc "$S" stop
+assert "stop_latch_confirmed_despite_regression" 0 "$RC" "$OUT"
+assert_contains "stop_latch_output" "STOP ok" "$OUT"
+
+# F6: node missing entirely -> intended FATAL exit 2 (pre-fix: glob aborted via errexit).
+# PATH = bin dir with the coreutils the controller needs (absolute symlinks), but NO node.
+new_fixture "" ""
+NNBIN="$ROOT/no-node-bin"; mkdir -p "$NNBIN" "$ROOT/no-node"
+for t in /usr/bin/tail /usr/bin/awk /usr/bin/grep /usr/bin/wc /usr/bin/sed /usr/bin/tr /usr/bin/seq /usr/bin/kill /bin/sleep /bin/cat /bin/echo /bin/ls /bin/rm /bin/mkdir; do ln -sf "$t" "$NNBIN/$(basename "$t")"; done
+ln -sf "$(command -v sqlite3)" "$NNBIN/sqlite3"
+ln -sf "$(command -v python3)" "$NNBIN/python3"
+sed -i '' "s|CHAT_SEND_JS='.*'|CHAT_SEND_JS='$ROOT/no-node/send.js'|" "$S/campaign-chat.env"
+PATH="$NNBIN" run_cc "$S" stop
+assert "node_missing_exit2" 2 "$RC" "$OUT"
+# either FATAL is contract-correct: with CHAT_SEND_JS also absent from the reduced PATH
+# the pinned-file check fires first; the point of F6 is exit 2 with A FATAL line (the
+# pre-fix glob abort produced exit 1 with NO message).
+case "$OUT" in
+  *"FATAL: node not found"*|*"CHAT_SEND_JS not pinned or missing"*) PASS=$((PASS+1)); echo "PASS node_missing_message";;
+  *) FAIL=$((FAIL+1)); echo "FAIL node_missing_message: no FATAL line";;
+esac
+
+# F7: TIEBREAK scan on a failed durable read -> exit 2 (pause path touches it first)
+new_fixture "" ""
+sqlite3 "$FXSTATE" "DROP TABLE state_meta;"
+run_cc "$S" pause
+assert "tiebreak_read_failure_exit2" 2 "$RC" "$OUT"
+
+# M1 (chat-send-campaign.js): malformed fence argument -> usage error exit 2, no send.
+# Needs a REAL node (the file is JS; bash-executing it is meaningless). When node is on
+# PATH, the validation runs BEFORE the asar require, so rc 2 + USAGE ERROR is observable;
+# valid/'null' fences proceed past validation and fail later at the require (rc 1).
+if [ -n "$REAL_NODE" ] && "$REAL_NODE" --version >/dev/null 2>&1; then
+  M1R="$ROOT/chat-send-m1"; mkdir -p "$M1R"
+  M1OUT=$(ORCA_ASAR_DIR="$M1R/asar" ORCA_USER_DATA_PATH="$M1R/prof" CAMPAIGN_CHAT_ID=test-chat \
+    "$REAL_NODE" "$HERE/chat-send-campaign.js" test-chat 'hello' '12a3' 2>&1); M1RC=$?
+  assert "chatsend_malformed_fence_exit2" 2 "$M1RC" "$M1OUT"
+  assert_contains "chatsend_malformed_fence_message" "USAGE ERROR" "$M1OUT"
+  # valid fence passes validation (fails later on the missing asar module — NOT rc 2)
+  M1OUT2=$(ORCA_ASAR_DIR="$M1R/asar" ORCA_USER_DATA_PATH="$M1R/prof" CAMPAIGN_CHAT_ID=test-chat \
+    "$REAL_NODE" "$HERE/chat-send-campaign.js" test-chat 'hello' '42' 2>&1); M1RC2=$?
+  assert "chatsend_valid_fence_not_usage_error" 1 "$([ "$M1RC2" -eq 2 ] && echo 2 || echo 1)" "rc=$M1RC2"
+  # 'null' fence still accepted (contract: null allowed)
+  M1OUT3=$(ORCA_ASAR_DIR="$M1R/asar" ORCA_USER_DATA_PATH="$M1R/prof" CAMPAIGN_CHAT_ID=test-chat \
+    "$REAL_NODE" "$HERE/chat-send-campaign.js" test-chat 'hello' 'null' 2>&1); M1RC3=$?
+  assert "chatsend_null_fence_not_usage_error" 1 "$([ "$M1RC3" -eq 2 ] && echo 2 || echo 1)" "rc=$M1RC3"
+else
+  echo "SKIP chatsend M1 tests: no usable node on PATH"
+fi
 
 echo
 echo "SUMMARY: PASS=$PASS FAIL=$FAIL"

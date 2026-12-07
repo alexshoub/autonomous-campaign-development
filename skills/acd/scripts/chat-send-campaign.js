@@ -11,6 +11,18 @@ if (!ASAR || !PROFILE || !PINNED) {
   console.error('REFUSED: ORCA_ASAR_DIR / ORCA_USER_DATA_PATH / CAMPAIGN_CHAT_ID must all be set (campaign-chat.env)');
   process.exit(3);
 }
+const fenceArg = process.argv[4];
+// explicit numeric validation BEFORE the asar require: Number("12a3") is NaN and would
+// serialize null — malformed fence is a usage error (exit 2, controller contract), and
+// a validation error must not depend on the asar tree being loadable.
+let fence = null;
+if (fenceArg && fenceArg !== 'null') {
+  if (!/^-?\d+$/.test(fenceArg)) {
+    console.error(`USAGE ERROR: expectedRuntimeFence must be an integer or 'null', got '${fenceArg}'`);
+    process.exit(2);
+  }
+  fence = Number(fenceArg);
+}
 const { RuntimeClient } = require(ASAR + '/out/cli/runtime/client.js');
 const mutation = require(ASAR + '/out/shared/agent-session/requests/structured-agent-session-send-mutation.js');
 
@@ -19,12 +31,10 @@ const opId = () => `${Date.now()}-${crypto.randomBytes(16).toString('hex')}`;
 (async () => {
   const sessionId = process.argv[2];
   const text = process.argv[3];
-  const fenceArg = process.argv[4];
   if (sessionId !== PINNED) {
     console.error(`REFUSED: target ${sessionId} != pinned CAMPAIGN_CHAT_ID ${PINNED}`);
     process.exit(3);
   }
-  const fence = !fenceArg || fenceArg === 'null' ? null : Number(fenceArg);
   const client = new RuntimeClient();
   const body = mutation.structuredAgentSessionSendBody(text, []);
   const message = { sessionId, clientOperationId: opId(), expectedRuntimeFence: fence, body };
