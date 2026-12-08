@@ -135,6 +135,14 @@ cat > "$BIN/hang-exec-node" <<'FAKE'
 exec "$1" "${@:2}"
 FAKE
 chmod +x "$BIN/hang-exec-node"
+# r6 R6-2 stub: a "node" that IGNORES SIGTERM (and INT) and sleeps — only SIGKILL
+# ends it; exercises the watchdog's second stage.
+cat > "$BIN/term-ignore-node" <<'FAKE'
+#!/bin/bash
+trap '' TERM INT
+sleep 30
+FAKE
+chmod +x "$BIN/term-ignore-node"
 
 REAL_NODE="$(command -v node 2>/dev/null || true)"
 export PATH="$BIN:$PATH"
@@ -533,7 +541,7 @@ echo "== stop =="
 INSTR=$(instr_for stop)
 ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
 new_fixture "$ROW" ""
-FK_DB="$FXSTATE" FK_DEL_LOOP_AFTER=2 FK_READ_TEXT='✓ Loop stopped.' run_cc "$S" stop
+FK_DB="$FXSTATE" FK_DEL_LOOP_AFTER=3 FK_READ_TEXT='✓ Loop stopped.' run_cc "$S" stop
 assert "stop_confirmed_ok" 0 "$RC" "$OUT"
 assert_contains "stop_confirmed_output" "STOP ok" "$OUT"
 LEFT=$(sqlite3 "$FXSTATE" "SELECT count(*) FROM state_meta WHERE key='loop:local-abc';")
@@ -554,7 +562,7 @@ assert "stop_native_without_durable_row_stays" 1 "$LEFT" "loop row must survive 
 INSTR=$(instr_for stopdur)
 ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
 new_fixture "$ROW" ""
-FK_DB="$FXSTATE" FK_DEL_LOOP_AFTER=2 run_cc "$S" stop
+FK_DB="$FXSTATE" FK_DEL_LOOP_AFTER=3 run_cc "$S" stop
 assert "stop_durable_without_native_exit1" 1 "$RC" "$OUT"
 
 # TRUE stale native candidate (HIGH-1): the ✓ Loop stopped. tail was already in
@@ -581,7 +589,7 @@ assert "stop_stale_candidate_row_present_exit1" 1 "$RC" "$OUT"
 
 # 'No active loop.' candidate + durable absent -> ALREADY (exit 0)
 new_fixture "" ""
-FK_DB="$FXSTATE" FK_DEL_LOOP_AFTER=2 FK_READ_TEXT='No active loop.' run_cc "$S" stop
+FK_DB="$FXSTATE" FK_DEL_LOOP_AFTER=3 FK_READ_TEXT='No active loop.' run_cc "$S" stop
 assert "stop_already_ok" 0 "$RC" "$OUT"
 assert_contains "stop_already_output" "ALREADY" "$OUT"
 
@@ -599,15 +607,17 @@ SET_CONFIRM_POLL_N=2 SET_CONFIRM_POLL_SECS=0 \
 FK_POLL_LOG="$PLOG" FK_READ_TEXT='still running' run_cc "$S" stop
 assert "stop_unconfirmed_exit1" 1 "$RC" "$OUT"
 assert_contains "stop_unconfirmed_message" "FATAL: stop not confirmed within budget" "$OUT"
-# poll log: EVERY `agent read` logs a line — 1 baseline + POLL_N polls
+# poll log: EVERY `agent read` logs a line — r6 stop reads: #1 freshness baseline + POLL_N polls
+# (the ALREADY path does its own read; PRE_LOOP is a direct sqlite read, never logged)
 assert "stop_unconfirmed_full_budget" "3" \
-  "$(wc -l < "$PLOG" | tr -d ' ')" "1 baseline read + 2 polls (pinned POLL_N=2): errexit abort after ONE poll is the bug"
+  "$(wc -l < "$PLOG" | tr -d ' ')" "1 stop baseline + 2 polls (pinned POLL_N=2): errexit abort after ONE poll is the bug"
 assert "stop_unconfirmed_elapsed" 0 \
   "$([ "$(wc -l < "$PLOG" | tr -d ' ')" -ge 3 ] && echo 0 || echo 1)" "budget consumed"
 
 # M-B regression: native lands EARLY but the durable delete lands LATE (poll 2 of 2)
 # — pre-r2 the poll broke on the first candidate and checked durable exactly once,
 # insta-FATAL. The durable check must be re-evaluated within the budget: still exit 0.
+# r6 read map for stop: #1 = stop freshness baseline, #2/#3 = polls -> late delete = read 3.
 INSTR=$(instr_for stoplate)
 ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
 new_fixture "$ROW" ""
@@ -932,7 +942,7 @@ assert "malformed_row_set_no_send" 1 "$(send_logged "$LOG")"
 INSTR=$(instr_for f5a)
 ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
 new_fixture "$ROW" ""
-FK_DB="$FXSTATE" FK_DEL_LOOP_AFTER=2 run_cc "$S" stop
+FK_DB="$FXSTATE" FK_DEL_LOOP_AFTER=3 run_cc "$S" stop
 sqlite3 "$FXSTATE" "DROP TABLE state_meta;" 2>/dev/null || true
 # rerun the SAME command against the table-less db: the poll's stop_check hits the
 # failed read path and must exit 2 immediately — either the direct meta_value FATAL
@@ -951,14 +961,17 @@ ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
 new_fixture "$ROW" ""
 PLOG="$ROOT/latchpolls"; rm -f "$PLOG"
 # fake CLI knob: from read #3 on, the tail flips back to the baseline (regression)
-FK_FLIP_BACK_AT=3 FK_POLL_LOG="$PLOG" FK_DB="$FXSTATE" FK_DEL_LOOP_AFTER=2 \
+FK_FLIP_BACK_AT=4 FK_POLL_LOG="$PLOG" FK_DB="$FXSTATE" FK_DEL_LOOP_AFTER=3 \
   FK_READ_TEXT='✓ Loop stopped.' run_cc "$S" stop
 assert "stop_latch_confirmed_despite_regression" 0 "$RC" "$OUT"
 assert_contains "stop_latch_output" "STOP ok" "$OUT"
 
 # F6: node missing entirely -> intended FATAL exit 2 (pre-fix: glob aborted via errexit).
 # PATH = bin dir with the coreutils the controller needs (absolute symlinks), but NO node.
-new_fixture "" ""
+# r6: the fixture needs a PRESENT loop row — with the row absent the R6-1 ALREADY refusal
+# exits 0 BEFORE the node check, which would not exercise F6 at all.
+INSTR=$(instr_for f6node); ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
+new_fixture "$ROW" ""
 NNBIN="$ROOT/no-node-bin"; mkdir -p "$NNBIN" "$ROOT/no-node"
 for t in /usr/bin/tail /usr/bin/awk /usr/bin/grep /usr/bin/wc /usr/bin/sed /usr/bin/tr /usr/bin/seq /usr/bin/kill /bin/sleep /bin/cat /bin/echo /bin/ls /bin/rm /bin/mkdir; do ln -sf "$t" "$NNBIN/$(basename "$t")"; done
 ln -sf "$(command -v sqlite3)" "$NNBIN/sqlite3"
@@ -1102,6 +1115,90 @@ R4_RV=$?
 assert "r4_lookalike_stale_pid_skipped" 0 "$R4_RV" "$R4_LOG"
 assert "r4_lookalike_live_candidate_matched" "$RDIR/live4 profile" \
   "$(sed -n "s/^ORCA_PROFILE_DIR='\\(.*\\)'\$/\\1/p" "$R4_OUT" 2>/dev/null)"
+
+# --- r6 final micro-round (RP1-RP4 pinned repros flipped to CONTRACT) --------------
+echo "== r6 =="
+
+# R6-1 (RP1): repeat stop over a loop-ABSENT session (paused legacy heartbeat row) must
+# refuse ALREADY BEFORE the send — the native /loop stop fall-through CLEARS the paused
+# legacy heartbeat (loops.py:704-721, irreversible on 0.23.6). NO node invocation at all;
+# heartbeat row must survive UNTOUCHED. Pre-fix: rc=0 but SENT (native destroyed the row).
+HB_PAUSED='{"prompt": "p", "status": "paused", "interval_seconds": 60}'
+new_fixture "" "$HB_PAUSED"
+LOG="$ROOT/r61nodelog"; rm -f "$LOG"
+SET_CONFIRM_POLL_N=2 SET_CONFIRM_POLL_SECS=0 FK_NODE_LOG="$LOG" FK_READ_TEXT='baseline tail' run_cc "$S" stop
+assert "r61_repeat_stop_already_exit0" 0 "$RC" "$OUT"
+assert_contains "r61_repeat_stop_already_line" "ALREADY: no active loop" "$OUT"
+assert "r61_repeat_stop_no_send" 1 "$(send_logged "$LOG")" "no node invocation: the native /loop stop would clear the paused legacy"
+LEFT=$(sqlite3 "$FXSTATE" "SELECT value FROM state_meta WHERE key='heartbeat:local-abc';")
+assert "r61_paused_legacy_untouched" "$HB_PAUSED" "$LEFT" "repeat stop must never clear the paused legacy heartbeat"
+# positive control: a PRESENT loop row still sends (existing stop flow intact)
+INSTR=$(instr_for r61pos)
+ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
+new_fixture "$ROW" ""
+LOG="$ROOT/r61poslog"; rm -f "$LOG"
+FK_NODE_LOG="$LOG" FK_DB="$FXSTATE" FK_DEL_LOOP_AFTER=3 FK_READ_TEXT='✓ Loop stopped.' run_cc "$S" stop
+assert "r61_present_row_still_sends_ok" 0 "$RC" "$OUT"
+assert "r61_present_row_sent" 0 "$(send_logged "$LOG")" "present row: normal send flow"
+
+# R6-2 (RP2): SIGTERM-immune send child must NOT wedge the wait past budget+grace:
+# two-stage watchdog TERM -> KILL; the FATAL send-timeout verdict ALWAYS lands (rc 1).
+INSTR=$(instr_for r6kill); ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
+new_fixture "$ROW" ""
+mv "$BIN/node" "$BIN/node.real"; cp "$BIN/term-ignore-node" "$BIN/node"
+T0=$(date +%s)
+SEND_TIMEOUT_SECS=1 SEND_KILL_GRACE_SECS=1 SET_CONFIRM_POLL_N=2 SET_CONFIRM_POLL_SECS=0 \
+  FK_READ_TEXT='baseline tail' run_cc "$S" status
+T1=$(date +%s)
+mv "$BIN/node.real" "$BIN/node"; rm -f "$BIN/node.real"
+assert "r62_term_immune_timeout_exit1" 1 "$RC" "$OUT"
+assert_contains "r62_timeout_message" "FATAL: send exceeded 1s (SEND_TIMEOUT_SECS)" "$OUT"
+assert "r62_bounded_within_grace" 0 \
+  "$([ $((T1 - T0)) -le 8 ] && echo 0 || echo 1)" "elapsed=$((T1 - T0))s must be <= budget 1 + grace 1 + slack (pre-fix: wedged 17s+, rc=0)"
+# regression guard for the NORMAL timeout path (TERM-killable child, existing behavior)
+INSTR=$(instr_for r6hang); ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
+new_fixture "$ROW" ""
+mv "$BIN/node" "$BIN/node.bak"; mv "$BIN/hang-exec-node" "$BIN/node"
+sed -i '' "s|CHAT_SEND_JS='.*'|CHAT_SEND_JS='$HANG_NODE'|" "$S/campaign-chat.env"
+SEND_TIMEOUT_SECS=1 run_cc "$S" stop
+mv "$BIN/node" "$BIN/hang-exec-node"; mv "$BIN/node.bak" "$BIN/node"
+assert "r62_term_killable_still_timeout" 1 "$RC" "$OUT"
+assert_contains "r62_term_killable_message" "send exceeded" "$OUT"
+
+# R6-3 (RP3): pause poll aborts exit 2 on the FIRST failed durable read (inline capture
+# re-check in confirm) — pre-fix the $( ) subshell swallowed exit 2 -> budget burn -> rc 1.
+INSTR=$(instr_for r6pause); ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
+new_fixture "$ROW" ""
+PLOG="$ROOT/r6pausepolls"; rm -f "$PLOG"
+SET_CONFIRM_POLL_N=3 SET_CONFIRM_POLL_SECS=0 FK_POLL_LOG="$PLOG" FK_DB="$FXSTATE" \
+  FK_DROP_TABLE_AFTER=2 FK_READ_TEXT='⏸ Loop paused' run_cc "$S" pause
+assert "r63_pause_poll_fault_exit2" 2 "$RC" "$OUT"
+assert_contains "r63_pause_poll_message" "durable read failed (pause poll)" "$OUT"
+assert "r63_pause_poll_aborts_first_failure" "2" \
+  "$(wc -l < "$PLOG" | tr -d ' ')" "1 baseline + 1 poll: abort on the FIRST failed read (pre-fix burned the full budget)"
+# cheap resume mirror: same inline re-check, same contract
+INSTR=$(instr_for r6resume)
+ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
+new_fixture "$ROW" ""
+FK_DB="$FXSTATE" FK_DROP_TABLE_AFTER=2 SET_CONFIRM_POLL_N=3 SET_CONFIRM_POLL_SECS=0 \
+  FK_READ_TEXT='▶ Loop resumed' run_cc "$S" resume
+assert "r63_resume_poll_fault_exit2" 2 "$RC" "$OUT"
+assert_contains "r63_resume_poll_message" "durable read failed (resume poll)" "$OUT"
+
+# R6-4 (RP4): a PRESENT durable row that is unparseable, or json-legal with a status that
+# is not exactly active|paused (e.g. 42), must refuse exit 2 BEFORE any node invocation.
+new_fixture 'not-json{{{' ""
+LOG="$ROOT/r64a"; rm -f "$LOG"
+SET_CONFIRM_POLL_N=2 SET_CONFIRM_POLL_SECS=0 FK_NODE_LOG="$LOG" FK_READ_TEXT='whatever' run_cc "$S" pause
+assert "r64_parsefail_row_exit2_presend" 2 "$RC" "$OUT"
+assert_contains "r64_parsefail_message_names_key" "malformed durable row for loop:local-abc" "$OUT"
+assert "r64_parsefail_no_send" 1 "$(send_logged "$LOG")" "refusal must precede the node invocation"
+new_fixture '{"prompt": "x", "status": 42, "mode": "interval", "interval_seconds": 60.0}' ""
+LOG="$ROOT/r64b"; rm -f "$LOG"
+SET_CONFIRM_POLL_N=2 SET_CONFIRM_POLL_SECS=0 FK_NODE_LOG="$LOG" FK_READ_TEXT='whatever' run_cc "$S" pause
+assert "r64_wrongtyped_status_exit2_presend" 2 "$RC" "$OUT"
+assert_contains "r64_wrongtyped_message_names_key" "malformed durable row for loop:local-abc" "$OUT"
+assert "r64_wrongtyped_no_send" 1 "$(send_logged "$LOG")" "status 42 is not a row class — refuse before send"
 
 echo
 echo "SUMMARY: PASS=$PASS FAIL=$FAIL"
