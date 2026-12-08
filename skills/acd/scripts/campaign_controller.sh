@@ -158,16 +158,13 @@ esac
 WIRE_PROMPT="Run the ACD watch-shift: read $INSTR and follow it exactly (ESTOP check, STATE read first, watcher arm/check, auto-stop)"
 # r6 R6-4: PRE-SEND durable validation — a PRESENT loop/heartbeat row that is unparseable or whose status is not exactly
 # active|paused refuses exit 2 BEFORE any node invocation (pre-fix both variants read as "absent" and the send went out anyway).
-# Heartbeat also accepts "cleared" (the wire WRITES that state on legacy stop — absent-equivalent).
+# "cleared" is ALSO a wire-WRITTEN state on BOTH rows (loops.py:274-279 stop => audit-preserving cleared;
+# has_loop() = active|paused at :384 — cleared == absent-equivalent, same as row_state's mapping).
 for PREF in loop heartbeat; do
   PRAW=$(meta_value "$PREF:$SESSION_ID") || exit 2
   [ -n "$PRAW" ] || continue
   PST=$(json_field "$PRAW" status) || { echo "FATAL: malformed durable row for $PREF:$SESSION_ID (json unparsable)" >&2; exit 2; }
-  case "$PST" in
-    active|paused) ;;
-    cleared) [ "$PREF" = "heartbeat" ] || { echo "FATAL: malformed durable row for $PREF:$SESSION_ID (status not active|paused)" >&2; exit 2; } ;;
-    *) echo "FATAL: malformed durable row for $PREF:$SESSION_ID (status not active|paused)" >&2; exit 2;;
-  esac
+  case "$PST" in active|paused|cleared) ;; *) echo "FATAL: malformed durable row for $PREF:$SESSION_ID (status not active|paused)" >&2; exit 2;; esac
 done
 
 # --- set step 0: durable pre-check BEFORE any send ------------------------------
