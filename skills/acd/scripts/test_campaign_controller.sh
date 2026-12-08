@@ -229,6 +229,22 @@ instr_for() {  # fresh instruction file; echoes path
 
 send_logged() { [ -s "$1" ] && echo 0 || echo 1; }  # 1 = nothing logged (no send)
 
+# L1371: guarded node-binary swap with trap-based restore — an interrupt inside the swap window
+# can never leave the hang stub (or term-ignore stub) as $BIN/node. Usage:
+#   swap_node_to <stub-file> <backup-suffix>  (swaps + installs EXIT/INT/TERM restore trap)
+#   restore_node <backup-suffix>              (normal-path restore; clears the trap)
+swap_node_to() {  # $1 stub-path, $2 backup-suffix (suffix chars must be trap-safe: alnum)
+  local stub="$1" suffix="$2"
+  mv "$BIN/node" "$BIN/node.$suffix" || return 1
+  cp "$stub" "$BIN/node"
+  trap "mv \"$BIN/node\" \"$BIN/node.SWAPPED\" 2>/dev/null; mv \"$BIN/node.$suffix\" \"$BIN/node\" 2>/dev/null; trap - EXIT INT TERM" EXIT INT TERM
+}
+restore_node() {  # $1 backup-suffix
+  mv "$BIN/node" "$BIN/node.SWAPPED" 2>/dev/null
+  mv "$BIN/node.$1" "$BIN/node" 2>/dev/null
+  trap - EXIT INT TERM
+}
+
 # --- pin violations (REFUSED exit 3) ------------------------------------------
 echo "== pin violation cases =="
 
@@ -634,14 +650,12 @@ assert "stop_late_durable_still_stop_ok_line" 1 "$(printf '%s' "$OUT" | grep -c 
 # killing NODE (SEND_PID) terminates the sleep too. Restored afterwards.
 INSTR=$(instr_for hangrow); ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
 new_fixture "$ROW" ""
-mv "$BIN/node" "$BIN/node.bak"
-mv "$BIN/hang-exec-node" "$BIN/node"
+swap_node_to "$BIN/hang-exec-node" bak
 sed -i '' "s|CHAT_SEND_JS='.*'|CHAT_SEND_JS='$HANG_NODE'|" "$S/campaign-chat.env"
 T0=$(date +%s)
 SEND_TIMEOUT_SECS=1 run_cc "$S" stop
 T1=$(date +%s)
-mv "$BIN/node" "$BIN/hang-exec-node"
-mv "$BIN/node.bak" "$BIN/node"
+restore_node bak
 assert "send_hang_bounded_exit1" 1 "$RC" "$OUT"
 assert_contains "send_hang_bounded_message" "FATAL: send exceeded 1s (SEND_TIMEOUT_SECS)" "$OUT"
 assert "send_hang_bounded_timely" 0 "$([ $((T1 - T0)) -le 10 ] && echo 0 || echo 1)" "abort within 10s, not 300s"
@@ -1145,12 +1159,12 @@ assert "r61_present_row_sent" 0 "$(send_logged "$LOG")" "present row: normal sen
 # two-stage watchdog TERM -> KILL; the FATAL send-timeout verdict ALWAYS lands (rc 1).
 INSTR=$(instr_for r6kill); ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
 new_fixture "$ROW" ""
-mv "$BIN/node" "$BIN/node.real"; cp "$BIN/term-ignore-node" "$BIN/node"
+swap_node_to "$BIN/term-ignore-node" real
 T0=$(date +%s)
 SEND_TIMEOUT_SECS=1 SEND_KILL_GRACE_SECS=1 SET_CONFIRM_POLL_N=2 SET_CONFIRM_POLL_SECS=0 \
   FK_READ_TEXT='baseline tail' run_cc "$S" status
 T1=$(date +%s)
-mv "$BIN/node.real" "$BIN/node"; rm -f "$BIN/node.real"
+restore_node real
 assert "r62_term_immune_timeout_exit1" 1 "$RC" "$OUT"
 assert_contains "r62_timeout_message" "FATAL: send exceeded 1s (SEND_TIMEOUT_SECS)" "$OUT"
 assert "r62_bounded_within_grace" 0 \
@@ -1158,10 +1172,10 @@ assert "r62_bounded_within_grace" 0 \
 # regression guard for the NORMAL timeout path (TERM-killable child, existing behavior)
 INSTR=$(instr_for r6hang); ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
 new_fixture "$ROW" ""
-mv "$BIN/node" "$BIN/node.bak"; mv "$BIN/hang-exec-node" "$BIN/node"
+swap_node_to "$BIN/hang-exec-node" bak
 sed -i '' "s|CHAT_SEND_JS='.*'|CHAT_SEND_JS='$HANG_NODE'|" "$S/campaign-chat.env"
 SEND_TIMEOUT_SECS=1 run_cc "$S" stop
-mv "$BIN/node" "$BIN/hang-exec-node"; mv "$BIN/node.bak" "$BIN/node"
+restore_node bak
 assert "r62_term_killable_still_timeout" 1 "$RC" "$OUT"
 assert_contains "r62_term_killable_message" "send exceeded" "$OUT"
 
@@ -1270,10 +1284,10 @@ assert "r7m2_zero_no_send" 1 "$(send_logged "$LOG")" "timeout 0 would disable th
 # positive control: valid DECIMAL knobs still work (0.5s timeout fires against the hang stub)
 INSTR=$(instr_for r7m2pos); ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
 new_fixture "$ROW" ""
-mv "$BIN/node" "$BIN/node.bak7"; mv "$BIN/hang-exec-node" "$BIN/node"
+swap_node_to "$BIN/hang-exec-node" bak7
 sed -i '' "s|CHAT_SEND_JS='.*'|CHAT_SEND_JS='$HANG_NODE'|" "$S/campaign-chat.env"
 SEND_TIMEOUT_SECS=0.5 SEND_KILL_GRACE_SECS=0.5 run_cc "$S" stop
-mv "$BIN/node" "$BIN/hang-exec-node"; mv "$BIN/node.bak7" "$BIN/node"
+restore_node bak7
 assert "r7m2_decimal_timeout_still_fires" 1 "$RC" "$OUT"
 assert_contains "r7m2_decimal_message" "send exceeded 0.5s (SEND_TIMEOUT_SECS)" "$OUT"
 # the prefixed knobs persist on run_cc calls (forward-everything contract) — reset for the M1 test
@@ -1316,18 +1330,22 @@ grep -q "another controller invocation" <<<"$OUT3" && { assert "r7m1_lock_releas
 # --- r8 RB1: ambient CONTROLLER_LOCKED=1 must be INERT (r7 gate variable GONE); and a fake
 # CONTROLLER_LOCK_FD must FAIL inode authentication (FATAL exit 2) — neither may bypass the lock.
 new_fixture "${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$(instr_for r8rb1)}" ""
-LOGR8="$ROOT/r8rb1log"; rm -f "$LOGR8"
-FK_DEL_LOOP_AFTER="" SET_CONFIRM_POLL_N=2 SET_CONFIRM_POLL_SECS=3 FK_NODE_LOG="$LOGR8" FK_READ_TEXT='still running' \
-  CONTROLLER_LOCKED=1 run_cc "$S" stop &
+LOGR8="$ROOT/r8rb1log"; PLOGR8="$ROOT/r8rb1polllog"; rm -f "$LOGR8" "$PLOGR8"
+# L1322: marker sync — wait until the holder's POLL round is observable (>= 2 FK_POLL_LOG lines,
+# bounded), no blind sleep.
+FK_DEL_LOOP_AFTER="" SET_CONFIRM_POLL_N=2 SET_CONFIRM_POLL_SECS=3 FK_NODE_LOG="$LOGR8" FK_POLL_LOG="$PLOGR8" \
+FK_READ_TEXT='still running' CONTROLLER_LOCKED=1 run_cc "$S" stop &
 RB1BG=$!
-sleep 1.5   # bg holder inside its poll (row never deleted -> it burns the full 2x3s budget)
+RB1_T0=$SECONDS
+until [ "$(wc -l < "$PLOGR8" 2>/dev/null | tr -d ' ')" -ge 2 ] || [ $((SECONDS - RB1_T0)) -ge 30 ]; do sleep 0.2; done
+[ "$(wc -l < "$PLOGR8" 2>/dev/null | tr -d ' ')" -ge 2 ] || { echo "FAIL r8rb1_poll_sync: holder never entered poll"; FAIL=$((FAIL+1)); }
 OUTF=$(CONTROLLER_LOCKED=1 FK_NODE_LOG="$LOGR8" SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 "$CC" "$S" stop 2>&1); RCF=$?
 OUTG=$(CONTROLLER_LOCK_FD=2 "$CC" "$S" stop 2>&1); RCG=$?
 wait "$RB1BG"
 assert "r8rb1_ambient_locked_inert" 2 "$RCF" "$OUTF"  # LOCKED=1 is no longer the gate var -> still single-flight
 assert_contains "r8rb1_ambient_locked_msg" "another controller invocation holds" "$OUTF"
 assert "r8rb1_fake_fd_rejected" 2 "$RCG" "$OUTG"
-assert_contains "r8rb1_fake_fd_msg" "does not authenticate" "$OUTG"
+assert_contains "r8rb1_fake_fd_msg" "does not hold the lock (ambient fake fd)" "$OUTG"
 assert "r8rb1_single_send_total" 1 "$(grep -c '/loop stop' "$LOGR8" || true)" "exactly the bg holder's send"
 
 # --- r8 RB2: TERM to the controller pid kills the RUN that holds the lock (in-process exec —
@@ -1346,7 +1364,11 @@ until [ "$(wc -l < "$PLOG2" 2>/dev/null | tr -d ' ')" -ge 2 ] || [ $((SECONDS - 
 [ "$(wc -l < "$PLOG2" 2>/dev/null | tr -d ' ')" -ge 2 ] || { echo "FAIL r8rb2_poll_sync: first never entered poll"; FAIL=$((FAIL+1)); }
 kill -TERM "$RB2"; wait "$RB2" 2>/dev/null; RB2_RC=$?
 assert "r8rb2_term_kills_run" 143 "$RB2_RC" "TERM to the controller pid must kill the whole run (no wrapper to outlive)"
-sleep 0.5   # let any just-orphaned read grandchild exit (sub-second); the run itself is dead
+# L1349: TERM only after the fake's DELETE is committed (>= 2 poll-log lines = the delete round
+# already ran — the fake deletes BEFORE answering read 2), and the follow-up probes only after
+# the lock release is observable (bounded marker wait on a fresh acquire succeeding), no fixed sleep.
+R_T0=$SECONDS
+until ! grep -q "another controller invocation" <<<"$("$CC" "$S" status 2>&1)" || [ $((SECONDS - R_T0)) -ge 15 ]; do sleep 0.2; done
 OUTR=$("$CC" "$S" status 2>&1); RCR=$?
 grep -q "another controller invocation" <<<"$OUTR" && { assert "r8rb2_lock_reacquirable" 0 1 "lock NOT released after TERM"; } || assert "r8rb2_lock_reacquirable" 0 0
 OUTA=$("$CC" "$S" stop 2>&1); RCA=$?
@@ -1368,12 +1390,75 @@ assert "r8l206_escape_no_send" 1 "$(send_logged "$LOG3")" "the raw value must be
 # valid '0.5' end-to-end (timeout fires against the hang stub) — validator must see what sleep sees
 INSTR=$(instr_for r8l206b); ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
 new_fixture "$ROW" ""
-mv "$BIN/node" "$BIN/node.bak8"; mv "$BIN/hang-exec-node" "$BIN/node"
+swap_node_to "$BIN/hang-exec-node" bak8
 sed -i '' "s|CHAT_SEND_JS='.*'|CHAT_SEND_JS='$HANG_NODE'|" "$S/campaign-chat.env"
 SEND_TIMEOUT_SECS=0.5 SEND_KILL_GRACE_SECS=0.5 run_cc "$S" stop
-mv "$BIN/node" "$BIN/hang-exec-node"; mv "$BIN/node.bak8" "$BIN/node"
+restore_node bak8
 assert "r8l206_valid_decimal_fires" 1 "$RC" "$OUT"
 assert_contains "r8l206_valid_decimal_message" "send exceeded 0.5s (SEND_TIMEOUT_SECS)" "$OUT"
+
+echo "== r9 =="
+
+# --- r9 RH1 (canonical repro scenario): an ambient CONTROLLER_LOCK_FD whose fd is OPEN on the
+# lockfile but holds NO flock must be REFUSED (flock-proof auth) — the r8 inode-only check let
+# it run unlocked and both invocations sent. Two shapes:
+# (a) live holder: the fake fd cannot take the lock (holder's flock conflicts) -> rc 2, no send;
+# (b) dead holder (fd open-but-unlocked): the fresh-open probe acquires trivially -> proof the
+#     inherited fd does NOT hold the lock -> rc 2, exactly the first's send.
+HB_PAUSED='{"prompt": "p", "status": "paused", "interval_seconds": 60}'
+INSTR=$(instr_for r9rh1a); ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
+new_fixture "$ROW" "$HB_PAUSED"
+LOGA="$ROOT/r9rh1a"; PLOGA="$ROOT/r9rh1apoll"; rm -f "$LOGA" "$PLOGA"
+SET_CONFIRM_POLL_N=12 SET_CONFIRM_POLL_SECS=2 FK_NODE_LOG="$LOGA" FK_POLL_LOG="$PLOGA" FK_DB="$FXSTATE" \
+FK_READ_TEXT='still running' SEND_TIMEOUT_SECS="" SEND_KILL_GRACE_SECS="" \
+FK_MUTATE_DB="" FK_DEL_LOOP_AFTER="" FK_FIRST_TEXT="" FK_SHOW_RUNTIME="" FK_FLIP_BACK_AT="" \
+  "$CC" "$S" stop >/dev/null 2>&1 &
+RH1=$!
+RH1_T0=$SECONDS
+until [ "$(wc -l < "$PLOGA" 2>/dev/null | tr -d ' ')" -ge 2 ] || [ $((SECONDS - RH1_T0)) -ge 30 ]; do sleep 0.2; done
+[ "$(wc -l < "$PLOGA" 2>/dev/null | tr -d ' ')" -ge 2 ] || { echo "FAIL r9rh1a_sync: holder never entered poll"; FAIL=$((FAIL+1)); }
+OUTF=$(CONTROLLER_LOCK_FD=2 /bin/bash -c "exec 42<'$S/controller.lock'; '$CC' '$S' stop" 2>&1); RCF=$?
+wait "$RH1"
+assert "r9rh1a_fakefd_liveholder_refused" 2 "$RCF" "$OUTF"
+assert "r9rh1a_exactly_one_send" 1 "$(grep -c '/loop stop' "$LOGA" || true)" "the fake fd must never produce a second native stop"
+HBS=$(sqlite3 "$FXSTATE" "SELECT json_extract(value,'$.status') FROM state_meta WHERE key='heartbeat:local-abc';")
+assert "r9rh1a_legacy_intact" "paused" "$HBS"
+kill "$RH1" 2>/dev/null; wait "$RH1" 2>/dev/null
+
+# (b) dead holder: fd open-but-unlocked (the canonical repro shape, CONTROLLER_LOCK_FD set)
+INSTR=$(instr_for r9rh1b); ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
+new_fixture "$ROW" ""
+LOGB="$ROOT/r9rh1b"; rm -f "$LOGB"
+SET_CONFIRM_POLL_N=2 SET_CONFIRM_POLL_SECS=1 FK_NODE_LOG="$LOGB" FK_READ_TEXT='still running' run_cc "$S" stop
+assert "r9rh1b_first_stop_rc" 1 "$RC" "$OUT"  # poll budget burn (tail never shows a stop marker) — the row stays, holder exits
+OUTG=$(CONTROLLER_LOCK_FD=2 /bin/bash -c "exec 42<'$S/controller.lock'; '$CC' '$S' stop" 2>&1); RCG=$?
+assert "r9rh1b_fakefd_deadholder_refused" 2 "$RCG" "$OUTG"
+assert "r9rh1b_exactly_one_send" 1 "$(grep -c '/loop stop' "$LOGB" || true)" "fd open-but-unlocked proves nothing: the second must not send"
+
+# --- r9 RL48: lockfile deleted+recreated while the first sits in its confirmation poll.
+# The side-car .claim names the live holder pid on the OLD inode -> the second must exit 2
+# (never a successful acquire on a fresh inode), exactly one send, legacy intact.
+INSTR=$(instr_for r9rl48); ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
+new_fixture "$ROW" "$HB_PAUSED"
+LOGC="$ROOT/r9rl48"; PLOGC="$ROOT/r9rl48poll"; rm -f "$LOGC" "$PLOGC"
+SET_CONFIRM_POLL_N=12 SET_CONFIRM_POLL_SECS=2 FK_NODE_LOG="$LOGC" FK_POLL_LOG="$PLOGC" FK_DB="$FXSTATE" \
+FK_READ_TEXT='still running' SEND_TIMEOUT_SECS="" SEND_KILL_GRACE_SECS="" \
+FK_MUTATE_DB="" FK_DEL_LOOP_AFTER="" FK_FIRST_TEXT="" FK_SHOW_RUNTIME="" FK_FLIP_BACK_AT="" \
+  "$CC" "$S" stop >/dev/null 2>&1 &
+RL48=$!
+RL_T0=$SECONDS
+until [ "$(wc -l < "$PLOGC" 2>/dev/null | tr -d ' ')" -ge 2 ] || [ $((SECONDS - RL_T0)) -ge 30 ]; do sleep 0.2; done
+[ "$(wc -l < "$PLOGC" 2>/dev/null | tr -d ' ')" -ge 2 ] || { echo "FAIL r9rl48_sync: holder never entered poll"; FAIL=$((FAIL+1)); }
+rm -f "$S/controller.lock"
+OUTR=$(SET_CONFIRM_POLL_N=2 SET_CONFIRM_POLL_SECS=1 FK_NODE_LOG="$LOGC" FK_READ_TEXT='still running' "$CC" "$S" stop 2>&1); RCR=$?
+kill "$RL48" 2>/dev/null; wait "$RL48" 2>/dev/null
+assert "r9rl48_replaced_lockfile_refused" 2 "$RCR" "$OUTR"
+assert_contains "r9rl48_message_names_replacement" "was replaced while live holder" "$OUTR"
+assert "r9rl48_exactly_one_send" 1 "$(grep -c '/loop stop' "$LOGC" || true)" "the replaced lockfile must not admit a second unlocked invocation"
+HBS=$(sqlite3 "$FXSTATE" "SELECT json_extract(value,'$.status') FROM state_meta WHERE key='heartbeat:local-abc';")
+assert "r9rl48_legacy_intact" "paused" "$HBS"
+# claim side-car cleaned up by the holder's EXIT trap
+[ -e "$S/controller.lock.claim" ] && { assert "r9rl48_sidecar_cleaned" 0 1 "side-car left behind after holder exit"; } || assert "r9rl48_sidecar_cleaned" 0 0
 
 echo
 echo "SUMMARY: PASS=$PASS FAIL=$FAIL"
