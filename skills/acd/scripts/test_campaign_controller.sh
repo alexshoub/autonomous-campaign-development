@@ -1279,35 +1279,101 @@ assert_contains "r7m2_decimal_message" "send exceeded 0.5s (SEND_TIMEOUT_SECS)" 
 # the prefixed knobs persist on run_cc calls (forward-everything contract) — reset for the M1 test
 SEND_TIMEOUT_SECS="" SEND_KILL_GRACE_SECS="" FK_DB="" FK_DEL_LOOP_AFTER="" FK_MUTATE_DB="" FK_READ_TEXT=""
 
-# --- r7 M1 (verdict L185): single-flight lock. Two overlapping stops: the second must exit 2
+# --- r7 M1 + r8 RB1/RB2/L1298: single-flight lock. Two overlapping stops: the second must exit 2
 # naming the held lock WITHOUT sending, while the first holds the lock through its confirmation
 # poll; the paused legacy heartbeat survives; the lock releases for the next invocation.
+# L1298: NO blind sleep — wait until FK_POLL_LOG shows the first controller's first POLL round
+# (line 1 = baseline read, line 2 = poll round 1), THEN start the second invocation.
 HB_PAUSED='{"prompt": "p", "status": "paused", "interval_seconds": 60}'
 INSTR=$(instr_for r7m1); ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
 new_fixture "$ROW" "$HB_PAUSED"
-LOG="$ROOT/r7m1nodelog"; rm -f "$LOG"
-# FIRST: stretch the confirmation poll so the lock is HELD while the second invocation starts;
-# FK_DEL_LOOP_AFTER=2 deletes the row on read 2 (poll round 1) so the first confirms after ~1
-# round. Launched DIRECTLY (not run_cc): run_cc sets RC/OUT in the background SUBSHELL where the
-# test shell can't see them; knobs ride prefix assignments + env (forward-everything contract
-# keeps run_cc-only vars ""-cleared here).
-SET_CONFIRM_POLL_N=6 SET_CONFIRM_POLL_SECS=2 FK_NODE_LOG="$LOG" FK_DB="$FXSTATE" \
-FK_DEL_LOOP_AFTER=2 FK_READ_TEXT='✓ Loop stopped.' SEND_TIMEOUT_SECS="" SEND_KILL_GRACE_SECS="" \
-FK_MUTATE_DB="" FK_POLL_LOG="" FK_FIRST_TEXT="" FK_SHOW_RUNTIME="" FK_FLIP_BACK_AT="" \
+LOG="$ROOT/r7m1nodelog"; PLOG="$ROOT/r7m1polllog"; rm -f "$LOG" "$PLOG"
+# Launched DIRECTLY (not run_cc): run_cc sets RC/OUT in the background SUBSHELL where the test
+# shell can't read them; knobs ride prefix assignments (forward-everything contract keeps
+# run_cc-only vars ""-cleared here).
+SET_CONFIRM_POLL_N=6 SET_CONFIRM_POLL_SECS=2 FK_NODE_LOG="$LOG" FK_POLL_LOG="$PLOG" FK_DB="$FXSTATE" \
+FK_DEL_LOOP_AFTER=2 FK_READ_TEXT='poll tick (no stop marker)' SEND_TIMEOUT_SECS="" SEND_KILL_GRACE_SECS="" \
+FK_MUTATE_DB="" FK_FIRST_TEXT="" FK_SHOW_RUNTIME="" FK_FLIP_BACK_AT="" \
   "$CC" "$S" stop >"$ROOT/r7m1first.log" 2>&1 &
 M1FIRST=$!
-sleep 1   # the first is now inside its poll (lock held)
+M1_T0=$SECONDS
+until [ "$(wc -l < "$PLOG" 2>/dev/null | tr -d ' ')" -ge 2 ] || [ $((SECONDS - M1_T0)) -ge 30 ]; do sleep 0.2; done
+[ "$(wc -l < "$PLOG" 2>/dev/null | tr -d ' ')" -ge 2 ] || { echo "FAIL r7m1_poll_sync: first never entered poll"; FAIL=$((FAIL+1)); }
 OUT2=$("$CC" "$S" stop 2>&1); RC2=$?
 wait "$M1FIRST"; M1FIRST_RC=$?
 M1OUT=$(cat "$ROOT/r7m1first.log")
-assert "r7m1_first_stop_confirmed" 0 "$M1FIRST_RC" "$M1OUT"
+# the first holds the lock THROUGH its poll (row deleted at read 2, but the tail never shows a
+# stop marker -> no candidate -> not-confirmed rc 1 after the budget): a live holder, by design
+assert "r7m1_first_held_lock_through_poll" 1 "$M1FIRST_RC" "$M1OUT"
 assert "r7m1_second_exit2" 2 "$RC2" "$OUT2"
-assert_contains "r7m1_second_message" "FATAL: another controller invocation holds" "$OUT2"
+assert_contains "r7m1_second_message" "another controller invocation holds" "$OUT2"
 assert "r7m1_exactly_one_stop_send" 0 "$(( $(grep -c '/loop stop' "$LOG" || true) - 1 ))" "the loser must never send: exactly ONE /loop stop line total"
 HBS=$(sqlite3 "$FXSTATE" "SELECT json_extract(value,'$.status') FROM state_meta WHERE key='heartbeat:local-abc';")
 assert "r7m1_paused_legacy_survives" "paused" "$HBS" "double-send would fall through and CLEAR the paused legacy"
 OUT3=$("$CC" "$S" status 2>&1); RC3=$?
 grep -q "another controller invocation" <<<"$OUT3" && { assert "r7m1_lock_released" 0 1 "stale lock after first exited"; } || assert "r7m1_lock_released" 0 0
+
+# --- r8 RB1: ambient CONTROLLER_LOCKED=1 must be INERT (r7 gate variable GONE); and a fake
+# CONTROLLER_LOCK_FD must FAIL inode authentication (FATAL exit 2) — neither may bypass the lock.
+new_fixture "${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$(instr_for r8rb1)}" ""
+LOGR8="$ROOT/r8rb1log"; rm -f "$LOGR8"
+FK_DEL_LOOP_AFTER="" SET_CONFIRM_POLL_N=2 SET_CONFIRM_POLL_SECS=3 FK_NODE_LOG="$LOGR8" FK_READ_TEXT='still running' \
+  CONTROLLER_LOCKED=1 run_cc "$S" stop &
+RB1BG=$!
+sleep 1.5   # bg holder inside its poll (row never deleted -> it burns the full 2x3s budget)
+OUTF=$(CONTROLLER_LOCKED=1 FK_NODE_LOG="$LOGR8" SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 "$CC" "$S" stop 2>&1); RCF=$?
+OUTG=$(CONTROLLER_LOCK_FD=2 "$CC" "$S" stop 2>&1); RCG=$?
+wait "$RB1BG"
+assert "r8rb1_ambient_locked_inert" 2 "$RCF" "$OUTF"  # LOCKED=1 is no longer the gate var -> still single-flight
+assert_contains "r8rb1_ambient_locked_msg" "another controller invocation holds" "$OUTF"
+assert "r8rb1_fake_fd_rejected" 2 "$RCG" "$OUTG"
+assert_contains "r8rb1_fake_fd_msg" "does not authenticate" "$OUTG"
+assert "r8rb1_single_send_total" 1 "$(grep -c '/loop stop' "$LOGR8" || true)" "exactly the bg holder's send"
+
+# --- r8 RB2: TERM to the controller pid kills the RUN that holds the lock (in-process exec —
+# the pid IS the lock holder). After the TERM the lock must be re-acquirable and the follow-up
+# stop must take the ALREADY/no-send path (loop row already deleted; legacy row preserved).
+INSTR=$(instr_for r8rb2); ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
+new_fixture "$ROW" "$HB_PAUSED"
+LOG2="$ROOT/r8rb2nodelog"; PLOG2="$ROOT/r8rb2polllog"; rm -f "$LOG2" "$PLOG2"
+SET_CONFIRM_POLL_N=12 SET_CONFIRM_POLL_SECS=2 FK_NODE_LOG="$LOG2" FK_POLL_LOG="$PLOG2" FK_DB="$FXSTATE" \
+FK_DEL_LOOP_AFTER=2 FK_READ_TEXT='poll tick (no stop marker)' SEND_TIMEOUT_SECS="" SEND_KILL_GRACE_SECS="" \
+FK_MUTATE_DB="" FK_FIRST_TEXT="" FK_SHOW_RUNTIME="" FK_FLIP_BACK_AT="" \
+  "$CC" "$S" stop >"$ROOT/r8rb2first.log" 2>&1 &
+RB2=$!
+RB2_T0=$SECONDS
+until [ "$(wc -l < "$PLOG2" 2>/dev/null | tr -d ' ')" -ge 2 ] || [ $((SECONDS - RB2_T0)) -ge 30 ]; do sleep 0.2; done
+[ "$(wc -l < "$PLOG2" 2>/dev/null | tr -d ' ')" -ge 2 ] || { echo "FAIL r8rb2_poll_sync: first never entered poll"; FAIL=$((FAIL+1)); }
+kill -TERM "$RB2"; wait "$RB2" 2>/dev/null; RB2_RC=$?
+assert "r8rb2_term_kills_run" 143 "$RB2_RC" "TERM to the controller pid must kill the whole run (no wrapper to outlive)"
+sleep 0.5   # let any just-orphaned read grandchild exit (sub-second); the run itself is dead
+OUTR=$("$CC" "$S" status 2>&1); RCR=$?
+grep -q "another controller invocation" <<<"$OUTR" && { assert "r8rb2_lock_reacquirable" 0 1 "lock NOT released after TERM"; } || assert "r8rb2_lock_reacquirable" 0 0
+OUTA=$("$CC" "$S" stop 2>&1); RCA=$?
+assert "r8rb2_followup_already_nosend" 0 "$RCA" "$OUTA"
+assert_contains "r8rb2_followup_already_line" "ALREADY: no active loop" "$OUTA"
+assert "r8rb2_followup_no_new_send" 0 "$(( $(grep -c '/loop stop' "$LOG2" || true) - 1 ))" "post-TERM stop must NOT send again"
+HBS=$(sqlite3 "$FXSTATE" "SELECT json_extract(value,'$.status') FROM state_meta WHERE key='heartbeat:local-abc';")
+assert "r8rb2_legacy_preserved" "paused" "$HBS" "the paused legacy must survive the TERM + follow-up stop"
+
+# --- r8 L206 (RC1): '5\60' passes awk -v as "50" but sleep sees the RAW string -> watchdog
+# disarmed. Pure-bash validation on the RAW string rejects it pre-send, naming the knob.
+INSTR=$(instr_for r8l206a); ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
+new_fixture "$ROW" ""
+LOG3="$ROOT/r8l206log"; rm -f "$LOG3"
+SEND_TIMEOUT_SECS='5\60' SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 FK_NODE_LOG="$LOG3" FK_READ_TEXT='x' run_cc "$S" stop
+assert "r8l206_escape_knob_rejected" 2 "$RC" "$OUT"
+assert_contains "r8l206_escape_message_names_knob" "SEND_TIMEOUT_SECS must be a bare positive decimal, got '5\\60'" "$OUT"
+assert "r8l206_escape_no_send" 1 "$(send_logged "$LOG3")" "the raw value must be refused BEFORE the node invocation"
+# valid '0.5' end-to-end (timeout fires against the hang stub) — validator must see what sleep sees
+INSTR=$(instr_for r8l206b); ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
+new_fixture "$ROW" ""
+mv "$BIN/node" "$BIN/node.bak8"; mv "$BIN/hang-exec-node" "$BIN/node"
+sed -i '' "s|CHAT_SEND_JS='.*'|CHAT_SEND_JS='$HANG_NODE'|" "$S/campaign-chat.env"
+SEND_TIMEOUT_SECS=0.5 SEND_KILL_GRACE_SECS=0.5 run_cc "$S" stop
+mv "$BIN/node" "$BIN/hang-exec-node"; mv "$BIN/node.bak8" "$BIN/node"
+assert "r8l206_valid_decimal_fires" 1 "$RC" "$OUT"
+assert_contains "r8l206_valid_decimal_message" "send exceeded 0.5s (SEND_TIMEOUT_SECS)" "$OUT"
 
 echo
 echo "SUMMARY: PASS=$PASS FAIL=$FAIL"
