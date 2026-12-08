@@ -235,14 +235,21 @@ send_logged() { [ -s "$1" ] && echo 0 || echo 1; }  # 1 = nothing logged (no sen
 #   restore_node <backup-suffix>              (normal-path restore; clears the trap)
 swap_node_to() {  # $1 stub-path, $2 backup-suffix (suffix chars must be trap-safe: alnum)
   local stub="$1" suffix="$2"
+  [ -f "$BIN/node.$suffix" ] && return 1  # L240: a previous swap still in flight — never clobber
   mv "$BIN/node" "$BIN/node.$suffix" || return 1
   cp "$stub" "$BIN/node"
-  trap "mv \"$BIN/node\" \"$BIN/node.SWAPPED\" 2>/dev/null; mv \"$BIN/node.$suffix\" \"$BIN/node\" 2>/dev/null; trap - EXIT INT TERM" EXIT INT TERM
+  # L240: the trap disarms ITSELF FIRST, so an INT/TERM racing the restore cannot re-enter and
+  # strand node.SWAPPED; the mv below is idempotent (guarded by existence checks).
+  trap "trap - EXIT INT TERM; [ -f \"$BIN/node\" ] && mv \"$BIN/node\" \"$BIN/node.SWAPPED\" 2>/dev/null; mv \"$BIN/node.$suffix\" \"$BIN/node\" 2>/dev/null" EXIT INT TERM
 }
-restore_node() {  # $1 backup-suffix
-  mv "$BIN/node" "$BIN/node.SWAPPED" 2>/dev/null
-  mv "$BIN/node.$1" "$BIN/node" 2>/dev/null
-  trap - EXIT INT TERM
+restore_node() {  # $1 backup-suffix — idempotent: disarms the trap BEFORE the final mv
+  local suffix="$1"
+  trap - EXIT INT TERM  # disarm first: no INT/TERM can re-enter the restore window
+  if [ -f "$BIN/node.$suffix" ]; then
+    mv "$BIN/node" "$BIN/node.SWAPPED" 2>/dev/null
+    mv "$BIN/node.$suffix" "$BIN/node" 2>/dev/null
+  fi
+  /bin/rm -f "$BIN/node.SWAPPED" 2>/dev/null
 }
 
 # --- pin violations (REFUSED exit 3) ------------------------------------------
@@ -1362,8 +1369,15 @@ RB2=$!
 RB2_T0=$SECONDS
 until [ "$(wc -l < "$PLOG2" 2>/dev/null | tr -d ' ')" -ge 2 ] || [ $((SECONDS - RB2_T0)) -ge 30 ]; do sleep 0.2; done
 [ "$(wc -l < "$PLOG2" 2>/dev/null | tr -d ' ')" -ge 2 ] || { echo "FAIL r8rb2_poll_sync: first never entered poll"; FAIL=$((FAIL+1)); }
-kill -TERM "$RB2"; wait "$RB2" 2>/dev/null; RB2_RC=$?
-assert "r8rb2_term_kills_run" 143 "$RB2_RC" "TERM to the controller pid must kill the whole run (no wrapper to outlive)"
+# L1461: assert TERM cleanliness WITHOUT depending on bash TERM/EXIT-trap rc semantics: bash
+# 4.x/5.x differ on whether a TERM-killed script reports 143 or a trap-modified status. Assert
+# the OBSERVABLE state — the process is GONE (kill -0 fails) — and accept any exit status.
+kill -TERM "$RB2" 2>/dev/null; wait "$RB2" 2>/dev/null; RB2_RC=$?
+if kill -0 "$RB2" 2>/dev/null; then
+  assert "r8rb2_term_kills_run" 0 1 "controller still alive after TERM (run must die with its lock)"
+else
+  assert "r8rb2_term_kills_run" 0 0 "controller gone after TERM (exit status $RB2_RC; rc semantics vary by bash version)"
+fi
 # L1349: TERM only after the fake's DELETE is committed (>= 2 poll-log lines = the delete round
 # already ran — the fake deletes BEFORE answering read 2), and the follow-up probes only after
 # the lock release is observable (bounded marker wait on a fresh acquire succeeding), no fixed sleep.
@@ -1399,16 +1413,17 @@ assert_contains "r8l206_valid_decimal_message" "send exceeded 0.5s (SEND_TIMEOUT
 
 echo "== r9 =="
 
-# --- r9 RH1 (canonical repro scenario): an ambient CONTROLLER_LOCK_FD whose fd is OPEN on the
-# lockfile but holds NO flock must be REFUSED (flock-proof auth) — the r8 inode-only check let
-# it run unlocked and both invocations sent. Two shapes:
-# (a) live holder: the fake fd cannot take the lock (holder's flock conflicts) -> rc 2, no send;
-# (b) dead holder (fd open-but-unlocked): the fresh-open probe acquires trivially -> proof the
-#     inherited fd does NOT hold the lock -> rc 2, exactly the first's send.
+# --- r9/r10 RH1 (canonical repro scenario, r10 revision): an ambient CONTROLLER_LOCK_FD whose
+# fd is OPEN on the lockfile but holds NO flock must be REFUSED by the flock-proof gate. Both
+# tests use the CONCURRENT fd-42 shape (r9_repro_canonical.py template): holder alive in its
+# confirmation poll (FK_POLL_LOG >= 2 lines marker), second stop via a wrapper that opens fd 42
+# WITHOUT flock and exports CONTROLLER_LOCK_FD=42. Assertions: second exits 2 with the
+# "does not hold the lock" FATAL, EXACTLY ONE `/loop stop` send, paused legacy heartbeat row
+# unchanged (durable assert on status + interval_seconds).
 HB_PAUSED='{"prompt": "p", "status": "paused", "interval_seconds": 60}'
-INSTR=$(instr_for r9rh1a); ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
+INSTR=$(instr_for r10rh1a); ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
 new_fixture "$ROW" "$HB_PAUSED"
-LOGA="$ROOT/r9rh1a"; PLOGA="$ROOT/r9rh1apoll"; rm -f "$LOGA" "$PLOGA"
+LOGA="$ROOT/r10rh1a"; PLOGA="$ROOT/r10rh1apoll"; rm -f "$LOGA" "$PLOGA"
 SET_CONFIRM_POLL_N=12 SET_CONFIRM_POLL_SECS=2 FK_NODE_LOG="$LOGA" FK_POLL_LOG="$PLOGA" FK_DB="$FXSTATE" \
 FK_READ_TEXT='still running' SEND_TIMEOUT_SECS="" SEND_KILL_GRACE_SECS="" \
 FK_MUTATE_DB="" FK_DEL_LOOP_AFTER="" FK_FIRST_TEXT="" FK_SHOW_RUNTIME="" FK_FLIP_BACK_AT="" \
@@ -1416,24 +1431,30 @@ FK_MUTATE_DB="" FK_DEL_LOOP_AFTER="" FK_FIRST_TEXT="" FK_SHOW_RUNTIME="" FK_FLIP
 RH1=$!
 RH1_T0=$SECONDS
 until [ "$(wc -l < "$PLOGA" 2>/dev/null | tr -d ' ')" -ge 2 ] || [ $((SECONDS - RH1_T0)) -ge 30 ]; do sleep 0.2; done
-[ "$(wc -l < "$PLOGA" 2>/dev/null | tr -d ' ')" -ge 2 ] || { echo "FAIL r9rh1a_sync: holder never entered poll"; FAIL=$((FAIL+1)); }
-OUTF=$(CONTROLLER_LOCK_FD=2 /bin/bash -c "exec 42<'$S/controller.lock'; '$CC' '$S' stop" 2>&1); RCF=$?
+[ "$(wc -l < "$PLOGA" 2>/dev/null | tr -d ' ')" -ge 2 ] || { echo "FAIL r10rh1a_sync: holder never entered poll"; FAIL=$((FAIL+1)); }
+# the wrapper seeds ITS OWN pid as the lockfile claim (exec preserves it -> the controller's
+# $$) — inode+claim checks alone would PASS the fake; ONLY the flock-proof can refuse it (the
+# mutation check proves this test discriminates the flock-proof specifically).
+OUTF=$(FK_NODE_LOG="$LOGA" CONTROLLER_LOCK_FD=42 /bin/bash -c "echo \$\$ > '$S/controller.lock'; exec 42<'$S/controller.lock'; export CONTROLLER_LOCK_FD=42; exec '$CC' '$S' stop" 2>&1); RCF=$?
 wait "$RH1"
-assert "r9rh1a_fakefd_liveholder_refused" 2 "$RCF" "$OUTF"
-assert "r9rh1a_exactly_one_send" 1 "$(grep -c '/loop stop' "$LOGA" || true)" "the fake fd must never produce a second native stop"
-HBS=$(sqlite3 "$FXSTATE" "SELECT json_extract(value,'$.status') FROM state_meta WHERE key='heartbeat:local-abc';")
-assert "r9rh1a_legacy_intact" "paused" "$HBS"
-kill "$RH1" 2>/dev/null; wait "$RH1" 2>/dev/null
+assert "r10rh1a_fakefd_liveholder_refused" 2 "$RCF" "$OUTF"
+assert_contains "r10rh1a_fakefd_flockproof_message" "does not hold the lock" "$OUTF"
+assert "r10rh1a_exactly_one_send" 1 "$(grep -c '/loop stop' "$LOGA" || true)" "the fake fd must never produce a second native stop"
+HBS=$(sqlite3 "$FXSTATE" "SELECT json_extract(value,'$.status'), json_extract(value,'$.interval_seconds') FROM state_meta WHERE key='heartbeat:local-abc';")
+assert "r10rh1a_legacy_intact" "paused|60" "$HBS" "the unlocked second would fall through and CLEAR the paused legacy"
 
-# (b) dead holder: fd open-but-unlocked (the canonical repro shape, CONTROLLER_LOCK_FD set)
-INSTR=$(instr_for r9rh1b); ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
+# (b) dead holder: fd open-but-unlocked AFTER the holder exited (CONTROLLER_LOCK_FD set) — the
+# flock-proof must still refuse: the fresh-open probe acquires trivially (nobody holds), proving
+# the inherited fd does NOT hold the lock.
+INSTR=$(instr_for r10rh1b); ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
 new_fixture "$ROW" ""
-LOGB="$ROOT/r9rh1b"; rm -f "$LOGB"
+LOGB="$ROOT/r10rh1b"; rm -f "$LOGB"
 SET_CONFIRM_POLL_N=2 SET_CONFIRM_POLL_SECS=1 FK_NODE_LOG="$LOGB" FK_READ_TEXT='still running' run_cc "$S" stop
-assert "r9rh1b_first_stop_rc" 1 "$RC" "$OUT"  # poll budget burn (tail never shows a stop marker) — the row stays, holder exits
-OUTG=$(CONTROLLER_LOCK_FD=2 /bin/bash -c "exec 42<'$S/controller.lock'; '$CC' '$S' stop" 2>&1); RCG=$?
-assert "r9rh1b_fakefd_deadholder_refused" 2 "$RCG" "$OUTG"
-assert "r9rh1b_exactly_one_send" 1 "$(grep -c '/loop stop' "$LOGB" || true)" "fd open-but-unlocked proves nothing: the second must not send"
+assert "r10rh1b_first_stop_rc" 1 "$RC" "$OUT"  # poll budget burn (tail never shows a stop marker) — the row stays, holder exits
+OUTG=$(FK_NODE_LOG="$LOGB" CONTROLLER_LOCK_FD=42 /bin/bash -c "echo \$\$ > '$S/controller.lock'; exec 42<'$S/controller.lock'; export CONTROLLER_LOCK_FD=42; exec '$CC' '$S' stop" 2>&1); RCG=$?
+assert "r10rh1b_fakefd_deadholder_refused" 2 "$RCG" "$OUTG"
+assert_contains "r10rh1b_fakefd_flockproof_message" "does not hold the lock" "$OUTG"
+assert "r10rh1b_exactly_one_send" 1 "$(grep -c '/loop stop' "$LOGB" || true)" "fd open-but-unlocked proves nothing: the second must not send"
 
 # --- r9 RL48: lockfile deleted+recreated while the first sits in its confirmation poll.
 # The side-car .claim names the live holder pid on the OLD inode -> the second must exit 2
@@ -1459,6 +1480,20 @@ HBS=$(sqlite3 "$FXSTATE" "SELECT json_extract(value,'$.status') FROM state_meta 
 assert "r9rl48_legacy_intact" "paused" "$HBS"
 # claim side-car cleaned up by the holder's EXIT trap
 [ -e "$S/controller.lock.claim" ] && { assert "r9rl48_sidecar_cleaned" 0 1 "side-car left behind after holder exit"; } || assert "r9rl48_sidecar_cleaned" 0 0
+
+echo "== r10 =="
+
+# --- r10 T2 (M-L55): claim-liveness EPERM. The suite's non-root harness cannot signal PID 1
+# (launchd) -> os.kill(1, 0) raises PermissionError. A .claim side-car naming PID 1 on a
+# different inode than the lockfile must REFUSE the acquire (live foreign holder), rc 2,
+# naming the live pid. Pre-T2 the PermissionError mapped to dead -> take-over (rc 0).
+INSTR=$(instr_for r10t2); ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
+new_fixture "$ROW" ""
+echo "1" > "$S/controller.lock"; echo "1" > "$S/controller.lock.claim"
+SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 FK_READ_TEXT='x' run_cc "$S" stop  # globals RC/OUT (run_cc's own status is its last assignment, not the controller's)
+assert "r10t2_eperm_claim_refused" 2 "$RC" "$OUT"
+assert_contains "r10t2_names_live_pid" "live holder pid 1" "$OUT"
+
 
 echo
 echo "SUMMARY: PASS=$PASS FAIL=$FAIL"
