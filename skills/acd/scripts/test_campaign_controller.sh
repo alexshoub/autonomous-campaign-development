@@ -1200,6 +1200,115 @@ assert "r64_wrongtyped_status_exit2_presend" 2 "$RC" "$OUT"
 assert_contains "r64_wrongtyped_message_names_key" "malformed durable row for loop:local-abc" "$OUT"
 assert "r64_wrongtyped_no_send" 1 "$(send_logged "$LOG")" "status 42 is not a row class — refuse before send"
 
+echo "== r7 =="
+
+# --- r7 M3 (verdict L1188): cleared legal-set contract coverage. The wire WRITES status="cleared"
+# (loops.py clear_loop, audit-preserving); row_state maps it to absent. Three load-bearing paths.
+LOOP_CLEARED_60="{\"prompt\": \"Run the ACD watch-shift: read INSTR_PLACEHOLDER${WIRE_SUFFIX}\", \"status\": \"cleared\", \"mode\": \"interval\", \"interval_seconds\": 60.0}"
+
+# (a) repeat stop vs a CLEARED loop row: cleared == absent (nothing to stop) -> the R6-1 ALREADY/
+#     no-send path; must NOT reach the native send (whose fall-through would clear the legacy).
+INSTR=$(instr_for r7m3a)
+ROW=${LOOP_CLEARED_60/INSTR_PLACEHOLDER/$INSTR}
+new_fixture "$ROW" ""
+LOG="$ROOT/r7m3alog"; rm -f "$LOG"
+SET_CONFIRM_POLL_N=2 SET_CONFIRM_POLL_SECS=0 FK_NODE_LOG="$LOG" FK_READ_TEXT='baseline tail' run_cc "$S" stop
+assert "r7m3a_cleared_stop_already_exit0" 0 "$RC" "$OUT"
+assert_contains "r7m3a_cleared_stop_already_line" "ALREADY: no active loop" "$OUT"
+assert "r7m3a_cleared_stop_no_send" 1 "$(send_logged "$LOG")" "cleared row == nothing to stop: no /loop stop may reach the wire"
+LEFT=$(sqlite3 "$FXSTATE" "SELECT json_extract(value,'$.status') FROM state_meta WHERE key='loop:local-abc';")
+assert "r7m3a_cleared_row_kept" "cleared" "$LEFT" "cleared row is audit state — stop must not touch it"
+
+# (b) set vs a CLEARED loop row: NOT foreign-refused (cleared = the wire-written post-stop shape;
+#     re-arm over it is the normal path). The set must SEND and confirm against the fresh active
+#     row (FK_MUTATE_DB emulates the gateway writing active after the send).
+INSTR=$(instr_for r7m3b)
+ROW=${LOOP_CLEARED_60/INSTR_PLACEHOLDER/$INSTR}
+new_fixture "$ROW" ""
+LOG="$ROOT/r7m3blog"; rm -f "$LOG"
+FK_NODE_LOG="$LOG" FK_DB="$FXSTATE" FK_MUTATE_DB="loop:local-abc|status|active" \
+FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' run_cc "$S" set "$INSTR" 1m
+assert "r7m3b_cleared_set_not_refused" 0 "$RC" "$OUT"
+assert "r7m3b_cleared_set_send_happened" 0 "$(send_logged "$LOG")" "re-arm over a cleared row must send"
+ST=$(sqlite3 "$FXSTATE" "SELECT json_extract(value,'$.status') FROM state_meta WHERE key='loop:local-abc';")
+assert "r7m3b_cleared_set_row_active" "active" "$ST" "set must land active on the re-armed row"
+
+# (c) pause vs CLEARED loop row + ACTIVE legacy heartbeat: the tiebreak must fall to the heartbeat
+#     row (cleared loop == absent); the pause lands on the LEGACY row (flips to paused) and never
+#     touches the cleared loop row.
+INSTR=$(instr_for r7m3c)
+ROW=${LOOP_CLEARED_60/INSTR_PLACEHOLDER/$INSTR}
+new_fixture "$ROW" "$HB_ACTIVE_60"
+FK_DB="$FXSTATE" FK_MUTATE_DB="heartbeat:local-abc|status|paused" \
+FK_READ_TEXT='⏸ Loop paused: legacy' run_cc "$S" pause
+assert "r7m3c_cleared_loop_pause_legacy_ok" 0 "$RC" "$OUT"
+HBS=$(sqlite3 "$FXSTATE" "SELECT json_extract(value,'$.status') FROM state_meta WHERE key='heartbeat:local-abc';")
+assert "r7m3c_legacy_flipped_paused" "paused" "$HBS" "tiebreak must fall to the heartbeat row and pause it"
+LPS=$(sqlite3 "$FXSTATE" "SELECT json_extract(value,'$.status') FROM state_meta WHERE key='loop:local-abc';")
+assert "r7m3c_cleared_loop_untouched" "cleared" "$LPS" "pause must never rewrite the cleared loop row"
+
+# --- r7 M2 (verdict L201): non-numeric watchdog knobs are FATAL exit 2 BEFORE any send — an
+# invalid knob can never silently disarm the send timeout. Bare positive decimals stay legal.
+new_fixture "${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$(instr_for r7m2a)}" ""
+LOG="$ROOT/r7m2log"; rm -f "$LOG"
+SEND_TIMEOUT_SECS='60s' SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 FK_NODE_LOG="$LOG" FK_READ_TEXT='x' run_cc "$S" status
+assert "r7m2_suffix_timeout_rejected" 2 "$RC" "$OUT"
+assert_contains "r7m2_suffix_message_names_knob" "SEND_TIMEOUT_SECS must be a bare positive decimal, got '60s'" "$OUT"
+assert "r7m2_suffix_no_send" 1 "$(send_logged "$LOG")" "the refusal must precede the node invocation"
+new_fixture "${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$(instr_for r7m2b)}" ""
+LOG="$ROOT/r7m2blog"; rm -f "$LOG"
+SEND_KILL_GRACE_SECS='-1' SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 FK_NODE_LOG="$LOG" FK_READ_TEXT='x' run_cc "$S" status
+assert "r7m2_negative_grace_rejected" 2 "$RC" "$OUT"
+assert_contains "r7m2_negative_message_names_knob" "SEND_KILL_GRACE_SECS must be a bare positive decimal, got '-1'" "$OUT"
+assert "r7m2_negative_no_send" 1 "$(send_logged "$LOG")"
+new_fixture "${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$(instr_for r7m2c)}" ""
+LOG="$ROOT/r7m2clog"; rm -f "$LOG"
+SEND_TIMEOUT_SECS='0' SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 FK_NODE_LOG="$LOG" FK_READ_TEXT='x' run_cc "$S" status
+assert "r7m2_zero_timeout_rejected" 2 "$RC" "$OUT"
+assert_contains "r7m2_zero_message_names_knob" "SEND_TIMEOUT_SECS must be a bare positive decimal, got '0'" "$OUT"
+assert "r7m2_zero_no_send" 1 "$(send_logged "$LOG")" "timeout 0 would disable the watchdog — never legal"
+# positive control: valid DECIMAL knobs still work (0.5s timeout fires against the hang stub)
+INSTR=$(instr_for r7m2pos); ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
+new_fixture "$ROW" ""
+mv "$BIN/node" "$BIN/node.bak7"; mv "$BIN/hang-exec-node" "$BIN/node"
+sed -i '' "s|CHAT_SEND_JS='.*'|CHAT_SEND_JS='$HANG_NODE'|" "$S/campaign-chat.env"
+SEND_TIMEOUT_SECS=0.5 SEND_KILL_GRACE_SECS=0.5 run_cc "$S" stop
+mv "$BIN/node" "$BIN/hang-exec-node"; mv "$BIN/node.bak7" "$BIN/node"
+assert "r7m2_decimal_timeout_still_fires" 1 "$RC" "$OUT"
+assert_contains "r7m2_decimal_message" "send exceeded 0.5s (SEND_TIMEOUT_SECS)" "$OUT"
+# the prefixed knobs persist on run_cc calls (forward-everything contract) — reset for the M1 test
+SEND_TIMEOUT_SECS="" SEND_KILL_GRACE_SECS="" FK_DB="" FK_DEL_LOOP_AFTER="" FK_MUTATE_DB="" FK_READ_TEXT=""
+
+# --- r7 M1 (verdict L185): single-flight lock. Two overlapping stops: the second must exit 2
+# naming the held lock WITHOUT sending, while the first holds the lock through its confirmation
+# poll; the paused legacy heartbeat survives; the lock releases for the next invocation.
+HB_PAUSED='{"prompt": "p", "status": "paused", "interval_seconds": 60}'
+INSTR=$(instr_for r7m1); ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
+new_fixture "$ROW" "$HB_PAUSED"
+LOG="$ROOT/r7m1nodelog"; rm -f "$LOG"
+# FIRST: stretch the confirmation poll so the lock is HELD while the second invocation starts;
+# FK_DEL_LOOP_AFTER=2 deletes the row on read 2 (poll round 1) so the first confirms after ~1
+# round. Launched DIRECTLY (not run_cc): run_cc sets RC/OUT in the background SUBSHELL where the
+# test shell can't see them; knobs ride prefix assignments + env (forward-everything contract
+# keeps run_cc-only vars ""-cleared here).
+SET_CONFIRM_POLL_N=6 SET_CONFIRM_POLL_SECS=2 FK_NODE_LOG="$LOG" FK_DB="$FXSTATE" \
+FK_DEL_LOOP_AFTER=2 FK_READ_TEXT='✓ Loop stopped.' SEND_TIMEOUT_SECS="" SEND_KILL_GRACE_SECS="" \
+FK_MUTATE_DB="" FK_POLL_LOG="" FK_FIRST_TEXT="" FK_SHOW_RUNTIME="" FK_FLIP_BACK_AT="" \
+  "$CC" "$S" stop >"$ROOT/r7m1first.log" 2>&1 &
+M1FIRST=$!
+sleep 1   # the first is now inside its poll (lock held)
+OUT2=$("$CC" "$S" stop 2>&1); RC2=$?
+wait "$M1FIRST"; M1FIRST_RC=$?
+M1OUT=$(cat "$ROOT/r7m1first.log")
+assert "r7m1_first_stop_confirmed" 0 "$M1FIRST_RC" "$M1OUT"
+assert "r7m1_second_exit2" 2 "$RC2" "$OUT2"
+assert_contains "r7m1_second_message" "FATAL: another controller invocation holds" "$OUT2"
+assert "r7m1_exactly_one_stop_send" 0 "$(( $(grep -c '/loop stop' "$LOG" || true) - 1 ))" "the loser must never send: exactly ONE /loop stop line total"
+HBS=$(sqlite3 "$FXSTATE" "SELECT json_extract(value,'$.status') FROM state_meta WHERE key='heartbeat:local-abc';")
+assert "r7m1_paused_legacy_survives" "paused" "$HBS" "double-send would fall through and CLEAR the paused legacy"
+OUT3=$("$CC" "$S" status 2>&1); RC3=$?
+grep -q "another controller invocation" <<<"$OUT3" && { assert "r7m1_lock_released" 0 1 "stale lock after first exited"; } || assert "r7m1_lock_released" 0 0
+
 echo
 echo "SUMMARY: PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]
