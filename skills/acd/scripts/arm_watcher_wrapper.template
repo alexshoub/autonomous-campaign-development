@@ -1,0 +1,37 @@
+#!/bin/bash
+# arm_watcher_wrapper.template — arm the ШТАТНЫЙ ACD bounded_watcher.sh with the Orca
+# CLI/profile bound to the chat's VERIFIED runtime id.
+#
+# Placeholders (substituted by the campaign when the served dir is created):
+#   @SERVED_DIR@     served campaign dir (holds runtime.json, watcher.env, event files)
+#   @RUN_TREE@       writer worktree path (WATCHER_WATCHED, field 1)
+#   @WRITER_JSONL@   writer session jsonl path (WATCHER_WATCHED, field 2)
+#   @WRITER_HANDLE@  writer terminal handle (WATCHER_WATCHED, field 3)
+#   @RESOLVER_PATH@  absolute path to orca_runtime_resolver.sh (shipped next to this template)
+# The verified runtime id itself lives in @SERVED_DIR@/runtime.json (dispatch-pinned;
+# verified via `orca agent show <own-session>` -> _meta.runtimeId).
+#
+# Contract (proven in chatkind_a5v4):
+#   resolver -> quoted env file -> source it (NO eval — paths with spaces are safe)
+#   -> exec (this wrapper BECOMES the watcher: one pid). Run the wrapper from a
+#   Hermes-tracked process (terminal background notify_on_complete=true) and do NOT
+#   redirect stdout: watcher events (`watcher started`, baseline, TERMINATED/WORKER_EXIT)
+#   ride stdout to Hermes; WATCHER_EVENT_LOG keeps the durable copy.
+export PATH=/opt/homebrew/bin:/Users/alexshoub/.local/bin:/usr/bin:/bin:$PATH
+S="@SERVED_DIR@"
+bash "@RESOLVER_PATH@" \
+  "$(python3 -c 'import json;print(json.load(open("@SERVED_DIR@/runtime.json"))["runtime_id"])')" \
+  "$S/watcher.env" || exit 2
+. "$S/watcher.env"   # source quoted assignments; NO eval
+# arm-time recording: pid (exec preserves it) + exact ps start time — consumed by the
+# rollback's ownership check; re-arm passes through this wrapper again, so the
+# recording is refreshed on every arm.
+echo $$ > "$S/watcher.pid"
+WSTART=$(ps -p $$ -o lstart=)
+date -j -f "%a %b %e %T %Y" "$WSTART" +%s > "$S/watcher.started" 2>/dev/null || date +%s > "$S/watcher.started"
+exec env ORCA_CLI_COMMAND="$ORCA_CLI_PATH" \
+  ORCA_USER_DATA_PATH="$ORCA_PROFILE_DIR" \
+  WATCHER_EVENT_LOG="$S/watcher-events.jsonl" WATCHER_LOCK="$S/watcher.lock" \
+  WATCHER_SLICE_BUDGET=3600 WATCHER_POLL_INTERVAL=20 \
+  WATCHER_WATCHED="@RUN_TREE@|@WRITER_JSONL@|@WRITER_HANDLE@" \
+  bash /Users/alexshoub/.hermes-next/skills/acd/templates/bounded_watcher.sh

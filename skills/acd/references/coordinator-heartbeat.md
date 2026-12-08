@@ -100,27 +100,89 @@ Guardrails:
   separate maintenance task (SKILL.md section 9). A portability fix that makes the
   template runnable on the host OS at all (Linux-only commands on macOS) is setup
   repair, not an improvement - apply it and say so.
+- TERM your own live slice by its own PID (and clear the per-campaign lock) BEFORE
+  removing the worktree or closing a terminal the slice pins: a slice left running on
+  a deleted worktree burns its 3 git-unreadable fails to ERROR and manufactures a
+  coverage gap that must be disclosed and reconciled.
 
 ## Option B - the native session heartbeat (verified against installed Hermes source)
 
-Use the native session heartbeat in the coordinator's own Hermes TUI session:
+On Hermes >= 0.23.6 the `/heartbeat` slash surface is RETIRED into `/loop`: the
+heartbeat form became `/loop every 5m <instruction> --later --forever` (`--later`
+holds the first run one interval; `--forever` removes the run cap; the pair keeps
+heartbeat's quiet delivery). Translate the surface, keep the contract:
 
 ```
-/heartbeat every 5m <bounded instruction>
+/loop every 5m <bounded instruction> --later --forever   # the heartbeat form (>= 0.23.6)
+/loop status        # shows the loop row AND any legacy heartbeat row
+/loop pause | resume | stop
+```
+
+Legacy coexistence (matters when adopting a pre-0.23.6 campaign session): an old
+heartbeat keeps its own `heartbeat:<session>` durable row and its own drivers;
+`/loop status` renders it as a second `Loop (active, every Nm, no limit, ...)` line.
+Retired names run nothing on any surface - `/heartbeat pause|clear` answers a
+notice string only; the durable row keeps firing through its own drivers either
+way. `/loop pause|resume|stop` act on the LOOP row first and reach the legacy
+heartbeat row ONLY while no loop row exists in active OR paused state (pausing
+the loop does NOT unlock the legacy controls): to stop a legacy heartbeat,
+send `/loop stop` (clears the loop row if present, otherwise the legacy row),
+and on a session holding BOTH rows send `/loop stop` twice - the second stop
+reaches the legacy row and answers `✓ Loop stopped.` both times.
+
+Durable-row facts for read-only verification (do not rely on reply text):
+
+- Rows live in `state_meta` of the SERVED Hermes home's `state.db`, keyed
+  `loop:<session_id>` / `heartbeat:<session_id>`. `<session_id>` is NOT the
+  chat id in general - resolve it from the same db: `SELECT id FROM sessions
+  WHERE chat_id = ? ORDER BY started_at DESC LIMIT 1`. Gateway/local sessions
+  (chat-kind coordinators included) have `id == chat_id`, so the lookup is
+  identity there; CLI/subagent sessions carry `chat_id` NULL (the lookup
+  misses - treat as REFUSED, never as a confirmation); other surfaces store a
+  distinct id. Pattern-matching the chat id into the row key silently fails
+  on the non-local shapes.
+- A `--forever` interval loop renders IDENTICALLY to a legacy heartbeat row
+  (`↻ Loop (active, every 30m, no limit, next in ...)`): never discriminate
+  rows by reply text - discriminate only by which durable rows exist.
+- The active/paused row inventory shifts on its own (timers fire, pause, and
+  get cleared): enumerate the rows with the read-only sqlite query at the
+  moment of migration or deployment and treat THAT scan - not a planning-time
+  snapshot - as authoritative.
+
+(Pre-0.23.6 surfaces keep the retired spelling below; the properties, controller
+path, and verification are identical. On >= 0.23.6 these names are RETIRED and run
+nothing on any surface - documentation only, NEVER a send instruction.)
+
+```text
+/heartbeat every 5m <bounded instruction>   # RETIRED >= 0.23.6 - do not send
 /heartbeat status
 /heartbeat pause
 /heartbeat resume
 /heartbeat clear
 ```
 
-(`hb` is an alias; `every` is optional; interval units are s/m/h/d, floor 60 seconds.)
+(`hb` is an alias; `every` is optional; interval units are s/m/h/d, floor 60 seconds;
+`/loop` enforces `loops.min_interval_seconds`, default 30s.)
 
 Grounded properties - do not rely on anything beyond these:
 
-- The heartbeat state is durable per session (SessionDB) and is driven by the
+- The heartbeat state is durable per session (SessionDB `state_meta`, key
+  `heartbeat:<session_id>`; on >= 0.23.6 a `/loop` set writes `loop:<session_id>` -
+  one row per kind, `set` REPLACES the existing row so a re-run leaves ONE timer)
+  and is driven by the
   session-owner process: the TUI/Desktop/dashboard gateway that owns the session fires
   the due prompt into the session as a plain user turn
   (`tui_gateway/session_notifications.py:180-212`).
+- Read-only verification without the slash surface: `sqlite3
+  "file:$HERMES_HOME/state.db?mode=ro" "SELECT key, value FROM state_meta WHERE key
+  LIKE 'loop:%' OR key LIKE 'heartbeat:%'"` - the row's `status` and
+  `interval_seconds` confirm what is actually armed. Never write the row directly;
+  this is a read-only receipt channel, the slash interface stays the only writer.
+- Native confirmation strings (>= 0.23.6, match these verbatim in read-back):
+  set -> `↻ Loop set (every 30m): ...` (plus `(replaced the previous loop for this
+  session)` on re-set); pause -> `⏸ Loop paused: ...`; resume -> `▶ Loop resumed
+  (every 30m): ...`; stop -> `✓ Loop stopped.`; a legacy heartbeat in status renders
+  as `↻ Loop (active, every 30m, no limit, next in ...): ...`.
 - A heartbeat fires ONLY into an idle session with an empty input queue; a busy session
   coalesces the tick to the next idle poll (`hermes_cli/heartbeat.py`, module docstring
   and `HeartbeatState.is_due`).
@@ -128,7 +190,8 @@ Grounded properties - do not rely on anything beyond these:
   rewound (`abandon_fire`), so a tick is never silently consumed. Missed ticks
   coalesce to NOW, they do not burst.
 - `pause` keeps the state paused; `resume` re-anchors so it never instantly fires a
-  stale tick; `clear` removes the heartbeat. `/heartbeat status` prints the live state
+  stale tick; `clear` removes the heartbeat (pre-0.23.6 spelling; on >= 0.23.6
+  `/loop stop` is the only removal). `/heartbeat status` prints the live state
   including the interval, next-fire estimate, and fire count.
 
 Hard ownership limits, stated honestly:
@@ -143,8 +206,9 @@ Hard ownership limits, stated honestly:
 
 ## Who sets and stops the heartbeat (the controller path)
 
-`/heartbeat` is user-side slash input into the owning TUI session. The coordinator
-model cannot type slash commands: printing `/heartbeat every 5m ...` in an assistant
+`/loop` (pre-0.23.6: `/heartbeat`) is user-side slash input into the owning TUI
+session. The coordinator
+model cannot type slash commands: printing `/loop every 5m ...` in an assistant
 reply is text, not a dispatch, and running heartbeat strings as shell commands is
 equally not control (never shell-evaluate arbitrary campaign strings). Installing,
 pausing, and clearing therefore go through a terminal controller:
@@ -170,7 +234,7 @@ The same guarded path governs every input, set and clear alike:
 3. Check the prompt surface is ready/idle before installing input: never send into
    an active user compose, a pager, or a viewer, and never blanket-interrupt.
 4. Send to the verified handle only, then read back the native control response:
-   `orca-ide terminal send --terminal <verified-handle> --text '/heartbeat status'
+   `orca-ide terminal send --terminal <verified-handle> --text '/loop status'
    --enter --json` followed by `orca-ide terminal read` on the same handle. The
    terminal API accepting the send is NOT proof; the native Hermes response in the
    read output is. Duty receipts (below) then prove the wakeup itself.
@@ -178,11 +242,18 @@ The same guarded path governs every input, set and clear alike:
    request the tool itself returned and supports - never invent IDs.
 
 Clearing or pausing at a terminal campaign state uses the same path on the SAME
-verified terminal: send `/heartbeat pause` (or `clear`), read the actual status
-response, and verify no new tick fires after one full interval; an in-flight turn
-may finish normally. Never install, clear, or inspect a heartbeat by direct
-SessionDB/SQL or state-file edits - the slash interface through the verified
-terminal is the only sanctioned channel.
+verified terminal. On Hermes >= 0.23.6 there is NO pause/clear route to a legacy
+heartbeat: retired names (`/heartbeat pause|clear`) run nothing on any surface, and
+pausing the loop does NOT unlock the legacy controls - a paused loop row keeps
+`has_loop() == true` (`loops.py:384-386`), so the legacy gate at `loops.py:714`
+never opens. The stop-only order from `_heartbeat_control` (`loops.py:704-721`) is:
+send `/loop stop` (clears the loop row if present, otherwise the legacy row), and
+on a session holding BOTH rows send `/loop stop` twice - the SECOND stop is what
+reaches the legacy heartbeat row (both stops answer `✓ Loop stopped.`). Then read
+the actual status response, and verify no new tick fires after one full interval;
+an in-flight turn may finish normally. Never install, clear, or inspect a heartbeat
+by direct SessionDB/SQL or state-file edits - the slash interface through the
+verified terminal is the only sanctioned channel.
 
 Campaign state MUST persist the controller metadata: the approved controller
 identity (operator or automation), the owner terminal binding it is approved to
@@ -262,15 +333,17 @@ a WATCH file that still lists finished tasks is monitoring the past.
 
 Campaign START - and adoption of an already-running campaign - MUST establish AND
 verify the heartbeat BEFORE the coordinator claims autonomous monitoring. "Set" alone
-proves nothing. Every `/heartbeat` interaction below runs through the controller
-path above - never model-printed text.
+proves nothing. Every `/loop` interaction below runs through the controller
+path above - never model-printed text. (On >= 0.23.6 the live surface is `/loop`;
+the retired `/heartbeat` spellings below are the pre-0.23.6 forms of the same steps.)
 
 1. Discover the exact current session (the one that will own coordination) and confirm
    it is the campaign's execution session.
-2. `/heartbeat status` - confirm no pre-existing heartbeat, or one that is explicitly
-   this campaign's; a foreign heartbeat means escalate or isolate, never overwrite.
-3. Set it: `/heartbeat every 5m <instruction as above>`, sent to the verified owner
-   terminal through the controller path above.
+2. `/loop status` - confirm no pre-existing timer, or one that is explicitly
+   this campaign's; a foreign heartbeat or loop means escalate or isolate, never
+   overwrite. `/loop status` shows the loop row AND any legacy heartbeat row.
+3. Set it: `/loop every 5m <instruction as above> --later --forever`, sent to the
+   verified owner terminal through the controller path above.
 4. Receive one automatic coordinator turn after idle with NO human input, executing
    the instruction (fresh observer sample recorded in the duty receipt).
 5. Receive a SECOND automatic cycle, again with no human nudge. One success is not a
@@ -281,10 +354,10 @@ path above - never model-printed text.
      self-remediation beyond the approved ladder);
    - a completed-work path (task awaiting review) produces the review commissioning
      step.
-7. Prove stop control through the same controller path: `/heartbeat pause` (or
-   `clear`) on the same verified terminal, read back the actual `/heartbeat status`
-   response, and confirm no further tick fires after one full interval (an in-flight
-   turn may finish first).
+7. Prove stop control through the same controller path: `/loop stop` (twice on a
+   dual-row session) on the same verified terminal, read back the actual
+   `/loop status` response, and confirm no further tick fires after one full
+   interval (an in-flight turn may finish first).
 
 Receipt standard: a duty receipt counts only with the observer's own fresh timestamp
 or the concrete action taken - the heartbeat's armed status or `fire_count` alone is
@@ -299,14 +372,21 @@ NOT under autonomous monitoring and must be described as such.
 Option A stops by NOT re-spawning: when the campaign reaches `completed`, a
 needs-user pause, or any state where coordinator action waits on the user, the
 coordinator spawns no next watcher slice - there is no daemon to clear and no idle
-cycles to burn.
+cycles to burn. Across a SCHEDULED pause window (e.g. a daily no-LLM window) the
+same holds - and the window's END wakes nobody too: with nothing armed across the
+window, resumption after the wall happens only on the operator's word to the
+session. Record the resume condition in state at the checkpoint and never imply
+the schedule self-resumes; only a deliberately kept-alive Option B heartbeat
+(running no-op cycles inside the window) self-resumes at the wall.
 
-For Option B, the controller clears (`/heartbeat clear`) or pauses the heartbeat on
-that same verified terminal when the campaign reaches `completed`, a needs-user
-pause, or any state where coordinator action waits on the
-user: no endless idle cycles burning tokens. Never leave stale resume commands in the
-heartbeat instruction after a pause - a paused campaign's heartbeat, if resumed by the
-user, must re-validate state (per
+For Option B, the controller stops the timer on that same verified terminal when
+the campaign reaches `completed`, a needs-user pause, or any state where
+coordinator action waits on the user: no endless idle cycles burning tokens. On
+>= 0.23.6 that stop goes through `/loop stop` (twice on a dual-row session - see
+the controller path above); `clear` remains only on pre-0.23.6 surfaces, and a
+retired `/heartbeat clear` runs nothing. Never leave stale resume commands in the
+heartbeat instruction after a pause - a paused campaign's heartbeat, if resumed by
+the user, must re-validate state (per
 [state-and-recovery.md](state-and-recovery.md)) rather than blindly continue.
 
 ## Missing wakeup capability
