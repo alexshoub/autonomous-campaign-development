@@ -1,9 +1,11 @@
-# chatkind watch-shift v4 - the chat-kind coordinator backup loop instruction
+# chatkind watch-shift v5 - the chat-kind coordinator backup loop instruction
 
 > Copy this file into the campaign served directory at START
-> (`campaign_controller.sh <served-dir> set <served-dir>/chatkind_loop_instruction.md 30m`,
-> confirmation REQUIRED; 1m only for acceptance runs). `<served>` below is the
-> served directory path; the controller reads its pins from `<served>/campaign-chat.env`.
+> (`campaign_controller.sh <served-dir> set --after-idle <served-dir>/chatkind_loop_instruction.md 30m`,
+> DEFERRED arm - ARMED ≠ installed: autonomy only after receipt `installed` AND
+> the durable `loop:<sid>` row is re-verified; 1m only for acceptance runs).
+> `<served>` below is the served directory path; the controller reads its pins
+> (including the MANDATORY `CAMPAIGN_STATE_PATH`) from `<served>/campaign-chat.env`.
 > The watcher (Option A) is the PRIMARY wakeup mechanism; this loop is a BACKUP tick:
 > it restores a vanished watcher and watches lifecycle - nothing else.
 > This is ONE bounded instruction per tick: no internal sleep loops, no extra sends.
@@ -26,6 +28,20 @@ PAUSED-BY-ESTOP
 ```
 
 - nothing else, and perform NO other action.
+
+## Step 0.5 - night window (weekday 07:00-11:01 Europe/Warsaw)
+
+If the current time (resolve with `TZ=Europe/Warsaw date +%H:%M %u`) is on a
+weekday (`%u` 1-5) and 07:00 <= HH:MM < 11:01, reply EXACTLY:
+
+```
+WINDOW-PAUSED
+```
+
+- nothing else, and perform NO other action: no state read, no watcher work, no
+  controller calls. The timer STAYS ARMED - window ticks REPLACE the normal
+  watch-shift work; normal shifts resume at 11:01. Never simulate the window
+  (no clock tricks): the gate runs on the real clock at tick time.
 
 ## Step 1 - STATE FIRST (before any watcher work)
 

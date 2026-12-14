@@ -192,6 +192,15 @@ cip2-campaign`); task worktrees are Orca CHILDs on branches `cip2-<task_name>`.
   exercised; reset the worktree-local `data/evidence.db` first or sensors report
   "not due" and the sweep tests nothing. `python -m ew.main` without timeout on this
   host - deadline is coordinator-enforced (see hermes-orca-omp.md, no GNU timeout).
+- Night window (lig contract, standing for chat-kind campaigns): on WEEKDAYS
+  07:00-11:01 Europe/Warsaw the backup loop holds - each in-window tick replies
+  EXACTLY `WINDOW-PAUSED` and does nothing else (timer stays armed; window ticks
+  replace the normal watch-shift work); 07:00 safe checkpoint before the window
+  (writers steered to a save point and stopped, no new dispatches/builds/tests/
+  reviews/auto-retries, pause recorded as `pause={actor:'schedule'}`); 11:01
+  schedule-only auto-resume (only `pause.actor='schedule'` self-resumes;
+  `pause.actor='operator'` NEVER self-resumes); the scheduler side holds sends
+  for the same window (never sends in-window or on a manual pause).
 - glm-5.3-flash tag responses drift to RU labels (`ИНДИКАТОР:` /
   `УРОВЕНЬ ОПАСНОСТИ`) and markdown-bold (`**CONCERN:**`); the parser-tolerance
   round landed for the four shapes recorded in

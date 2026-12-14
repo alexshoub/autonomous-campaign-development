@@ -280,7 +280,7 @@ bounded event watcher with `notify=true` and prove the chain - at least one even
 exit AND one `SLICE_TIMEOUT` exit, each -> completion notification -> coordinator
 turn acting on the exit summary. Option B: a terminal controller (the operator, approved
 automation, or the safely pinned owning coordinator) installs
-`/loop every 5m <instruction> --later --forever`
+`/loop 30m <instruction> --later --forever`
 with a bounded campaign instruction through the guarded, identity-verified Orca
 terminal path - the slash interface is user-side input and the coordinator model
 cannot type it - then TWO automatic no-nudge cycles with duty receipts,
@@ -296,9 +296,11 @@ gateway), immediately after kickoff and BEFORE declaring the session autonomous:
 
 1. Create the served directory with the campaign pins: `campaign-chat.env`
    pinning `CAMPAIGN_CHAT_ID`, `ORCA_ASAR_DIR`, `CHAT_SEND_JS`,
-   `ORCA_USER_DATA_PATH`, `ORCA_CLI_PATH`, `ORCA_RUNTIME_ID`, and
-   `HERMES_STATE_DB` (state.db path, read-only use only), plus the dispatch-pinned
-   `runtime.json` (0700 on the directory).
+   `ORCA_USER_DATA_PATH`, `ORCA_CLI_PATH`, `ORCA_RUNTIME_ID`,
+   `HERMES_STATE_DB` (state.db path, read-only use only), and
+   `CAMPAIGN_STATE_PATH` (the campaign STATE json - MANDATORY in production;
+   its creation is part of this normal START flow, no manual environment prep),
+   plus the dispatch-pinned `runtime.json` (0700 on the directory).
 2. Copy the instruction template, instantiating the metavariables at copy time
    (a plain `cp` does NOT instantiate them):
 
@@ -308,14 +310,29 @@ gateway), immediately after kickoff and BEFORE declaring the session autonomous:
    ```
    (`{prefix}` becomes the campaign prefix, `<served>` the served dir path; the
    template carries the same note.)
-3. Arm the backup loop timer through the controller with CONFIRMATION REQUIRED:
+3. Arm the backup loop DEFERRED - prepare the install parameters at START
+   (served dir + instruction copy from step 2), then arm via `set --after-idle`;
+   NEVER an immediate send (a busy coordinator turn makes the gateway refuse a
+   new loop natively, and a send never interrupts the turn):
 
    ```bash
-   campaign_controller.sh <served-dir> set <served-dir>/chatkind_loop_instruction.md 30m
+   campaign_controller.sh <served-dir> set --after-idle <served-dir>/chatkind_loop_instruction.md 30m
    ```
 
-   Exit 0 (native + durable all-field confirmation) is the only success; 1m is
-   allowed ONLY for acceptance runs, never for a production campaign.
+   Exit 0 `ARMED: receipt <served-dir>/install_receipt.json` means ARMED, not
+   installed - never count it as success. Claim autonomy ONLY after the receipt
+   says `installed` AND the coordinator has itself re-verified the durable
+   `loop:<sid>` row (all fields, status active). A `refused-agent-running` or
+   `budget-exhausted` receipt re-arms with backoff (max 2 re-arms), then pings
+   the operator. 1m is allowed ONLY for acceptance runs, never for a production
+   campaign. The scheduler never sends on a manual operator pause, on lifecycle
+   paused/needs_operator/completed in the pinned campaign STATE, inside the
+   weekday 07:00-11:01 Europe/Warsaw window, or without BOTH-leg idle
+   confirmation (turn lease absent/expired AND Orca positively idle - anything
+   else is «простой не подтверждён»: hold, no send). A missing or unreadable
+   `CAMPAIGN_STATE_PATH` pin holds the scheduler without send in production;
+   the only skip is the designated isolated test mode (`INSTALL_TEST_MODE=1`,
+   recorded in the receipt).
 4. Run `campaign_controller.sh <served-dir> status` to capture the legacy
    situation (`ROWS: loop=… legacy=…`) BEFORE the session is called autonomous.
 
@@ -397,12 +414,17 @@ sanctioned mechanisms - the observer never wakes anyone:
   idle token drain, no manual cleanup. Guardrails: at most ONE nudge per slice;
   the watcher never kills, merges, switches models, or remediates beyond that
   nudge; one watcher instance per slice.
-- **Option B: native session heartbeat.** `/loop every 5m <instruction>
-  --later --forever` with a bounded
+- **Option B: native session heartbeat.** `/loop 30m <instruction>
+  --later --forever` - 30m is the working backup interval, 1m is reserved for
+  smoke/acceptance runs only - with a bounded
   instruction in the execution session: sole-writer fresh poll per cycle,
   timestamped duty receipts, WATCH task membership updated at every
-  dispatch/integration transition; installed and cleared only through the guarded
-  terminal-controller path, with controller identity and duty receipts persisted
+  dispatch/integration transition; installed through the DEFERRED idle-gated arm
+  (chat-kind: `campaign_controller.sh <served> set --after-idle`, §7 - ARMED is
+  not installed; autonomy only after receipt `installed` + durable
+  re-verification) or the guarded terminal-controller path - never an immediate
+  send into a busy session - and cleared only through that verified path, with
+  controller identity and duty receipts persisted
   in state; the controller stops the loop at
   completed/paused/needs-user states so idle cycles never burn tokens
   (`/loop stop`; twice on a dual-row session - pausing the loop does NOT unlock
