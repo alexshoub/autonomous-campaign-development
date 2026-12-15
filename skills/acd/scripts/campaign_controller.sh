@@ -155,12 +155,103 @@ read_tail() {  # last entry text of the pinned chat ("" on failure); subshell cl
     | python3 -c 'import sys,json;d=json.load(sys.stdin);e=d.get("result",d).get("entries",[]);print(e[-1].get("text","") if e else "")' \
     || true )
 }
+# --- lig t1 idle decision table (BINDING, operator directive 2) -----------------
+# S1 = session_turn_leases row (mode=ro) keyed by the resolved SESSION_ID; S2 = Orca
+# cross-check. Unexpired S1 ⇒ BUSY; S1 idle + S2 activity ⇒ BUSY; S1 idle + S2
+# unknown/probe-failure ⇒ NOT idle — hold, no send (простой не подтверждён); S1 read
+# failure ⇒ exit 2. IDLE needs POSITIVE confirmation from BOTH legs: lease absent/
+# expired AND (places[].state == done AND no unsettled journal items AND latest
+# kind='turn' row completed/interrupted). Anything else on S2 = unknown = hold.
+lease_state() {  # lease_state <session_id> -> "busy"|"idle" (S1); 2 = read failure/malformed shape
+  local out
+  out=$(printf ".param init\n.param set :sid '%s'\nSELECT expires_at FROM session_turn_leases WHERE conversation_id = :sid;\n" "$1" \
+    | sqlite3 "file:${HERMES_STATE_DB}?mode=ro" 2>/dev/null) \
+    || { echo "FATAL: lease read failed (state db busy/locked/corrupt or table missing)" >&2; return 2; }
+  # A6/OCR LOW: a NULL expires_at or MULTIPLE lease rows are malformed shapes — fail-closed
+  # exit 2 (never an awk crash misread as idle, never an arbitrary row winning).
+  [ -z "$out" ] && { echo "idle"; return; }                        # no row = released at turn end
+  case "$out" in
+    *$'\n'*) echo "FATAL: malformed lease shape (multiple rows for $1)" >&2; return 2;;
+    ""|*[!0-9.eE+-]*) echo "FATAL: malformed lease shape (expires_at not numeric/NULL: '$out')" >&2; return 2;;
+  esac
+  if awk -v e="$out" -v n="$(python3 -c 'import time;print(time.time())')" 'BEGIN { exit !(e+0 > n+0) }'; then
+    echo "busy"
+  else
+    echo "idle"                                                    # expired row = stale until reclaimed
+  fi
+}
+# s2_idle -> 0 only on POSITIVE idle confirmation; 1 = busy/unknown/probe failure (hold).
+s2_idle() {
+  local raw st
+  raw=$( ( exec 42>&-; ORCA_USER_DATA_PATH="$ORCA_USER_DATA_PATH" "$ORCA_CLI_PATH" agent show "$CAMPAIGN_CHAT_ID" --json 2>/dev/null ) ) || return 1
+  st=$(printf '%s' "$raw" | ORCA_RUNTIME_ID="$ORCA_RUNTIME_ID" python3 -c '
+import sys, json, os
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(2)
+d = d.get("result", d)
+meta = d.get("_meta") or {}
+if not meta.get("runtimeId"):
+    raise SystemExit(2)
+# A5/OCR fix 11: aggregate over ALL places (places[0] alone misses a second busy place) and
+# require the probe answer from the PINNED runtime (a foreign-runtime probe must not pass).
+places = d.get("places") or []
+if not places:
+    raise SystemExit(2)   # no places = no positive confirmation = unknown = hold
+states = []
+for p in places:
+    if not isinstance(p, dict):
+        raise SystemExit(2)
+    rid = p.get("runtimeId") or ""
+    if rid != os.environ["ORCA_RUNTIME_ID"]:
+        raise SystemExit(2)   # missing/EMPTY/foreign place runtimeId = unknown = hold (B6/OCR fix 4)
+    states.append((p.get("state") or "", p))
+sess = d.get("journal") or {}
+if any(s != "done" for s, _ in states):
+    raise SystemExit(1)
+if sess.get("unsettled_items"):
+    raise SystemExit(1)
+turnlast = sess.get("latest_turn_lifecycle") or ""
+if turnlast not in ("completed", "interrupted"):
+    raise SystemExit(1)
+') || return 1
+  return 0
+}
+
 # --- dispatch table: command -> send text --------------------------------------
-INTERVAL=""; INSTR=""; case "$CMD" in
+# lig t1 deferred-install protocol: `set --after-idle [BUDGET_SECS] <instr> [interval]`
+# arms the detached scheduler (params + intent, NO send); `set --idle-gated <instr>
+# [interval]` refuses exit 3 while busy (S1 lease + S2 cross-check) and sends only on
+# confirmed idle; bare `set` keeps its legacy immediate-send contract (exit codes
+# unchanged for existing callers). Exit codes: 0 ok/ALREADY/ARMED, 1 no-confirmation,
+# 2 environment, 3 refused.
+INTERVAL=""; INSTR=""; SET_MODE="legacy"
+case "$CMD" in
   set)
-    INSTR="${3:?usage: … set <instruction-path> [interval]}"
+    FIRST="${3:?usage: … set [--after-idle [BUDGET_SECS]|--idle-gated] <instruction-path> [interval]}"
+    case "$FIRST" in
+      --after-idle)
+        SET_MODE="after-idle"
+        # A6/OCR fix 12: `set --after-idle <instr>` (no BUDGET_SECS) used to be unrepresentable —
+        # position 4 was ALWAYS consumed as the budget, so an instruction path landed in the
+        # budget validator (exit 2). Ambiguity resolution on the RAW position-4 string:
+        # PATH-SHAPED (contains '/') => the instruction (1800 default budget, interval at 5);
+        # everything else (an integer 60, integer-ish junk '12x' — the raw-string validator
+        # case must keep reaching its exit 2) => the budget (instruction at 5, interval at 6).
+        # Bare-number relative instruction paths are not supported by design (fixtures and
+        # production always pass real paths).
+        case "${4:-}" in
+          */*) AFTER_IDLE_BUDGET="1800"; INSTR="${4:-}"; INTERVAL="${5:-30m}";;
+          *)   AFTER_IDLE_BUDGET="${4:-1800}"; INSTR="${5:-}"; INTERVAL="${6:-30m}";;
+        esac;;
+      --idle-gated)  SET_MODE="idle-gated";  INSTR="${4:-}"; INTERVAL="${5:-30m}";;
+      --*) echo "REFUSED: unknown set flag '$FIRST'"; exit 3;;
+      *)             SET_MODE="legacy";      INSTR="$FIRST"; INTERVAL="${4:-30m}";;
+    esac
+    case "$SET_MODE" in after-idle)
+      case "$AFTER_IDLE_BUDGET" in ""|*[!0-9]*|0) echo "FATAL: --after-idle BUDGET_SECS must be a bare positive integer, got '$AFTER_IDLE_BUDGET'" >&2; exit 2;; esac;; esac
     [ -f "$INSTR" ] || { echo "REFUSED: instruction file missing: $INSTR"; exit 3; }
-    INTERVAL="${4:-30m}"
     SECS=$(INTERVAL="$INTERVAL" python3 -c '
 import os, re
 tok = os.environ["INTERVAL"].strip()
@@ -178,6 +269,7 @@ print(secs if secs else "BAD")') || SECS="BAD"
   status) TEXT="/loop status";; pause) TEXT="/loop pause";; resume) TEXT="/loop resume";; stop) TEXT="/loop stop";;
   *) echo "REFUSED: command '$CMD' not whitelisted (set|status|pause|resume|stop)"; exit 3;;
 esac
+[ "$CMD" != "set" ] || case "$SET_MODE" in legacy|after-idle|idle-gated) ;; *) echo "REFUSED: unusable set mode '$SET_MODE'"; exit 3;; esac
 WIRE_PROMPT="Run the ACD watch-shift: read $INSTR and follow it exactly (ESTOP check, STATE read first, watcher arm/check, auto-stop)"  # EXACT key for check_loop_row (a substring once let a prefix misclassify)
 # r6 R6-4: PRE-SEND durable validation — a PRESENT row unparseable or status not active|paused refuses exit 2 BEFORE any node invocation. "cleared" is wire-WRITTEN on BOTH rows (loops.py:274-279 stop => audit-preserving; has_loop() = active|paused at :384 — absent-equivalent, same as row_state's mapping).
 for PREF in loop heartbeat; do
@@ -190,19 +282,109 @@ done
 # --- set step 0: durable pre-check BEFORE any send ------------------------------
 if [ "$CMD" = "set" ]; then  # FOREIGN live loop is never silently replaced (loops.py set() replaces per-session -> send withheld)
   if check_loop_row "$WIRE_PROMPT" "$SECS" active; then
-    echo "ALREADY: own suitable loop:<$SESSION_ID> timer exists (prompt/interval/active match) — reuse, no send"; exit 0
+    echo "ALREADY: own suitable loop:<$SESSION_ID> timer exists (prompt/interval/active match) — reuse, no send"
+    echo "VERDICT: already"   # A5/OCR fix 8: machine-readable final-line token for the scheduler
+    # A5/OCR fix 12: NO fabricated `NATIVE: none` here — this path never sends and never ran the
+    # opener scan; a NATIVE claim (or its negation) is only meaningful on paths that actually
+    # sent (`set` confirm) or scanned (`status`). The ALREADY + VERDICT lines are the contract.
+    exit 0
   fi
   LOOP_ST=$(row_state loop) || exit 2
   if [ "$LOOP_ST" != "absent" ] && ! check_loop_row "$WIRE_PROMPT" "$SECS" paused; then
     echo "REFUSED: foreign loop:<$SESSION_ID> timer is $LOOP_ST (prompt/interval differ) — left in place"; exit 3
   fi
+  # --- idle-gated: the decision table gates EVERY send; busy refuses exit 3 immediately ---
+  if [ "$SET_MODE" = "idle-gated" ]; then
+    S1=$(lease_state "$SESSION_ID"); S1RC=$?
+    [ "$S1RC" -eq 2 ] && exit 2                # S1 read failure = ENVIRONMENT, never "idle"
+    if [ "$S1" = "busy" ] || ! s2_idle; then
+      echo "S1: $S1"                             # machine-readable leg state for the scheduler (hold vs refusal)
+      if [ "$S1" = "busy" ]; then
+        echo "VERDICT: busy-refused"             # A5/OCR fix 8: S1 busy = a real agent-running refusal (consumes the attempt)
+      else
+        echo "VERDICT: unknown-s2"               # S1 idle + S2 not positively idle = unknown-S2 hold (never an attempt)
+      fi
+      echo "REFUSED: Agent is running (lease/session busy)"; exit 3   # hold on unknown S2 = same refusal verdict, no send
+    fi
+  fi
   echo "== set baseline (pre-send durable: loop $LOOP_ST)"
+fi
+# --- after-idle: arm = write intent + spawn the DETACHED scheduler; NO send, NO lock hold ---
+if [ "$CMD" = "set" ] && [ "$SET_MODE" = "after-idle" ]; then
+  # raw-string knob validation, same discipline as the watchdog knobs (r7 M2/r8 L206)
+  case "${INSTALL_POLL_SECS:-30}" in ""|*[!0-9.]|*.*.*|.*|*.) echo "FATAL: INSTALL_POLL_SECS must be a bare non-negative decimal, got '${INSTALL_POLL_SECS:-30}'" >&2; exit 2;; esac
+  SCHED="$(cd "$(dirname "$0")" && pwd)/install_scheduler.sh"
+  [ -f "$SCHED" ] || { echo "FATAL: scheduler script missing: $SCHED"; exit 2; }
+  INTENT="$SERVED/install_intent.json"
+  # A5 (LOW, overlapping arms): an intent WITHOUT a receipt means a scheduler is (or was last)
+  # armed on THIS served dir and hasn't concluded — refuse the second arm (exit 3) so two
+  # detached schedulers can never race one served dir. Re-arming after a CONCLUDED run is fine
+  # (receipt present); a stale intent with no receipt after a hard kill is operator-cleanable
+  # (rm the intent) — the refusal NAMES the files, never silently overwrites.
+  if [ -f "$INTENT" ] && [ ! -f "$SERVED/install_receipt.json" ]; then
+    echo "REFUSED: install already armed ($INTENT exists, no install_receipt.json yet) — one scheduler per served dir; remove the intent to re-arm"; exit 3
+  fi
+  INSTR_B64=$(base64 < "$INSTR" | tr -d '\n') || { echo "FATAL: cannot read instruction file $INSTR"; exit 2; }
+  ( INTENT_OUT="$INTENT" INSTR_FILE="$INSTR" INSTR_B64="$INSTR_B64" AFTER_IDLE_BUDGET="$AFTER_IDLE_BUDGET" \
+      INTERVAL_SECS="$SECS" INTERVAL_TOKEN="$INTERVAL" WIRE_PROMPT="$WIRE_PROMPT" SESSION_ID="$SESSION_ID" SERVED_DIR="$SERVED" \
+    python3 - <<'PY'
+import json, os, time
+d = {
+    "armed_at": time.time(),
+    "budget_secs": str(os.environ["AFTER_IDLE_BUDGET"]),
+    "interval_secs": str(os.environ["INTERVAL_SECS"]),
+    "interval_token": os.environ["INTERVAL_TOKEN"],
+    "instruction_path": os.environ["INSTR_FILE"],
+    "instruction_b64": os.environ["INSTR_B64"],
+    "prompt": os.environ["WIRE_PROMPT"],
+    "prompt_sha256": __import__("hashlib").sha256(os.environ["WIRE_PROMPT"].encode()).hexdigest(),
+    "session_id": os.environ["SESSION_ID"],
+    "served_dir": os.environ["SERVED_DIR"],
+}
+tmp = os.environ["INTENT_OUT"] + ".pytmp.%d" % os.getpid()   # A6/OCR LOW: uniqueness derived INSIDE python — the heredoc-literal `$$` never expands, so the shell-side cleanup named a different file (a stale .pytmp could survive a failed write)
+# A8 LOW: create the tmp ALREADY 0600 (os.open + fdopen) — the intent is never briefly
+# world-readable at the TMP path either (chmod-after-write left an umask-wide window).
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w") as f:
+    json.dump(d, f, indent=1)   # json.dumps escapes EVERY string field (A5/OCR fix 2: paths/ids with quotes or backslashes can no longer corrupt the intent)
+    f.flush(); os.fsync(f.fileno())
+os.replace(tmp, os.environ["INTENT_OUT"])   # ATOMIC finalize at the REAL intent path: a failed write never leaves a half-intent at the target (A5: the old printf-into-TMPJ + mv shape is replaced by write-elsewhere + rename HERE)
+PY
+  ) || { rm -f "$INTENT".pytmp.* 2>/dev/null; echo "FATAL: cannot write install intent"; exit 2; }
+  chmod 600 "$INTENT" || { echo "FATAL: cannot chmod 600 install intent ($INTENT)" >&2; exit 2; }   # A5 LOW: a failed chmod fails the arm LOUDLY (was: silent best-effort)
+  echo "== armed: install intent written ($INTENT); spawning detached scheduler (no send from THIS invocation)"
+  echo "VERDICT: armed"   # A6/OCR LOW: terminal machine token on the arm path (VERDICT emission contract)
+  # env pass-through (A3 bugfix): the caller's INSTALL_* knobs MUST survive (INSTALL_POLL_SECS
+  # defaults to 30 when unset — an empty forward must never reach the scheduler's validator),
+  # INSTALL_BUDGET_SECS defaults to the armed budget but a caller-provided value wins (the
+  # scheduler caps it at the intent budget — min semantics), and SCHED_TZ (a campaign-chat.env
+  # pin read via the ENVIRONMENT by the scheduler's window gate) is exported when pinned
+  # (sourcing does NOT export it; the detached exec would silently drop it).
+  ( exec 42>&- </dev/null >/dev/null 2>&1; \
+      INSTALL_ATTEMPTS="${INSTALL_ATTEMPTS:-3}" INSTALL_POLL_SECS="${INSTALL_POLL_SECS:-30}" \
+      INSTALL_BUDGET_SECS="${INSTALL_BUDGET_SECS:-$AFTER_IDLE_BUDGET}" \
+      SET_CONFIRM_POLL_N="${SET_CONFIRM_POLL_N:-}" SET_CONFIRM_POLL_SECS="${SET_CONFIRM_POLL_SECS:-}" \
+      export INSTALL_ATTEMPTS INSTALL_POLL_SECS INSTALL_BUDGET_SECS SET_CONFIRM_POLL_N SET_CONFIRM_POLL_SECS; \
+      # A8 M5: the A7 attempts-cap knob must survive the detached exec too (production default
+      # 200 lives IN the scheduler; an unset forward stays unset-equivalent there).
+      INSTALL_MAX_ATTEMPT_RECORDS="${INSTALL_MAX_ATTEMPT_RECORDS:-}"; export INSTALL_MAX_ATTEMPT_RECORDS; \
+      # A5/OCR fix 5: SCHED_TZ is a TEST-MODE-ONLY seam — exported only when the arm itself
+      # runs in the explicitly designated isolated test mode; production never forwards it.
+      if [ "${INSTALL_TEST_MODE:-0}" = "1" ] && [ -n "${SCHED_TZ:-}" ]; then export SCHED_TZ; fi; \
+      exec "$SCHED" "$SERVED" ) &
+  DISOWN_PID=$!
+  disown "$DISOWN_PID" 2>/dev/null || true
+  echo "ARMED: receipt $SERVED/install_receipt.json"
+  exit 0
 fi
 # --- one send, then one tracked confirmation process ---------------------------
 # r6 R6-1: stop is a NO-OP unless a loop row was PRESENT pre-send — the native /loop stop fall-through CLEARS a paused legacy heartbeat (loops.py:704-721, irreversible). Decide BEFORE any node invocation.
 PRE_LOOP=""; [ "$CMD" = "stop" ] && { PRE_LOOP=$(row_state loop) || exit 2; }
 [ "$CMD" = "stop" ] && [ "$PRE_LOOP" = "absent" ] && { echo "ALREADY: no active loop — nothing to stop"; echo "NATIVE: $(read_tail)"; exit 0; }
 [ "$CMD" = "stop" ] && B_TAIL=$(read_tail)
+# lig t1: status takes its baseline in the case block below (the stale-tail settle rule needs
+# the PRE-STATUS tail, captured with the other commands before node runs; the old extra
+# pre-node capture here was dead — overwritten before any consumer — A8 LOW).
 # PATH node wins (honors pinned/aliased); ~/.hermes/tools glob fallback (an `ls <glob>` no-match aborts via errexit BEFORE the own FATAL).
 NODE="$(command -v node 2>/dev/null || true)"
 [ -n "$NODE" ] || { for c in "$HOME"/.hermes/tools/node-*/bin/node; do [ -x "$c" ] && NODE="$c" && break; done; }
@@ -219,6 +401,7 @@ for KNOB in SEND_TIMEOUT_SECS SEND_KILL_GRACE_SECS; do
   case "$V" in *[1-9]*) ;; *) BAD=1;; esac                                     # zero (0 never disables the timeout)
   [ "$BAD" = 0 ] || { echo "FATAL: $KNOB must be a bare positive decimal, got '$V'" >&2; exit 2; }
 done
+SEND_T0=$(python3 -c 'import time;print(time.time())')  # structural-rule (b): the opener must be timestamped AFTER THIS SEND, not process start (A5/OCR fix 1)
 CAMPAIGN_CHAT_ID="$CAMPAIGN_CHAT_ID" ORCA_ASAR_DIR="$ORCA_ASAR_DIR" ORCA_USER_DATA_PATH="$ORCA_USER_DATA_PATH" \
   42>&- "$NODE" "$CHAT_SEND_JS" "$CAMPAIGN_CHAT_ID" "$TEXT" </dev/null >/dev/null 2>&1 &
 SEND_PID=$!
@@ -264,8 +447,8 @@ TIEBREAK_PREFIX=$( { [ "$TB_LOOP" != "absent" ] && echo loop; } || { [ "$TB_HB" 
 case "$CMD" in
   set)
     confirm '↻ Loop set' check_loop_row "$WIRE_PROMPT" "$SECS" active \
-      && echo "SET ok: durable loop:<$SESSION_ID> verified (prompt exact, interval $SECS numeric, active)" && exit 0
-    echo "FATAL: set not confirmed within budget ($POLL_N x ${POLL_SECS}s): no fresh native «↻ Loop set» + durable all-fields match — installation NOT counted"; exit 1;;
+      && { echo "SET ok: durable loop:<$SESSION_ID> verified (prompt exact, interval $SECS numeric, active)"; echo "VERDICT: installed"; exit 0; }
+    echo "FATAL: set not confirmed within budget ($POLL_N x ${POLL_SECS}s): no fresh native «↻ Loop set» + durable all-fields match — installation NOT counted"; echo "VERDICT: no-confirmation"; exit 1;;
   status)
     # R3 (r5): the first post-send read can be STALE (gateway lag) — settle vs the pre-send baseline (max 3 rounds) until the tail DIFFERS or is unchanged.
     SETTLE_N=$(( POLL_N < 3 ? POLL_N : 3 )); SETTLE=$(read_tail)
@@ -274,7 +457,46 @@ case "$CMD" in
       sleep "$POLL_SECS" 42>&-; SETTLE=$(read_tail)
     done
     if ! LOOP_S=$(row_state loop) || ! LEGACY_S=$(row_state heartbeat); then echo "FATAL: durable read failed (status scan)" >&2; exit 2; fi
-    echo "NATIVE: $SETTLE"
+    # lig t1 structural NATIVE rule (RESEARCH S3, tightened A5 per OCR): a native claim is
+    # admissible ONLY when ALL THREE hold — (a) a durable `messages` row role='user' whose
+    # content carries the EXACT text this invocation sent as its prefix, (b) timestamped
+    # AFTER THIS SEND (T0 captured at send time, not process start), and (c) the row PRECEDES
+    # the matching assistant tail (messages.id < the tail entry's newest user-row id is not
+    # enough — the tail is `orca agent read` text, so precedence is enforced as: at least one
+    # qualifier row exists whose id > the id of any OLDER qualifier row set). Concretely: the
+    # newest qualifier opener must be NEWER than any pre-existing opener from BEFORE the send
+    # — i.e. the tail's turn was opened by THIS send, not recycled from an older /loop turn.
+    # A coordinator restatement, or pause/stop/other /loop rows, never match (exact-prefix on
+    # THIS send's text). Read failure = ENVIRONMENT exit 2 (never fail-open).
+    # SQL: PREFIX (a) via LIKE with the sent text escaped (%/_/\\, apostrophes doubled for
+    # the .param token) and the trailing % wildcard appended (EXACT equality was a contract
+    # deviation); send-time bound (b) via :t0 (sqlite3 has no typed params — :t0 is
+    # regex-guarded numeric); precedence (c) via id: a qualifier row must EXIST whose id >
+    # every non-qualifier /loop user row id (a restatement cannot sandwich itself above our
+    # opener) and, for a REPEATED identical send, the newest qualifier id must exceed the id
+    # at process start (a stale opener from a previous identical send cannot answer twice —
+    # fresh row = fresh turn). The opener must also PRECEDE the reply it pairs with (EXISTS
+    # a later row — B6/OCR fix 5).
+    # A6/OCR fix 11 (MEDIUM): the .param VALUE rides a single-quoted dot-command token, so an
+    # apostrophe in $TEXT splits it (sqlite3 prints its help, the parameter stays UNBOUND, the
+    # COUNT silently returns empty/0). Escape for THAT token: apostrophes DOUBLED (%' -> %'')
+    # in addition to the LIKE-escapes for % _ \.
+    LESC=$(printf '%s' "$TEXT" | sed -e 's/\\/\\\\/g' -e 's/%/\\%/g' -e 's/_/\\_/g' -e "s/'/''/g")
+    # B6/OCR fix 5 (BLOCKING): (a) the frozen rule is PREFIX matching — the pattern must END
+    # in the % wildcard (LIKE :txt without a trailing wildcard is EXACT equality, not prefix);
+    # (b) the opener must PRECEDE the matching assistant reply: the settle loop tolerates a
+    # stale pre-send tail, so a landed opener + stale reply used to yield NATIVE:<pre-send
+    # tail> (misattribution). Enforced via EXISTS: an ASSISTANT row with id > opener id AND
+    # timestamp > opener timestamp must follow the qualifier opener — no fresh reply after
+    # the opener ⇒ NATIVE: none (BINDING). Read failure = ENVIRONMENT exit 2 (never fail-open).
+    LESC_P="$LESC%"
+    OPENERS=$(printf ".param init\n.param set :sid '%s'\n.param set :txt '%s'\nSELECT COUNT(*) FROM messages AS m WHERE m.session_id = :sid AND m.role = 'user' AND m.content LIKE :txt ESCAPE '\\\\' AND m.timestamp > %.6f AND m.id > COALESCE((SELECT MAX(o.id) FROM messages AS o WHERE o.session_id = :sid AND o.role = 'user' AND o.content LIKE :txt ESCAPE '\\\\' AND o.timestamp <= %.6f), 0) AND EXISTS (SELECT 1 FROM messages AS r WHERE r.session_id = :sid AND r.role = 'assistant' AND r.id > m.id AND r.timestamp > m.timestamp);\n" \
+      "$SESSION_ID" "$LESC_P" "$SEND_T0" "$SEND_T0" 2>/dev/null \
+      | sqlite3 "file:${HERMES_STATE_DB}?mode=ro" 2>/dev/null) || OPENERS=""
+    case "$OPENERS" in ''|*[!0-9]*) echo "FATAL: durable read failed (opener scan)" >&2; exit 2;; esac
+    NATIVE_OUT="$SETTLE"
+    [ "$OPENERS" -gt 0 ] || NATIVE_OUT="none (no post-send /loop turn found)"
+    echo "NATIVE: $NATIVE_OUT"
     echo "ROWS: loop=$([ "$LOOP_S" != "absent" ] && echo "$LOOP_S" || echo absent) legacy=$([ "$LEGACY_S" != "absent" ] && echo "$LEGACY_S" || echo absent)"
     exit 0;;
   pause|resume)

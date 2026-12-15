@@ -15,7 +15,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 CC="$HERE/campaign_controller.sh"
 [ -f "$CC" ] || { echo "FATAL: controller not found at $CC"; exit 2; }
 
-PASS=0; FAIL=0
+PASS=0; FAIL=0; SKIP=0
 ROOT="$(mktemp -d /tmp/aclm-t1-test.XXXXXX)"
 BIN="$ROOT/bin"; mkdir -p "$BIN"
 
@@ -35,6 +35,9 @@ ensure_live_pid() {
 cleanup() {
   [ -n "$SLEEP_PID" ] && kill "$SLEEP_PID" 2>/dev/null
   [ -n "$STUB_OWNER_PID" ] && kill "$STUB_OWNER_PID" 2>/dev/null
+  # re-kill any detached scheduler left polling a deleted fixture served dir
+  # (HUP is sufficient: the schedulers own no lock; ignore when none remain)
+  pkill -HUP -f "install_scheduler.sh $ROOT" 2>/dev/null
   rm -rf "$ROOT"
 }
 trap cleanup EXIT
@@ -71,7 +74,28 @@ cat > "$FAKE_ORCA" <<'FAKE'
 FK_PDIR="${ORCA_USER_DATA_PATH%/*}"
 case "$*" in
   *"agent show"*)
-    printf '{"result": {"_meta": {"runtimeId": "%s"}}}\n' "${FK_SHOW_RUNTIME:-rid-test}";;
+    # lig t1 S2 cross-check knobs (ride the controller env like every FK_*):
+    #   FK_SHOW_STATE      places[].state (default rid-test _meta behavior unchanged; idle probe = "done")
+    #   FK_SHOW_UNSETTLED  journal.unsettled_items (default 0)
+    #   FK_SHOW_TURNLAST   journal.latest_turn_lifecycle (default "completed" = positively idle)
+    #   FK_SHOW_FAIL=1     the probe FAILS (non-zero exit / garbage) = unknown S2 = hold
+    #   FK_SHOW_PLACERID   places[].runtimeId (default "rid-test" = pinned; "" or "other-rid"
+    #                      emulates a place with a missing/EMPTY/foreign runtimeId = hold, B6/OCR fix 4)
+    # The DEFAULT (no knobs) keeps the legacy `_meta.runtimeId` shape byte-identical:
+    # runtime-binding checks only read _meta, and s2_idle's default journal payload is
+    # positively idle (state done, 0 unsettled, completed) — but legacy callers never
+    # consult s2_idle, so nothing changes for them.
+    if [ -n "${FK_SHOW_FAIL:-}" ]; then echo "probe failure: simulated orca outage" >&2; exit 1; fi
+    # FK_SHOW_NORID=1: the place carries NO runtimeId key at all (B6/OCR fix 4 missing case);
+    # FK_SHOW_PLACERID overrides the place's runtimeId value ("" alone is read as unset by the
+    # ${FK_SHOW_PLACERID:-rid-test} default and cannot emulate the empty-string case).
+    if [ -n "${FK_SHOW_NORID:-}" ]; then
+      printf '{"result": {"_meta": {"runtimeId": "%s"}, "places": [{"state": "%s"}], "journal": {"unsettled_items": %s, "latest_turn_lifecycle": "%s"}}}\n' \
+        "${FK_SHOW_RUNTIME:-rid-test}" "${FK_SHOW_STATE:-done}" "${FK_SHOW_UNSETTLED:-0}" "${FK_SHOW_TURNLAST:-completed}"
+    else
+      printf '{"result": {"_meta": {"runtimeId": "%s"}, "places": [{"state": "%s", "runtimeId": "%s"}], "journal": {"unsettled_items": %s, "latest_turn_lifecycle": "%s"}}}\n' \
+        "${FK_SHOW_RUNTIME:-rid-test}" "${FK_SHOW_STATE:-done}" "${FK_SHOW_PLACERID:-rid-test}" "${FK_SHOW_UNSETTLED:-0}" "${FK_SHOW_TURNLAST:-completed}"
+    fi;;
   *"agent read"*)
     printf '%s\n' "read" >> "${FK_POLL_LOG:-/dev/null}"
     # FK_DEL_LOOP_AFTER emulates the gateway's durable delete AFTER the send: fires
@@ -89,6 +113,9 @@ case "$*" in
     if [ -n "${FK_MUTATE_DB:-}" ] && [ -n "${FK_DB:-}" ]; then
       KEY="${FK_MUTATE_DB%%|*}"; REST="${FK_MUTATE_DB#*|}"
       FIELD="${REST%%|*}"; VAL="${REST#*|}"
+      # lig t1 A4 bugfix: "@WIRE_PROMPT" is a fake-NODE marker (writes the row with the
+      # actual sent prompt at send time); fake-orca must NOT write it (it only sees chat tails).
+      [ "$FIELD" = "prompt" ] && [ "$VAL" = "@WIRE_PROMPT" ] && { printf '{"result": {"entries": []}}\n'; exit 0; }
       if [ "$FIELD" = "status" ]; then
         printf -v SQL "UPDATE state_meta SET value = json_set(value, '\$.%s', json_quote('%s')) WHERE key = '%s';" "$FIELD" "$VAL" "$KEY"
       else
@@ -103,6 +130,16 @@ case "$*" in
       printf '{"result": {"entries": [{"text": "baseline tail"}]}}\n'
     else
       printf '{"result": {"entries": [{"text": "%s"}]}}\n' "${FK_READ_TEXT:-baseline tail}"
+    fi
+    # FK_MESSAGES "<session>|<ts-offset-secs-from-now>|<content>[|<role>]": append rows to the
+    # `messages` table on EVERY read (B6/OCR fix 5 fixtures: durable opener/reply rows). Default
+    # role = user; the settled tail usually contains the same text.
+    if [ -n "${FK_MESSAGES:-}" ] && [ -n "${FK_DB:-}" ]; then
+      M_SESS="${FK_MESSAGES%%|*}"; M_REST="${FK_MESSAGES#*|}"
+      M_TS="${M_REST%%|*}"; M_MID="${M_REST#*|}"
+      M_CONTENT="${M_MID%%|*}"; M_ROLE="user"
+      case "$M_MID" in *"|"*) M_ROLE="${M_MID#*|}";; esac
+      sqlite3 "$FK_DB" "INSERT INTO messages(session_id, role, content, timestamp) VALUES('$M_SESS', '$M_ROLE', '$M_CONTENT', $(python3 -c "import time;print(time.time()+$M_TS)"));" 2>/dev/null
     fi;;
   *) printf '{"result": {}}';;
 esac
@@ -118,9 +155,34 @@ cat > "$FAKE_NODE" <<'FAKE'
 SCRIPT="$1"; CHAT="$2"; TEXT="${3:-}"
 printf '%s\t%s\n' "$CHAT" "$TEXT" >> "${FK_NODE_LOG:-/dev/null}"
 [ "$CHAT" = "$CAMPAIGN_CHAT_ID" ] || { echo "REFUSED: target $CHAT != pinned $CAMPAIGN_CHAT_ID" >&2; exit 3; }
-echo "SENT ok: (fake)"
+# FK_MUTATE_DB "@WIRE_PROMPT" (lig t1 A4 bugfix): the REAL gateway writes the durable loop
+# row AT SEND TIME with the exact sent wire prompt (interval token + flags stripped). The
+# scheduler's gated child sends a MATERIALIZED temp instruction file, so a fixture that
+# pins the original path can never match — the marker tells the fake node to write the
+# row with the ACTUAL sent prompt instead. fake-orca skips FK_MUTATE_DB for the marker.
+if [ -n "${FK_MUTATE_DB:-}" ] && [ -n "${FK_DB:-}" ]; then
+  MKEY="${FK_MUTATE_DB%%|*}"; MREST="${FK_MUTATE_DB#*|}"; MFIELD="${MREST%%|*}"; MVAL="${MREST#*|}"
+  if [ "$MFIELD" = "prompt" ] && [ "$MVAL" = "@WIRE_PROMPT" ]; then
+    W="${TEXT#/loop }"; WIRE="${W#* }"; WIRE="${WIRE% --later --forever}"
+    WESC="${WIRE//\'/\'\'}"   # SQL literal escaping (single quotes doubled)
+    printf -v MSQL "INSERT INTO state_meta VALUES('%s', json_object('prompt', '%s', 'status', 'active', 'mode', 'interval', 'interval_seconds', 60.0)) ON CONFLICT(key) DO UPDATE SET value = json_set(value, '\$.prompt', json_quote('%s'));" "$MKEY" "$WESC" "$WESC"
+    sqlite3 "$FK_DB" "$MSQL" 2>/dev/null
+  fi
+fi
+  echo "SENT ok: (fake)"
 FAKE
 chmod +x "$FAKE_NODE"
+
+# A8 M3 knob: FK_EXIT1_NOTOKEN <n> — exit 1 WITHOUT any VERDICT token on the first n sends
+# (the controller's unclassified send-fault path); later sends succeed normally. 0/unset
+# never fires. One counter per test root; the fixture resets it by deleting the counter.
+cat >> "$FAKE_NODE" <<'FAKE'
+N=$(($(cat "$A8_ROOT/.sendn" 2>/dev/null || echo 0) + 1)); printf '%s' "$N" > "$A8_ROOT/.sendn"
+if [ -n "${FK_EXIT1_NOTOKEN:-}" ] && [ "$N" -le "$FK_EXIT1_NOTOKEN" ]; then
+  echo "FATAL: simulated send fault (no VERDICT token)" >&2
+  exit 1
+fi
+FAKE
 
 # M-E hang stub: a "node" that execs the script it is given (like real node runs
 # chat-send-campaign.js), so the hang payload is a child bash script that sleeps.
@@ -144,7 +206,19 @@ sleep 30
 FAKE
 chmod +x "$BIN/term-ignore-node"
 
-REAL_NODE="$(command -v node 2>/dev/null || true)"
+# A6: resolve a REAL node PATH-independently — the harness may be invoked from a shell whose
+# PATH already fronts a fake/stub node (probe sessions do); command -v would find the stub
+# and the M1 chat-send cases would test the stub, not the JS. Order: absolute Homebrew/int
+# prefixes, then the caller's node IF it reports a real version (v-prefixed; the fake echoes
+# "SENT ok"), else skip (documented SKIP path).
+REAL_NODE=""
+for CAND in /opt/homebrew/bin/node /usr/local/bin/node; do
+  [ -x "$CAND" ] && REAL_NODE="$CAND" && break
+done
+if [ -z "$REAL_NODE" ]; then
+  RCAND="$(command -v node 2>/dev/null || true)"
+  [ -n "$RCAND" ] && [ "$("$RCAND" --version 2>/dev/null | head -c1)" = "v" ] && REAL_NODE="$RCAND"
+fi
 export PATH="$BIN:$PATH"
 
 OUT=""; RC=""; FXSTATE=""; S=""; FKSTATE_SNAPSHOT=""
@@ -159,7 +233,12 @@ run_cc() {  # run_cc <served> <args...> -> sets globals RC (exit code) and OUT (
   OUT=$(eval "SET_CONFIRM_POLL_N=\"\${SET_CONFIRM_POLL_N:-}\" SET_CONFIRM_POLL_SECS=\"\${SET_CONFIRM_POLL_SECS:-}\" \
     SEND_TIMEOUT_SECS=\"\${SEND_TIMEOUT_SECS:-}\" FK_READ_TEXT=\"\${FK_READ_TEXT:-}\" FK_FIRST_TEXT=\"\${FK_FIRST_TEXT:-}\" \
     FK_NODE_LOG=\"\${FK_NODE_LOG:-}\" FK_POLL_LOG=\"\${FK_POLL_LOG:-}\" FK_DB=\"\${FK_DB:-}\" FK_MUTATE_DB=\"\${FK_MUTATE_DB:-}\" \
-    FK_DEL_LOOP_AFTER=\"\${FK_DEL_LOOP_AFTER:-}\" FK_SHOW_RUNTIME=\"\${FK_SHOW_RUNTIME:-}\" FK_FLIP_BACK_AT=\"\${FK_FLIP_BACK_AT:-}\" PATH=\"\$PATH\" \
+    FK_DEL_LOOP_AFTER=\"\${FK_DEL_LOOP_AFTER:-}\" FK_SHOW_RUNTIME=\"\${FK_SHOW_RUNTIME:-}\" FK_FLIP_BACK_AT=\"\${FK_FLIP_BACK_AT:-}\" \
+    FK_MESSAGES=\"\${FK_MESSAGES:-}\" \
+    FK_SHOW_STATE=\"\${FK_SHOW_STATE:-}\" FK_SHOW_UNSETTLED=\"\${FK_SHOW_UNSETTLED:-}\" FK_SHOW_TURNLAST=\"\${FK_SHOW_TURNLAST:-}\" \
+    FK_SHOW_PLACERID=\"\${FK_SHOW_PLACERID:-}\" FK_SHOW_NORID=\"\${FK_SHOW_NORID:-}\" \
+    FK_SHOW_FAIL=\"\${FK_SHOW_FAIL:-}\" INSTALL_TEST_MODE=\"\${INSTALL_TEST_MODE:-}\" INSTALL_ATTEMPTS=\"\${INSTALL_ATTEMPTS:-}\" \
+    INSTALL_BUDGET_SECS=\"\${INSTALL_BUDGET_SECS:-}\" INSTALL_POLL_SECS=\"\${INSTALL_POLL_SECS:-}\" PATH=\"\$PATH\" \
     \"\$CC\" \"\$served\" $* " 2>&1)
   RC=$?
 }
@@ -172,7 +251,9 @@ new_fixture() {
   ensure_live_pid
   FXDIR=$(mktemp -d "$ROOT/fx.XXXXXX"); mkdir -p "$FXDIR/served" "$FXDIR/profile"
   printf '{"runtimeId": "rid-test", "pid": "%d"}' "$SLEEP_PID" > "$FXDIR/profile/orca-runtime.json"
-  sqlite3 "$FXDIR/state.db" "CREATE TABLE sessions(id TEXT PRIMARY KEY, chat_id TEXT, started_at REAL); CREATE TABLE state_meta(key TEXT PRIMARY KEY, value TEXT); INSERT INTO sessions VALUES('local-abc', 'test-chat', 1.0);"
+  # lig t1: sessions + state_meta + messages (structural NATIVE rule) + session_turn_leases
+  # (S1 idle gate) — empty by default: every pre-existing case stays byte-identical.
+  sqlite3 "$FXDIR/state.db" "CREATE TABLE sessions(id TEXT PRIMARY KEY, chat_id TEXT, started_at REAL); CREATE TABLE state_meta(key TEXT PRIMARY KEY, value TEXT); CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT, timestamp REAL NOT NULL); CREATE TABLE session_turn_leases(conversation_id TEXT PRIMARY KEY, holder TEXT NOT NULL, acquired_at REAL NOT NULL, expires_at REAL NOT NULL); INSERT INTO sessions VALUES('local-abc', 'test-chat', 1.0);"
   [ -n "$loop_row" ] && sqlite3 "$FXDIR/state.db" "INSERT INTO state_meta VALUES('loop:local-abc', '$loop_row');"
   [ -n "$hb_row" ] && sqlite3 "$FXDIR/state.db" "INSERT INTO state_meta VALUES('heartbeat:local-abc', '$hb_row');"
   cat > "$FXDIR/served/campaign-chat.env" <<ENV
@@ -515,8 +596,13 @@ new_fixture "$(mkrow paused 60)" '{"prompt": "p", "status": "cleared", "interval
 run_cc "$S" status
 assert "status_rows_paused_loop_cleared_legacy" "ROWS: loop=paused legacy=absent" "$(printf '%s' "$OUT" | grep '^ROWS:')"
 
-# NATIVE verbatim
+# NATIVE verbatim (lig t1: the structural rule needs a post-send opener row PLUS the
+# matching assistant reply after it (A6 fix 5b precedence); without them the rule prints
+# NATIVE: none, never the raw tail)
 new_fixture "" ""
+NOWP=$(python3 -c 'import time;print(time.time()+120)')   # opener row lands AFTER the status send (structural rule (b): timestamp > SEND_T0)
+sqlite3 "$FXSTATE" "INSERT INTO messages(session_id, role, content, timestamp) VALUES('local-abc', 'user', '/loop status', $NOWP);"
+sqlite3 "$FXSTATE" "INSERT INTO messages(session_id, role, content, timestamp) VALUES('local-abc', 'assistant', '↻ Loop (active, every 30m, no limit, next in 29m): p', $(python3 -c 'import time;print(time.time()+125)'));"
 FK_READ_TEXT='↻ Loop (active, every 30m, no limit, next in 29m): p' run_cc "$S" status
 assert_contains "status_native_verbatim" "NATIVE: ↻ Loop (active, every 30m, no limit, next in 29m): p" "$OUT"
 
@@ -1072,6 +1158,9 @@ assert "r2_already_no_poll_budget_burned" "1" \
 INSTR=$(instr_for r3settle)
 ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
 new_fixture "$ROW" ""
+NOWP=$(python3 -c 'import time;print(time.time()+120)')   # opener row lands AFTER the status send (structural rule (b): timestamp > SEND_T0)
+sqlite3 "$FXSTATE" "INSERT INTO messages(session_id, role, content, timestamp) VALUES('local-abc', 'user', '/loop status', $NOWP);"
+sqlite3 "$FXSTATE" "INSERT INTO messages(session_id, role, content, timestamp) VALUES('local-abc', 'assistant', 'loop: status fresh after lag', $(python3 -c 'import time;print(time.time()+125)'));"   # the matching assistant reply (A6 fix 5b precedence)
 PLOG="$ROOT/r3polls"; rm -f "$PLOG"
 FK_POLL_LOG="$PLOG" FK_FIRST_TEXT='loop: active every 1m' FK_READ_TEXT='loop: status fresh after lag' \
   SET_CONFIRM_POLL_N=3 SET_CONFIRM_POLL_SECS=0 run_cc "$S" status
@@ -1371,8 +1460,16 @@ until [ "$(wc -l < "$PLOG2" 2>/dev/null | tr -d ' ')" -ge 2 ] || [ $((SECONDS - 
 [ "$(wc -l < "$PLOG2" 2>/dev/null | tr -d ' ')" -ge 2 ] || { echo "FAIL r8rb2_poll_sync: first never entered poll"; FAIL=$((FAIL+1)); }
 # L1461: assert TERM cleanliness WITHOUT depending on bash TERM/EXIT-trap rc semantics: bash
 # 4.x/5.x differ on whether a TERM-killed script reports 143 or a trap-modified status. Assert
-# the OBSERVABLE state — the process is GONE (kill -0 fails) — and accept any exit status.
-kill -TERM "$RB2" 2>/dev/null; wait "$RB2" 2>/dev/null; RB2_RC=$?
+# the OBSERVABLE state — the process is GONE (kill -0 fails after the reap) — and accept any
+# exit status. A6/OCR: (1) bash DEFERS a trapped TERM until the in-flight `sleep` (up to
+# POLL_SECS) returns — the retransmit loop keeps delivering so the run cannot outlive a
+# delivered TERM; (2) `wait` happens BEFORE the kill -0 verdict — a zombie (exited but not
+# yet reaped) still answers kill -0 and would false-alarm.
+( sleep 6; kill -KILL "$RB2" 2>/dev/null ) & RB2_KILLER=$!
+TERM_T0=$SECONDS
+while kill -0 "$RB2" 2>/dev/null && [ $((SECONDS - TERM_T0)) -lt 3 ]; do kill -TERM "$RB2" 2>/dev/null; sleep 0.2; done
+wait "$RB2" 2>/dev/null; RB2_RC=$?
+kill "$RB2_KILLER" 2>/dev/null; wait "$RB2_KILLER" 2>/dev/null
 if kill -0 "$RB2" 2>/dev/null; then
   assert "r8rb2_term_kills_run" 0 1 "controller still alive after TERM (run must die with its lock)"
 else
@@ -1494,7 +1591,1112 @@ SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 FK_READ_TEXT='x' run_cc "$S" stop  
 assert "r10t2_eperm_claim_refused" 2 "$RC" "$OUT"
 assert_contains "r10t2_names_live_pid" "live holder pid 1" "$OUT"
 
+# reset run_cc forwarded knobs so no lig knob leaks into the scheduler section helpers
+FK_SHOW_STATE="" FK_SHOW_UNSETTLED="" FK_SHOW_TURNLAST="" FK_SHOW_PLACERID="" FK_SHOW_NORID="" FK_SHOW_FAIL="" INSTALL_TEST_MODE=""
+
+# ============================== lig t1: deferred-install protocol ==============================
+# Contracts (lig_PLAN § Shared contracts, BINDING): `set --after-idle [BUDGET_SECS]` arms
+# (intent + detached scheduler, NO send, exit 0 ARMED); `set --idle-gated` applies the
+# idle decision table (busy ⇒ REFUSED exit 3 BEFORE any send; unknown S2 ⇒ hold, no send;
+# S1 read failure ⇒ exit 2); scheduler install_scheduler.sh <served> retries bounded
+# (INSTALL_ATTEMPTS / INSTALL_BUDGET_SECS / INSTALL_POLL_SECS) and writes the ATOMIC
+# (tmp+rename, 0600) receipt; holds are PER-ATTEMPT records, never a terminal status;
+# status applies the structural NATIVE rule (opener row in `messages`, else `NATIVE: none`).
+echo "== lig t1: idle-gated decision table =="
+
+# --- helpers for the lig section ---
+NOW_PLUS() { python3 -c "import time;print(time.time()+$1)"; }
+seed_lease() {  # seed_lease <expires_in_secs> — S1 fixture row for local-abc
+  sqlite3 "$FXSTATE" "INSERT INTO session_turn_leases VALUES('local-abc', 'pid=1:turn=local-abc:platform=acp', $(NOW_PLUS -10), $(NOW_PLUS "$1"));"
+}
+seed_opener() {  # seed_opener — durable messages row OPENED by the scanning invocation's OWN send
+  # (structural rule (a): the opener must carry the EXACT text THIS status invocation sent —
+  # '/loop status'; rule (b): timestamp AFTER that send, +120 = robust to settle-loop lag) —
+  # plus the matching ASSISTANT reply after it (A6/OCR fix 5b: opener-precedes-reply).
+  local ts; ts=$(python3 -c 'import time;print(time.time()+120)')
+  sqlite3 "$FXSTATE" "INSERT INTO messages(session_id, role, content, timestamp) VALUES('local-abc', 'user', '/loop status', $ts);"
+  sqlite3 "$FXSTATE" "INSERT INTO messages(session_id, role, content, timestamp) VALUES('local-abc', 'assistant', 'assistant reply to the status send', $(python3 -c 'import time;print(time.time()+125)'));"
+}
+seed_opener_suffixed() {  # seed_opener_suffixed <suffix> — opener with a gateway-annotated
+  # content: PREFIX matching (A6/OCR fix 5a) must still qualify it; the matching ASSISTANT
+  # reply is seeded after it (A6/OCR fix 5b precedence).
+  local ts; ts=$(python3 -c 'import time;print(time.time()+120)')
+  sqlite3 "$FXSTATE" "INSERT INTO messages(session_id, role, content, timestamp) VALUES('local-abc', 'user', '/loop status$1', $ts);"
+  sqlite3 "$FXSTATE" "INSERT INTO messages(session_id, role, content, timestamp) VALUES('local-abc', 'assistant', 'assistant reply to the status send', $(python3 -c 'import time;print(time.time()+125)'));"
+}
+set_idle_fixture() {  # positively idle S2 + no lease
+  FK_SHOW_STATE="" FK_SHOW_UNSETTLED="" FK_SHOW_TURNLAST="" FK_SHOW_PLACERID="" FK_SHOW_NORID="" FK_SHOW_FAIL=""
+}
+
+INSTR=$(instr_for idlebusy)
+new_fixture "" ""
+seed_lease 600
+LOG="$ROOT/lig-busylog"; rm -f "$LOG"
+set_idle_fixture
+FK_NODE_LOG="$LOG" FK_READ_TEXT='baseline tail' run_cc "$S" set --idle-gated "$INSTR" 1m
+assert "lig_busy_idle_gated_exit3" 3 "$RC" "$OUT"
+assert_contains "lig_busy_refused_line" "REFUSED: Agent is running (lease/session busy)" "$OUT"
+assert "lig_busy_no_send" 1 "$(send_logged "$LOG")" "busy session must NEVER send from a single invocation"
+# A6/OCR fix 8: the documented VERDICT token lines are CONTRACT — the child must EMIT them
+# (the scheduler keys its hold-vs-refusal classification on the token).
+assert "lig_busy_verdict_token_emitted" "VERDICT: busy-refused" "$(printf '%s' "$OUT" | grep '^VERDICT: ')"
+
+# expired lease + S2 activity (state != done) = BUSY (both legs must be positive)
+INSTR=$(instr_for idleexpact)
+new_fixture "" ""
+seed_lease -30
+LOG="$ROOT/lig-expactlog"; rm -f "$LOG"
+FK_SHOW_STATE="running" FK_NODE_LOG="$LOG" FK_READ_TEXT='baseline tail' run_cc "$S" set --idle-gated "$INSTR" 1m
+assert "lig_expired_lease_s2_activity_exit3" 3 "$RC" "$OUT"
+assert "lig_expired_lease_s2_activity_no_send" 1 "$(send_logged "$LOG")"
+
+# expired lease + journal unsettled items = BUSY
+INSTR=$(instr_for idleunset)
+new_fixture "" ""
+seed_lease -30
+LOG="$ROOT/lig-unsetlog"; rm -f "$LOG"
+FK_SHOW_UNSETTLED="2" FK_NODE_LOG="$LOG" run_cc "$S" set --idle-gated "$INSTR" 1m
+assert "lig_expired_lease_unsettled_exit3" 3 "$RC" "$OUT"
+assert "lig_expired_lease_unsettled_no_send" 1 "$(send_logged "$LOG")"
+
+# expired lease + UNKNOWN S2 (foreign/unknown state value) = HOLD, no send (operator
+# directive 2: простой не подтверждён — anything that is not POSITIVE idle is unknown)
+INSTR=$(instr_for idlenk)
+new_fixture "" ""
+seed_lease -30
+LOG="$ROOT/lig-unknownlog"; rm -f "$LOG"
+FK_SHOW_STATE="mystery-unknown-state" FK_NODE_LOG="$LOG" run_cc "$S" set --idle-gated "$INSTR" 1m
+assert "lig_unknown_s2_hold_exit3" 3 "$RC" "$OUT"
+assert_contains "lig_unknown_s2_hold_line" "REFUSED: Agent is running" "$OUT"
+assert "lig_unknown_s2_no_send" 1 "$(send_logged "$LOG")"
+assert "lig_unknown_s2_verdict_token_emitted" "VERDICT: unknown-s2" "$(printf '%s' "$OUT" | grep '^VERDICT: ')"
+
+# full orca outage (probe exit 1): the runtime-binding check refuses exit 3 first — still no send
+INSTR=$(instr_for idlenk2)
+new_fixture "" ""
+seed_lease -30
+LOG="$ROOT/lig-outagelog"; rm -f "$LOG"
+FK_SHOW_FAIL="1" FK_NODE_LOG="$LOG" run_cc "$S" set --idle-gated "$INSTR" 1m
+assert "lig_orca_outage_exit3" 3 "$RC" "$OUT"
+assert "lig_orca_outage_no_send" 1 "$(send_logged "$LOG")"
+
+# A6/OCR fix 4 regression: place runtimeId is NEVER inherited from _meta — a place with a
+# missing/EMPTY runtimeId (it used to inherit meta.runtimeId, which is equality-checked
+# elsewhere but was never checked at THIS point) must be UNKNOWN (hold), never idle.
+INSTR=$(instr_for idlenk3)
+new_fixture "" ""
+seed_lease -30
+LOG="$ROOT/lig-placerid-log"; rm -f "$LOG"
+FK_SHOW_NORID=1 FK_NODE_LOG="$LOG" run_cc "$S" set --idle-gated "$INSTR" 1m
+assert "lig_place_empty_rid_hold_exit3" 3 "$RC" "$OUT"
+assert "lig_place_empty_rid_no_send" 1 "$(send_logged "$LOG")" "missing/empty place runtimeId = unknown = hold"
+
+# ... and a place from a FOREIGN runtime stays a hold (equality, not inheritance)
+INSTR=$(instr_for idlenk4)
+new_fixture "" ""
+seed_lease -30
+LOG="$ROOT/lig-placerid2-log"; rm -f "$LOG"
+FK_SHOW_PLACERID="other-rid" FK_NODE_LOG="$LOG" run_cc "$S" set --idle-gated "$INSTR" 1m
+assert "lig_place_foreign_rid_hold_exit3" 3 "$RC" "$OUT"
+assert "lig_place_foreign_rid_no_send" 1 "$(send_logged "$LOG")" "foreign place runtimeId = unknown = hold"
+
+# S1 READ failure = exit 2 EVERYWHERE (never "idle", never 3)
+INSTR=$(instr_for idledb)
+new_fixture "" ""
+sqlite3 "$FXSTATE" "DROP TABLE session_turn_leases;"   # SELECT fails -> S1 fault
+LOG="$ROOT/lig-dblog"; rm -f "$LOG"
+FK_NODE_LOG="$LOG" run_cc "$S" set --idle-gated "$INSTR" 1m
+assert "lig_s1_read_failure_exit2" 2 "$RC" "$OUT"
+assert "lig_s1_read_failure_no_send" 1 "$(send_logged "$LOG")"
+
+# A6/OCR LOW regression: a MALFORMED lease row (expires_at NOT numeric — e.g. a corrupted or
+# schema-drifted writer rendering '' / 'not-a-number') must fail-closed exit 2, never read as
+# idle via an awk mis-parse. The production schema has expires_at REAL NOT NULL, so the
+# malformed shape is emulated with the non-numeric string sqlite3 stores verbatim.
+INSTR=$(instr_for idlenk5)
+new_fixture "" ""
+sqlite3 "$FXSTATE" "INSERT INTO session_turn_leases(conversation_id, holder, acquired_at, expires_at) VALUES('local-abc', 'pid=1:turn=local-abc:platform=acp', $(NOW_PLUS -10), 'not-a-number');"
+LOG="$ROOT/lig-nulllease-log"; rm -f "$LOG"
+FK_NODE_LOG="$LOG" run_cc "$S" set --idle-gated "$INSTR" 1m
+assert "lig_lease_null_expires_exit2" 2 "$RC" "$OUT"
+assert "lig_lease_null_no_send" 1 "$(send_logged "$LOG")" "malformed lease shape = environment fault, never idle"
+
+# IDLE fixture (no lease + S2 positively idle): the send + durable confirm EXACTLY as today
+INSTR=$(instr_for idleok)
+new_fixture "" ""
+LOG="$ROOT/lig-oklog"; rm -f "$LOG"
+set_idle_fixture
+FK_NODE_LOG="$LOG" FK_DB="$FXSTATE" \
+FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+run_cc "$S" set --idle-gated "$INSTR" 1m
+assert "lig_idle_send_exit0" 0 "$RC" "$OUT"
+assert_contains "lig_idle_set_ok_line" "SET ok: durable loop:<local-abc> verified" "$OUT"
+assert "lig_idle_send_happened" 0 "$(send_logged "$LOG")"
+assert "lig_idle_row_active" active "$(sqlite3 "$FXSTATE" "SELECT json_extract(value,'\$.status') FROM state_meta WHERE key='loop:local-abc';")"
+
+# busy + idle-gated poll budget: refusal must be IMMEDIATE (≪ confirm budget; no poll rounds)
+INSTR=$(instr_for idlerapid)
+new_fixture "" ""
+seed_lease 600
+# B6/OCR fix 1 (BLOCKING): the zero-poll assertion previously ran AFTER `: > "$PLOG"`
+# truncated the log — wc -l was 0 unconditionally (tautology). The log file is created
+# EMPTY BEFORE the run, never truncated after: the count below now asserts REAL reads,
+# so a refusal that polls (any `agent read`) fails this case.
+PLOG="$ROOT/lig-rapidpoll"; : > "$PLOG"
+set_idle_fixture
+SET_CONFIRM_POLL_N=12 SET_CONFIRM_POLL_SECS=2 FK_POLL_LOG="$PLOG" run_cc "$S" set --idle-gated "$INSTR" 1m
+assert "lig_busy_refuse_immediate_rc" 3 "$RC" "$OUT"
+assert "lig_busy_zero_poll_rounds" "0" "$(wc -l < "$PLOG" | tr -d ' ')" "a refusal that polls (any agent read line) must fail here"
+
+echo "== lig t1: after-idle arming =="
+# fixture with a residual scheduler receipt dir? no: every case re-arms into a FRESH served dir.
+# common runner: arms with --after-idle and asserts the observable single-invocation outcomes.
+arm_and_check() {  # arm_and_check <instr> [extra FK env set by caller]
+  LOG="$ROOT/lig-armlog"; rm -f "$LOG"
+  # bounded test-mode knobs (A3 bugfix): unset knobs forwarded production mode + default
+  # poll/budget — the receipt then lands at budget end (>=60s), outside every wait window,
+  # and the missing-pin hold fires instead of the asserted busy refusal.
+  INSTALL_TEST_MODE=1 INSTALL_ATTEMPTS=1 INSTALL_POLL_SECS=0.5 INSTALL_BUDGET_SECS=4 \
+    FK_NODE_LOG="$LOG" run_cc "$S" set --after-idle 60 "$1" 1m
+}
+INSTR=$(instr_for armbusy)
+new_fixture "" ""
+seed_lease 600
+set_idle_fixture
+arm_and_check "$INSTR"
+assert "lig_armed_exit0" 0 "$RC" "$OUT"
+assert_contains "lig_armed_line" "ARMED: receipt $S/install_receipt.json" "$OUT"
+assert "lig_armed_no_send" 1 "$(send_logged "$LOG")" "ARMED must NEVER send from the arming invocation"
+LS_ROWS=$(sqlite3 "$FXSTATE" "SELECT count(*) FROM state_meta WHERE key LIKE 'loop:%';" | tr -d ' ')
+assert "lig_armed_no_loop_row" 0 "$LS_ROWS" "a busy session can never get a timer row from the ARMING invocation"
+[ -f "$S/install_intent.json" ] && assert "lig_armed_intent_written" 0 0 || assert "lig_armed_intent_written" 0 1 "install_intent.json missing after arm"
+INTENT_OK=$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));print("ok" if d.get("session_id")=="local-abc" and str(d.get("interval_secs"))=="60" and str(d.get("budget_secs"))=="60" else "bad: %s" % d)' "$S/install_intent.json" 2>/dev/null)
+assert "lig_armed_intent_fields" "ok" "$INTENT_OK"
+INTENT_PERM=$(python3 -c 'import os,sys;print(oct(os.stat(sys.argv[1]).st_mode & 0o777)[2:])' "$S/install_intent.json" 2>/dev/null)   # A6/OCR LOW: portable perms check (BSD-only `stat -f %Lp` replaced)
+assert "lig_armed_intent_0600" "600" "$INTENT_PERM"
+# the detached scheduler exists and is bounded; wait for its receipt (busy throughout => refused-agent-running)
+S_T0=$SECONDS
+until [ -f "$S/install_receipt.json" ] || [ $((SECONDS - S_T0)) -ge 30 ]; do sleep 0.2; done
+[ -f "$S/install_receipt.json" ] && assert "lig_armed_receipt_lands" 0 0 || assert "lig_armed_receipt_lands" 0 1 "no receipt within 30s"
+RECEIPT_STATUS=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["status"])' "$S/install_receipt.json" 2>/dev/null)
+assert "lig_busy_receipt_refused_agent_running" "refused-agent-running" "$RECEIPT_STATUS"
+RECEIPT_ATTEMPTS=$(python3 -c 'import json,sys;print(len(json.load(open(sys.argv[1]))["attempts"]))' "$S/install_receipt.json" 2>/dev/null)
+assert "lig_busy_receipt_has_attempts" "1" "$RECEIPT_ATTEMPTS"
+LS_ROWS2=$(sqlite3 "$FXSTATE" "SELECT count(*) FROM state_meta WHERE key LIKE 'loop:%';" | tr -d ' ')
+assert "lig_busy_receipt_zero_rows_total" 0 "$LS_ROWS2" "scheduler attempts on a busy session must never produce a row"
+LS_SENDS=$(grep -c '/loop 1m' "$LOG" || true)
+assert "lig_busy_zero_sends_total" 1 "$(( LS_SENDS + 1 ))" "no /loop send line may appear anywhere (count+1==1)"
+
+# ALREADY via --after-idle on a suitable row: reuse, exit 0, NO intent, NO scheduler spawn
+INSTR=$(instr_for armalready)
+ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
+new_fixture "$ROW" ""
+LOG="$ROOT/lig-armalready"; rm -f "$LOG"
+set_idle_fixture
+FK_NODE_LOG="$LOG" run_cc "$S" set --after-idle 60 "$INSTR" 1m
+assert "lig_already_after_idle_exit0" 0 "$RC" "$OUT"
+assert_contains "lig_already_after_idle_line" "ALREADY: own suitable loop" "$OUT"
+assert "lig_already_after_idle_no_send" 1 "$(send_logged "$LOG")"
+# A5/OCR fix 12 regression: the ALREADY path never sends/scans — it must print NO NATIVE line at
+# all (the A4-era fabricated `NATIVE: none` on this path is gone).
+assert "lig_already_after_idle_no_native_line" "0" "$(printf '%s' "$OUT" | grep -c '^NATIVE:')"
+[ -f "$S/install_intent.json" ] && assert "lig_already_no_intent" 0 1 "ALREADY must not arm anything" || assert "lig_already_no_intent" 0 0
+
+# A6/OCR LOW regression: OVERLAPPING ARM — an intent WITHOUT a receipt (a scheduler already
+# armed, not yet concluded) must refuse the second arm with exit 3, naming both files; the
+# first scheduler must stay alive (the fixture keeps it busy on an unexpired lease).
+INSTR=$(instr_for armover)
+new_fixture "" ""
+seed_lease 600
+set_idle_fixture
+LOG="$ROOT/lig-armover"; rm -f "$LOG"
+FK_NODE_LOG="$LOG" INSTALL_TEST_MODE=1 INSTALL_ATTEMPTS=1 INSTALL_POLL_SECS=0.5 INSTALL_BUDGET_SECS=6 \
+  run_cc "$S" set --after-idle 60 "$INSTR" 1m
+assert "lig_armover_first_armed" 0 "$RC" "$OUT"
+[ -f "$S/install_intent.json" ] || { assert "lig_armover_intent_exists" 0 1 "first arm must write the intent"; }
+LOG2="$ROOT/lig-armover2"; rm -f "$LOG2"
+FK_NODE_LOG="$LOG2" INSTALL_TEST_MODE=1 INSTALL_ATTEMPTS=1 INSTALL_POLL_SECS=0.5 INSTALL_BUDGET_SECS=6 \
+  run_cc "$S" set --after-idle 60 "$INSTR" 1m
+assert "lig_armover_second_refused" 3 "$RC" "$OUT"
+assert_contains "lig_armover_names_intent" "install already armed" "$OUT"
+assert_contains "lig_armover_names_receipt" "no install_receipt.json yet" "$OUT"
+assert "lig_armover_second_no_send" 1 "$(send_logged "$LOG2")" "the overlapping arm must never send"
+SPID=$(pgrep -f "install_scheduler.sh $S$" | head -n 1)
+[ -n "$SPID" ] && kill -HUP "$SPID" 2>/dev/null; sleep 0.5   # stop the first scheduler (its interrupted receipt may land; irrelevant here)
+
+# --after-idle foreign-timer refusal unchanged (exit 3 before any arm)
+OTHER_INSTR="$ROOT/instr-other-foreign.md"; printf 'other instr\n' > "$OTHER_INSTR"
+ROW2=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$OTHER_INSTR}
+new_fixture "$ROW2" ""
+INSTR=$(instr_for armforeign)
+LOG="$ROOT/lig-armforeign"; rm -f "$LOG"
+FK_NODE_LOG="$LOG" run_cc "$S" set --after-idle 60 "$INSTR" 1m
+assert "lig_after_idle_foreign_refused" 3 "$RC" "$OUT"
+assert "lig_after_idle_foreign_no_send" 1 "$(send_logged "$LOG")"
+
+# --after-idle WITHOUT a budget: instruction at position 4 (A6/OCR fix 12: position 4 was
+# unconditionally consumed as BUDGET_SECS, making this arm shape unrepresentable — exit 2
+# from the budget validator). The arm must succeed with the 1800 default budget.
+INSTR=$(instr_for armdflt)
+new_fixture "" ""
+seed_lease 600
+set_idle_fixture
+LOG="$ROOT/lig-armdflt"; rm -f "$LOG"
+FK_NODE_LOG="$LOG" INSTALL_TEST_MODE=1 INSTALL_ATTEMPTS=1 INSTALL_POLL_SECS=0.5 INSTALL_BUDGET_SECS=4 \
+  run_cc "$S" set --after-idle "$INSTR" 1m
+assert "lig_after_idle_nobudget_arm_ok" 0 "$RC" "$OUT"
+assert_contains "lig_after_idle_nobudget_armed_line" "ARMED: receipt" "$OUT"
+INTENT_OK=$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));print("ok" if d.get("instruction_path")=="'"$INSTR"'" and d.get("budget_secs")=="1800" else "bad: %s" % d)' "$S/install_intent.json" 2>/dev/null)
+assert "lig_after_idle_nobudget_default_budget" "ok" "$INTENT_OK"
+
+# --after-idle budget knob validation (exit 2, raw-string discipline). A6/OCR: '12x' rides
+# at the BUDGET position by the sniff contract (bare integers AND integer-ish junk are budget
+# values); the instruction moves to position 5 explicitly.
+INSTR=$(instr_for armbad)
+new_fixture "" ""
+set_idle_fixture
+LOG="$ROOT/lig-armbad"; rm -f "$LOG"
+FK_NODE_LOG="$LOG" run_cc "$S" set --after-idle 12x "$INSTR" 1m
+assert "lig_after_idle_bad_budget_exit2" 2 "$RC" "$OUT"
+assert_contains "lig_after_idle_bad_budget_msg" "BUDGET_SECS must be a bare positive integer" "$OUT"
+assert "lig_after_idle_bad_budget_no_send" 1 "$(send_logged "$LOG")"
+
+echo "== lig t1: scheduler busy→idle transition (AC3) =="
+# busy at arm time; the lease is RELEASED mid-budget; the next attempt must install EXACTLY once.
+INSTR=$(instr_for busy2idle)
+new_fixture "" ""
+seed_lease 4            # expires in 4s; INSTALL_POLL_SECS=1 keeps the retry cadence inside the budget
+LOG="$ROOT/lig-b2ilog"; rm -f "$LOG"
+set_idle_fixture
+FK_NODE_LOG="$LOG" FK_DB="$FXSTATE" \
+FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+INSTALL_TEST_MODE=1 INSTALL_ATTEMPTS=8 INSTALL_POLL_SECS=1 INSTALL_BUDGET_SECS=30 \
+  run_cc "$S" set --after-idle 60 "$INSTR" 1m
+assert "lig_b2i_armed_exit0" 0 "$RC" "$OUT"
+S_T0=$SECONDS
+until [ -f "$S/install_receipt.json" ] || [ $((SECONDS - S_T0)) -ge 45 ]; do sleep 0.5; done
+RECEIPT_STATUS=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["status"])' "$S/install_receipt.json" 2>/dev/null)
+assert "lig_b2i_receipt_installed" "installed" "$RECEIPT_STATUS"
+LS_SENDS=$(grep -c "	/loop 1m Run the ACD watch-shift: read " "$LOG" || true)
+assert "lig_b2i_exactly_one_send" 0 "$(( LS_SENDS - 1 ))" "exactly ONE send in the busy→idle transition"
+LS_ROWS3=$(sqlite3 "$FXSTATE" "SELECT count(*) FROM state_meta WHERE key='loop:local-abc' AND json_extract(value,'\$.status')='active';" | tr -d ' ')
+assert "lig_b2i_row_active_once" 1 "$LS_ROWS3"
+RECEIPT_FULL=$(python3 -c '
+import json,sys
+d=json.load(open(sys.argv[1]))
+req=["status","attempts","session_id","prompt_sha256","instruction_path","interval","started_at","ended_at","test_mode"]
+print("ok" if all(k in d for k in req) and d["attempts"] and all("at" in a and "exit_code" in a and "verdict_line" in a and "holds" in a for a in d["attempts"]) else "bad")' "$S/install_receipt.json" 2>/dev/null)
+assert "lig_b2i_receipt_all_fields" "ok" "$RECEIPT_FULL"
+
+# INSTALL_ATTEMPTS=1 + busy throughout: ONE refused attempt, no third send, receipt refused
+INSTR=$(instr_for attone)
+new_fixture "" ""
+seed_lease 600
+LOG="$ROOT/lig-att1log"; rm -f "$LOG"
+set_idle_fixture
+FK_NODE_LOG="$LOG" INSTALL_TEST_MODE=1 INSTALL_ATTEMPTS=1 INSTALL_POLL_SECS=0.5 INSTALL_BUDGET_SECS=4 \
+  run_cc "$S" set --after-idle 60 "$INSTR" 1m
+assert "lig_att1_armed" 0 "$RC" "$OUT"
+S_T0=$SECONDS
+until [ -f "$S/install_receipt.json" ] || [ $((SECONDS - S_T0)) -ge 30 ]; do sleep 0.5; done
+RECEIPT_STATUS=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["status"])' "$S/install_receipt.json" 2>/dev/null)
+RECEIPT_ATTEMPTS=$(python3 -c 'import json,sys;print(len(json.load(open(sys.argv[1]))["attempts"]))' "$S/install_receipt.json" 2>/dev/null)
+assert "lig_att1_receipt_refused" "refused-agent-running" "$RECEIPT_STATUS"
+assert "lig_att1_exactly_one_attempt" "1" "$RECEIPT_ATTEMPTS"
+LS_SENDS=$(grep -c '/loop 1m' "$LOG" || true)
+assert "lig_att1_zero_sends" 1 "$(( LS_SENDS + 1 ))" "refused attempts never send"
+
+echo "== lig t1: pre-send gate (directives 4+6) =="
+# (a) missing CAMPAIGN_STATE_PATH pin in PRODUCTION mode ⇒ held: campaign-state-pin, zero sends
+INSTR=$(instr_for gatemiss)
+new_fixture "" ""
+seed_lease -30     # S1 idle, S2 idle: the ONLY hold source must be the missing pin
+LOG="$ROOT/lig-gmiss"; rm -f "$LOG"
+set_idle_fixture
+FK_NODE_LOG="$LOG" INSTALL_TEST_MODE="" INSTALL_ATTEMPTS=1 INSTALL_POLL_SECS=0.5 INSTALL_BUDGET_SECS=4 \
+  run_cc "$S" set --after-idle 60 "$INSTR" 1m
+assert "lig_gatemiss_armed" 0 "$RC" "$OUT"
+S_T0=$SECONDS
+until [ -f "$S/install_receipt.json" ] || [ $((SECONDS - S_T0)) -ge 30 ]; do sleep 0.5; done
+GATE_HOLDS=$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));a=d["attempts"];print(";".join(x["verdict_line"] for x in a if x.get("holds")))' "$S/install_receipt.json" 2>/dev/null)
+assert_contains "lig_gatemiss_hold_campaign_state_pin" "held: campaign-state-pin" "$GATE_HOLDS"
+assert "lig_gatemiss_zero_sends" 1 "$(send_logged "$LOG")" "fail-closed: missing pin must NEVER send"
+
+# (b) operator pause in the pinned STATE ⇒ held: operator-paused, never self-released
+INSTR=$(instr_for gatepause)
+new_fixture "" ""
+STJSON="$ROOT/lig-state-paused.json"
+printf '{"lifecycle": "executing", "pause": {"active": true, "reason": "operator", "actor": "operator", "paused_tasks": []}}' > "$STJSON"
+sed -i '' "s|HERMES_STATE_DB=|CAMPAIGN_STATE_PATH='$STJSON'\nHERMES_STATE_DB=|" "$S/campaign-chat.env"
+LOG="$ROOT/lig-gpause"; rm -f "$LOG"
+set_idle_fixture
+FK_NODE_LOG="$LOG" INSTALL_TEST_MODE="" INSTALL_ATTEMPTS=1 INSTALL_POLL_SECS=0.5 INSTALL_BUDGET_SECS=4 \
+  run_cc "$S" set --after-idle 60 "$INSTR" 1m
+S_T0=$SECONDS
+until [ -f "$S/install_receipt.json" ] || [ $((SECONDS - S_T0)) -ge 30 ]; do sleep 0.5; done
+GATE_HOLDS=$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));a=d["attempts"];print(";".join(x["verdict_line"] for x in a if x.get("holds")))' "$S/install_receipt.json" 2>/dev/null)
+assert_contains "lig_gatepause_hold_operator_paused" "held: operator-paused" "$GATE_HOLDS"
+assert "lig_gatepause_zero_sends" 1 "$(send_logged "$LOG")" "manual pause is NEVER self-released"
+STL=$(sqlite3 "$FXSTATE" "SELECT count(*) FROM state_meta WHERE key LIKE 'loop:%';" | tr -d ' ')
+assert "lig_gatepause_no_row" 0 "$STL"
+
+# (c) lifecycle paused ⇒ held (lifecycle value preserved per A8 LOW-268)
+INSTR=$(instr_for gatelifec)
+new_fixture "" ""
+STJSON="$ROOT/lig-state-lifecycle.json"
+printf '{"lifecycle": "paused", "pause": {"active": false, "actor": null, "paused_tasks": []}}' > "$STJSON"
+sed -i '' "s|HERMES_STATE_DB=|CAMPAIGN_STATE_PATH='$STJSON'\nHERMES_STATE_DB=|" "$S/campaign-chat.env"
+LOG="$ROOT/lig-glife"; rm -f "$LOG"
+set_idle_fixture
+FK_NODE_LOG="$LOG" INSTALL_TEST_MODE="" INSTALL_ATTEMPTS=1 INSTALL_POLL_SECS=0.5 INSTALL_BUDGET_SECS=4 \
+  run_cc "$S" set --after-idle 60 "$INSTR" 1m
+S_T0=$SECONDS
+until [ -f "$S/install_receipt.json" ] || [ $((SECONDS - S_T0)) -ge 30 ]; do sleep 0.5; done
+GATE_HOLDS=$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));a=d["attempts"];print(";".join(x["verdict_line"] for x in a if x.get("holds")))' "$S/install_receipt.json" 2>/dev/null)
+assert_contains "lig_gatelifec_hold_paused_lifecycle" "held: lifecycle=paused" "$GATE_HOLDS"
+assert "lig_gatelifec_zero_sends" 1 "$(send_logged "$LOG")"
+
+# (d) malformed STATE content ⇒ hold with logged reason, never a send
+INSTR=$(instr_for gatembad)
+new_fixture "" ""
+STJSON="$ROOT/lig-state-malformed.json"
+printf 'not-json{{{ broken' > "$STJSON"
+sed -i '' "s|HERMES_STATE_DB=|CAMPAIGN_STATE_PATH='$STJSON'\nHERMES_STATE_DB=|" "$S/campaign-chat.env"
+LOG="$ROOT/lig-gbad"; rm -f "$LOG"
+set_idle_fixture
+FK_NODE_LOG="$LOG" INSTALL_TEST_MODE="" INSTALL_ATTEMPTS=1 INSTALL_POLL_SECS=0.5 INSTALL_BUDGET_SECS=4 \
+  run_cc "$S" set --after-idle 60 "$INSTR" 1m
+S_T0=$SECONDS
+until [ -f "$S/install_receipt.json" ] || [ $((SECONDS - S_T0)) -ge 30 ]; do sleep 0.5; done
+GATE_HOLDS=$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));a=d["attempts"];print(";".join(x["verdict_line"] for x in a if x.get("holds")))' "$S/install_receipt.json" 2>/dev/null)
+assert_contains "lig_gatemalformed_hold_named_reason" "malformed/unreadable STATE" "$GATE_HOLDS"
+assert "lig_gatemalformed_zero_sends" 1 "$(send_logged "$LOG")"
+
+# (e) window hold: A5/OCR fix 5 made SCHED_TZ TEST-MODE-ONLY (production window is ALWAYS
+# Europe/Warsaw — a fixture cannot fake the real clock). The window-hold mechanics are therefore
+# exercised in the explicitly designated isolated test mode (the seam's only purpose), with the
+# STATE pin present (otherwise the pin hold fires first).
+INSTR=$(instr_for gatewin)
+new_fixture "" ""
+STJSON="$ROOT/lig-state-clear.json"
+printf '{"lifecycle": "executing", "pause": {"active": false, "reason": null, "actor": null, "paused_tasks": []}}' > "$STJSON"
+sed -i '' "s|HERMES_STATE_DB=|CAMPAIGN_STATE_PATH='$STJSON'\nHERMES_STATE_DB=|" "$S/campaign-chat.env"
+seed_lease -30
+LOG="$ROOT/lig-gwin"; rm -f "$LOG"
+set_idle_fixture
+# compute a REAL zone whose LOCAL time lands inside the window regardless of the host clock
+# (the fixture-clock seam is the SCHED_TZ pin, appended to campaign-chat.env — a read-only sed
+# add of an env line; the production pin contract is untouched).
+WINTZ=$(python3 -c '
+import datetime, zoneinfo
+now = datetime.datetime.now(datetime.timezone.utc)
+for name in sorted(zoneinfo.available_timezones()):
+    if "/" not in name:
+        continue
+    w = now.astimezone(zoneinfo.ZoneInfo(name))
+    if w.weekday() < 5 and 7 <= w.hour < 11:
+        print(name); break
+else:
+    print("")')
+if [ -z "$WINTZ" ]; then
+  echo "SKIP lig_gatewin_*: no inside-window zone exists right now (host clock edge)"
+  SKIP=$((SKIP+1))
+else
+sed -i '' "s|HERMES_STATE_DB=|SCHED_TZ='$WINTZ'\nHERMES_STATE_DB=|" "$S/campaign-chat.env"
+LOG="$ROOT/lig-gwin"; rm -f "$LOG"
+FK_NODE_LOG="$LOG" INSTALL_TEST_MODE=1 INSTALL_ATTEMPTS=1 INSTALL_POLL_SECS=0.5 INSTALL_BUDGET_SECS=4 \
+  "$CC" "$S" set --after-idle 60 "$INSTR" 1m >"$ROOT/lig-gwin-arm.log" 2>&1; ARM_RC=$?
+assert "lig_gatewin_armed" 0 "$ARM_RC" "$(cat "$ROOT/lig-gwin-arm.log")"
+W_SCHED_T0=$SECONDS
+until [ -f "$S/install_receipt.json" ] || [ $((SECONDS - W_SCHED_T0)) -ge 30 ]; do sleep 0.5; done
+GATE_HOLDS=$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));a=d["attempts"];print(";".join(x["verdict_line"] for x in a if x.get("holds")))' "$S/install_receipt.json" 2>/dev/null)
+assert_contains "lig_gatewin_hold_window" "held: window" "$GATE_HOLDS"
+assert "lig_gatewin_zero_sends" 1 "$(send_logged "$LOG")" "inside weekday 07:00-11:01 the scheduler holds, never sends"
+fi
+
+# (g) A8 M1: window-checker FAULT must FAIL-CLOSED (hold, reason named) — the old shape
+# exited non-zero = "no hold", silently bypassing the ALWAYS-ON window. A zone key that
+# cannot resolve rides the test-mode seam; the scheduler must HOLD, never send.
+INSTR=$(instr_for gatewinbad)
+new_fixture "" ""
+STJSON="$ROOT/lig-state-clear2.json"
+printf '{"lifecycle": "executing", "pause": {"active": false, "reason": null, "actor": null, "paused_tasks": []}}' > "$STJSON"
+sed -i '' "s|HERMES_STATE_DB=|CAMPAIGN_STATE_PATH='$STJSON'\nHERMES_STATE_DB=|" "$S/campaign-chat.env"
+seed_lease -30
+LOG="$ROOT/lig-gwinbad"; rm -f "$LOG"
+set_idle_fixture
+sed -i '' "s|HERMES_STATE_DB=|SCHED_TZ='/nonexistent/badtz'\nHERMES_STATE_DB=|" "$S/campaign-chat.env"
+FK_NODE_LOG="$LOG" INSTALL_TEST_MODE=1 INSTALL_ATTEMPTS=1 INSTALL_POLL_SECS=0.5 INSTALL_BUDGET_SECS=4 \
+  "$CC" "$S" set --after-idle 60 "$INSTR" 1m >"$ROOT/lig-gwinbad-arm.log" 2>&1; ARM_RC=$?
+assert "lig_gatewinbad_armed" 0 "$ARM_RC" "$(cat "$ROOT/lig-gwinbad-arm.log")"
+WB_T0=$SECONDS
+until [ -f "$S/install_receipt.json" ] || [ $((SECONDS - WB_T0)) -ge 30 ]; do sleep 0.5; done
+GATE_HOLDS=$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));a=d["attempts"];print(";".join(x["verdict_line"] for x in a if x.get("holds")))' "$S/install_receipt.json" 2>/dev/null)
+# an unresolvable zone key raises ValueError ("keys may not be absolute paths") — the reason
+# is recorded, the gate HOLDS: fail-closed.
+assert_contains "lig_gatewinbad_hold_fault_named" "held: window (checker fault:" "$GATE_HOLDS"
+assert "lig_gatewinbad_zero_sends" 1 "$(send_logged "$LOG")" "fail-closed: a broken window checker must NEVER open the gate"
+
+# (h) A8 M1 positive control: a clean out-of-window verdict CLEARS the gate (the new
+# __INWINDOW__ protocol must not hold forever — a real install lands).
+INSTR=$(instr_for gatewinclr)
+new_fixture "" ""
+STJSON="$ROOT/lig-state-clear3.json"
+printf '{"lifecycle": "executing", "pause": {"active": false, "reason": null, "actor": null, "paused_tasks": []}}' > "$STJSON"
+sed -i '' "s|HERMES_STATE_DB=|CAMPAIGN_STATE_PATH='$STJSON'\nHERMES_STATE_DB=|" "$S/campaign-chat.env"
+seed_lease -30
+LOG="$ROOT/lig-gwinclr"; rm -f "$LOG"
+set_idle_fixture
+WOUTTZ=$(python3 -c '
+import datetime, zoneinfo
+now = datetime.datetime.now(datetime.timezone.utc)
+for name in sorted(zoneinfo.available_timezones()):
+    if "/" not in name:
+        continue
+    w = now.astimezone(zoneinfo.ZoneInfo(name))
+    if w.weekday() < 5 and w.hour >= 11:
+        print(name); break
+else:
+    print("")')
+if [ -z "$WOUTTZ" ]; then
+  echo "SKIP lig_gatewinclr_*: no outside-window zone exists right now (host clock edge)"
+  SKIP=$((SKIP+1))
+else
+sed -i '' "s|HERMES_STATE_DB=|SCHED_TZ='$WOUTTZ'\nHERMES_STATE_DB=|" "$S/campaign-chat.env"
+FK_NODE_LOG="$LOG" FK_DB="$FXSTATE" FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+  FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+  INSTALL_TEST_MODE=1 INSTALL_ATTEMPTS=1 INSTALL_POLL_SECS=0.5 INSTALL_BUDGET_SECS=20 \
+  "$CC" "$S" set --after-idle 20 "$INSTR" 1m >"$ROOT/lig-gwinclr-arm.log" 2>&1; ARM_RC=$?
+assert "lig_gatewinclr_armed" 0 "$ARM_RC" "$(cat "$ROOT/lig-gwinclr-arm.log")"
+WC_T0=$SECONDS
+until [ -f "$S/install_receipt.json" ] || [ $((SECONDS - WC_T0)) -ge 30 ]; do sleep 0.5; done
+CLRSTAT=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["status"])' "$S/install_receipt.json" 2>/dev/null)
+assert "lig_gatewinclr_installs" "installed" "$CLRSTAT"
+assert "lig_gatewinclr_send_happened" 0 "$(send_logged "$LOG")" "a clean out-of-window verdict clears the gate"
+fi
+
+# (i) A9 (re-opened A8): a clean zero-exit with UNRECOGNIZED output (stray stdout e.g.
+# sitecustomize/pth prints, a polluted __INWINDOW__) must HOLD — the A8 wildcard cleared
+# the gate on it (fail-open). Seam: a PYTHONPATH dir with a sitecustomize.py that prints
+# one stray line — inherited ONLY by this fixture's probe subprocesses (sitecustomize is
+# imported by every fresh python in the arm chain, so the scheduler's window probe emits
+# the noise; unrelated probes run without it).
+INSTR=$(instr_for gatepollute)
+new_fixture "" ""
+# deliberately NO CAMPAIGN_STATE_PATH pin: in TEST mode the pin gate skips, so the WINDOW
+# probe is the deciding gate (a pinned STATE would let the state python's noise-prefixed
+# capture hold first with a state verdict instead of the window reason — the mini repro
+# showed exactly that: verdict lines 'noise\n__CLEAR__' recorded as holds).
+seed_lease -30
+LOG="$ROOT/lig-gpoll"; rm -f "$LOG"
+set_idle_fixture
+# the shared WOUTTZ2 lives in the later A8-probe block; this gate-section probe needs its
+# own zone hunt (same predicate: weekday, LOCAL hour >= 11 => outside 07:00-11:01).
+GPTZ=$(python3 -c '
+import datetime, zoneinfo
+now = datetime.datetime.now(datetime.timezone.utc)
+for name in sorted(zoneinfo.available_timezones()):
+    if "/" not in name:
+        continue
+    w = now.astimezone(zoneinfo.ZoneInfo(name))
+    if w.weekday() < 5 and w.hour >= 11:
+        print(name); break
+else:
+    print("")')
+if [ -z "$GPTZ" ]; then
+  echo "SKIP lig_gatepollute_*: no outside-window zone exists right now (host clock edge)"
+  SKIP=$((SKIP+1))
+else
+POLDIR="$ROOT/pollute"; mkdir -p "$POLDIR"
+printf 'print("__INWINDOW__ STRAY (sitecustomize noise)")\n' > "$POLDIR/sitecustomize.py"
+sed -i '' "s|HERMES_STATE_DB=|SCHED_TZ='$GPTZ'\nHERMES_STATE_DB=|" "$S/campaign-chat.env"
+# DIRECT scheduler launch (the A8-probe shape): PYTHONPATH must NOT ride the arm — the
+# controller's own LRPID python captures would swallow the stray line and the arm would
+# refuse (pid capture poisoned). Write the intent in-place, launch install_scheduler.sh
+# with PYTHONPATH set: only the scheduler's probe subprocesses see the noise.
+write_a8_intent_probe() {  # minimal VALID intent; duplicate of the A8-block helper (defined later there)
+  INSTR="$1" SERVED="$S" python3 - <<'PY'
+import base64, hashlib, json, os
+instr = os.environ["INSTR"]
+wire = "Run the ACD watch-shift: read " + instr + " and follow it exactly"
+d = {"armed_at": 0.0, "budget_secs": "60", "interval_secs": "60", "interval_token": "1m",
+     "instruction_path": instr, "instruction_b64": base64.b64encode(open(instr, "rb").read()).decode(),
+     "prompt": wire, "prompt_sha256": hashlib.sha256(wire.encode()).hexdigest(),
+     "session_id": "local-abc", "served_dir": os.environ["SERVED"]}
+with open(os.path.join(os.environ["SERVED"], "install_intent.json"), "w") as f:
+    json.dump(d, f)
+PY
+}
+write_a8_intent_probe "$INSTR"
+LOG="$ROOT/lig-gpoll"; rm -f "$LOG"
+PYTHONPATH="$POLDIR" SCHED_TZ="$GPTZ" FK_NODE_LOG="$LOG" INSTALL_TEST_MODE=1 INSTALL_ATTEMPTS=1 INSTALL_POLL_SECS=0.5 INSTALL_BUDGET_SECS=4 \
+  bash "$HERE/install_scheduler.sh" "$S" >"$ROOT/lig-gpoll-sched.log" 2>&1
+GPSTAT=$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));a=d["attempts"];print(";".join(x["verdict_line"] for x in a if x.get("holds")) or d["status"])' "$S/install_receipt.json" 2>/dev/null)
+assert_contains "lig_gatepollute_hold_unrecognized" "held: window (unrecognized checker output" "$GPSTAT"
+assert "lig_gatepollute_zero_sends" 1 "$(send_logged "$LOG")" "fail-closed: stray probe output must NEVER open the gate"
+PYTHONPATH=""
+fi
+FK_MUTATE_DB="" FK_DB="" FK_READ_TEXT="" FK_FIRST_TEXT=""
+
+# (f) INSTALL_TEST_MODE=1 skips the pin gate (recorded in the receipt; the ONLY skip exception)
+INSTR=$(instr_for gatetest)
+new_fixture "" ""
+seed_lease -30
+LOG="$ROOT/lig-gtest"; rm -f "$LOG"
+set_idle_fixture
+FK_NODE_LOG="$LOG" FK_DB="$FXSTATE" \
+FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+INSTALL_TEST_MODE=1 INSTALL_ATTEMPTS=1 INSTALL_POLL_SECS=0.5 INSTALL_BUDGET_SECS=20 \
+  run_cc "$S" set --after-idle 60 "$INSTR" 1m
+S_T0=$SECONDS
+until [ -f "$S/install_receipt.json" ] || [ $((SECONDS - S_T0)) -ge 30 ]; do sleep 0.5; done
+RECEIPT_STATUS=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["status"])' "$S/install_receipt.json" 2>/dev/null)
+assert "lig_testmode_installs" "installed" "$RECEIPT_STATUS"
+assert "lig_testmode_recorded_true" "True" "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["test_mode"])' "$S/install_receipt.json" 2>/dev/null)"
+
+echo "== lig t1: scheduler-level unknown-S2 hold (A5/OCR fix 8: full scheduler pass) =="
+# expired lease + S2 UNKNOWN (foreign state value): the FULL scheduler (not just the gated child)
+# must record `held: unknown-S2` in the receipt WITHOUT consuming attempts — the fixture keeps
+# S2 unknown for the whole budget, so the receipt shows N hold records and ZERO consumed attempts.
+INSTR=$(instr_for schedunk)
+new_fixture "" ""
+seed_lease -30     # S1 idle
+LOG="$ROOT/lig-sunklog"; rm -f "$LOG"
+set_idle_fixture
+FK_SHOW_STATE="mystery-unknown-state"   # S2 unknown for EVERY attempt
+FK_NODE_LOG="$LOG" INSTALL_TEST_MODE=1 INSTALL_ATTEMPTS=3 INSTALL_POLL_SECS=0.5 INSTALL_BUDGET_SECS=6 \
+  run_cc "$S" set --after-idle 60 "$INSTR" 1m
+assert "lig_sched_unknown_armed" 0 "$RC" "$OUT"
+S_T0=$SECONDS
+until [ -f "$S/install_receipt.json" ] || [ $((SECONDS - S_T0)) -ge 30 ]; do sleep 0.5; done
+SUNK=$(python3 - <<PYEOF
+import json, sys
+d = json.load(open("$S/install_receipt.json"))
+attempts = d["attempts"]
+holds = [a for a in attempts if a.get("holds")]
+consumed = [a for a in attempts if a.get("exit_code") is not None]
+unk = [a for a in holds if any("unknown-S2" in h for h in a["holds"])]
+print("ok" if d["status"] == "budget-exhausted" and len(unk) >= 1 and len(consumed) == 0 and len(attempts) == len(holds) else "bad: status=%s attempts=%d holds=%d consumed=%d" % (d["status"], len(attempts), len(holds), len(consumed)))
+PYEOF
+) 2>/dev/null
+assert "lig_sched_unknown_hold_not_attempt" "ok" "$SUNK"
+assert "lig_sched_unknown_zero_sends" 1 "$(send_logged "$LOG")" "unknown-S2 holds must NEVER send"
+
+# scheduler-level BUSY refusal counter-case: consumed attempt, no hold record
+INSTR=$(instr_for schedbusy)
+new_fixture "" ""
+seed_lease 600     # S1 busy throughout
+LOG="$ROOT/lig-sbusylog"; rm -f "$LOG"
+set_idle_fixture
+FK_NODE_LOG="$LOG" INSTALL_TEST_MODE=1 INSTALL_ATTEMPTS=2 INSTALL_POLL_SECS=0.5 INSTALL_BUDGET_SECS=6 \
+  run_cc "$S" set --after-idle 60 "$INSTR" 1m
+assert "lig_schedbusy_armed" 0 "$RC" "$OUT"
+S_T0=$SECONDS
+until [ -f "$S/install_receipt.json" ] || [ $((SECONDS - S_T0)) -ge 30 ]; do sleep 0.5; done
+SBUSY=$(python3 - <<PYEOF
+import json, sys
+d = json.load(open("$S/install_receipt.json"))
+consumed = [a for a in d["attempts"] if a.get("exit_code") is not None]
+holds = [a for a in d["attempts"] if a.get("holds")]
+print("ok" if d["status"] == "refused-agent-running" and len(consumed) == 2 and len(holds) == 0 else "bad: status=%s consumed=%d holds=%d" % (d["status"], len(consumed), len(holds)))
+PYEOF
+) 2>/dev/null
+assert "lig_schedbusy_consumed_no_hold" "ok" "$SBUSY"
+
+echo "== lig t1: scheduler ALREADY classification (A5/OCR fix 3) =="
+# The row must appear AFTER arming (a pre-seeded suitable row makes the CONTROLLER exit ALREADY
+# at step 0 — no scheduler ever runs). Shape: arm on an idle fixture with NO row; the first
+# attempt refuses busy (lease seeded), the row lands mid-budget (external install), the NEXT
+# attempt's gated child exits 0 ALREADY; the scheduler must classify it as installed (goal
+# achieved), never env-error, attempt verdict recorded.
+INSTR=$(instr_for schedalr)
+new_fixture "" ""
+seed_lease 3     # A6/OCR LOW: widened margins (was 2) — the row must land while attempts are
+                 # still refused, and the first idle attempt must come AFTER the row: lease to
+                 # ~3s, row seeded at ~0.6s (inside the refused phase), attempts at 0.5/1.0/…/2.5s
+                 # refuse, the first post-lease attempt (≥3s) finds idle+row -> ALREADY (never a send)
+set_idle_fixture
+LOG="$ROOT/lig-salrlog"; rm -f "$LOG"
+FK_NODE_LOG="$LOG" INSTALL_TEST_MODE=1 INSTALL_ATTEMPTS=6 INSTALL_POLL_SECS=0.5 INSTALL_BUDGET_SECS=10 \
+  run_cc "$S" set --after-idle 60 "$INSTR" 1m
+assert "lig_schedalr_armed" 0 "$RC" "$OUT"
+ROW=${LOOP_ACTIVE_60/INSTR_PLACEHOLDER/$INSTR}
+sleep 0.6   # row lands WHILE attempts are still being refused (lease to ~3s; the A5-era 1.2s
+            # blind sleep raced the lease and the scheduler wait with no sync at all)
+sqlite3 "$FXSTATE" "INSERT INTO state_meta VALUES('loop:local-abc', '$ROW');"
+S_T0=$SECONDS
+until [ -f "$S/install_receipt.json" ] || [ $((SECONDS - S_T0)) -ge 30 ]; do sleep 0.5; done
+SALR=$(python3 - <<PYEOF
+import json, sys
+d = json.load(open("$S/install_receipt.json"))
+consumed = [a for a in d["attempts"] if a.get("exit_code") is not None]
+v = consumed[-1]["verdict_line"] if consumed else ""
+print("ok" if d["status"] == "installed" and len(consumed) >= 1 and "ALREADY" in v else "bad: status=%s verdicts=%s" % (d["status"], [a["verdict_line"] for a in d["attempts"]]))
+PYEOF
+) 2>/dev/null
+assert "lig_schedalr_already_installed" "ok" "$SALR"
+assert "lig_schedalr_no_send" 1 "$(send_logged "$LOG")" "ALREADY reuse must never send"
+
+echo "== lig t1: receipt attempts cap (A6/OCR fix 2: attempts_capped reachable) =="
+# A hold-loop fixture (missing CAMPAIGN_STATE_PATH pin, production mode => held forever,
+# zero sends). A7: the cap is driven DETERMINISTICALLY via INSTALL_MAX_ATTEMPT_RECORDS=10
+# (default 200 unchanged) — the A6 shape relied on wall-clock budget to accumulate >200
+# holds, which host timing made flaky (121 accumulated on one host: cap never fired, the
+# fixture FAILED). At MAXR=10 the cap fires on the 11th hold record, far inside even a
+# slow host's budget. The receipt must record the cap honestly — attempts_capped=true,
+# attempts_total = the UNBOUNDED count, and a BOUNDED attempts payload (the dict's
+# records array, 10 = first-half + second-half split of MAXR). This is also the E2BIG
+# regression (A6/OCR fix 3): with the carrier file the over-cap array materializes ONCE
+# at receipt time — no env hop can ever carry it (MAX_ARG_STRLEN).
+INSTR=$(instr_for capped)
+new_fixture "" ""
+LOG="$ROOT/lig-cappedlog"; rm -f "$LOG"
+set_idle_fixture
+FK_NODE_LOG="$LOG" INSTALL_TEST_MODE="" INSTALL_ATTEMPTS=2 INSTALL_POLL_SECS=0.2 INSTALL_BUDGET_SECS=60 \
+  INSTALL_MAX_ATTEMPT_RECORDS=10 \
+  run_cc "$S" set --after-idle 60 "$INSTR" 1m
+assert "lig_capped_armed" 0 "$RC" "$OUT"
+S_T0=$SECONDS
+until [ -f "$S/install_receipt.json" ] || [ $((SECONDS - S_T0)) -ge 90 ]; do sleep 0.5; done
+CAPPED=$(python3 - <<PYEOF
+import json, sys
+d = json.load(open("$S/install_receipt.json"))
+att = d["attempts"]
+ok = d["status"] == "budget-exhausted" and d.get("attempts_capped") is True \
+     and isinstance(att, dict) and att.get("__capped__", 0) >= 11 \
+     and isinstance(att.get("records"), list) and len(att["records"]) == 10 \
+     and d.get("attempts_total") == att["__capped__"]
+print("ok" if ok else "bad: capped=%s total=%s status=%s records=%s" % (d.get("attempts_capped"), d.get("attempts_total"), d["status"], len(att.get("records", [])) if isinstance(att, dict) else len(att)))
+PYEOF
+) 2>/dev/null
+assert "lig_capped_receipt_pin" "ok" "$CAPPED"
+assert "lig_capped_zero_sends" 1 "$(send_logged "$LOG")" "a hold loop must NEVER send"
+
+echo "== lig t1: receipt atomicity (scenario 2) =="
+# kill the scheduler MID-WRITE: seed a receipt that the writer would replace, then SIGKILL the
+# scheduler while it sits in the writer's python (TMP file present) — previous receipt intact,
+# no partial JSON at the receipt path. Deterministic seam: run the scheduler against a served
+# dir whose intent is fine but whose ATTEMPT exits env-error immediately, so the writer runs at
+# once; we SIGKILL it in a tight window only if the tmp file is observable, else the receipt
+# lands and we assert the normal integrity invariants (no partial JSON either way).
+INSTR=$(instr_for atomic)
+new_fixture "" ""
+seed_lease 600
+set_idle_fixture
+LOG="$ROOT/lig-atomlog"; rm -f "$LOG"
+FK_NODE_LOG="$LOG" INSTALL_TEST_MODE=1 INSTALL_ATTEMPTS=1 INSTALL_POLL_SECS=0.2 INSTALL_BUDGET_SECS=3 \
+  "$CC" "$S" set --after-idle 60 "$INSTR" 1m >/dev/null 2>&1 &
+ATOM_ARM=$!
+S_T0=$SECONDS
+until [ -f "$S/install_receipt.json" ] || [ $((SECONDS - S_T0)) -ge 20 ]; do
+  # SIGKILL the scheduler the INSTANT the receipt tmp file appears (mid-write window)
+  TMPTMP=$(ls "$S"/.install_receipt.* 2>/dev/null | head -n 1)
+  if [ -n "$TMPTMP" ]; then
+    SPID=$(pgrep -f "install_scheduler.sh $S$" | head -n 1)
+    [ -n "$SPID" ] && kill -KILL "$SPID" 2>/dev/null
+    break
+  fi
+  sleep 0.05
+done
+wait "$ATOM_ARM" 2>/dev/null
+REC="$S/install_receipt.json"
+if [ -f "$REC" ]; then
+  PARSE=$(python3 -c 'import json,sys;json.load(open(sys.argv[1]));print("ok")' "$REC" 2>/dev/null)
+  assert "lig_atomic_receipt_valid_json" "ok" "$PARSE"
+  MODE=$(python3 -c 'import os,sys;print(oct(os.stat(sys.argv[1]).st_mode & 0o777)[2:])' "$REC" 2>/dev/null)   # A6/OCR LOW: portable perms check
+  assert "lig_atomic_receipt_0600" "600" "$MODE"
+  LEFT_TMP=$(ls "$S"/.install_receipt.* 2>/dev/null | wc -l | tr -d ' ')
+  assert "lig_atomic_no_tmp_left" 0 "$(( LEFT_TMP > 0 ? 1 : 0 ))" "tmp files are cleaned even on the kill path"
+else
+  # killed mid-write BEFORE the rename: receipt absent (never partial) — tmp leftover allowed,
+  # the receipt JSON itself must NOT exist (A6/OCR fix 6: the else-branch previously re-tested
+  # its own -f condition; this pins the actual claim).
+  assert "lig_atomic_killed_no_partial_receipt" 0 "$([ -f "$REC" ] && echo 1 || echo 0)" "no partial JSON at the receipt path after SIGKILL"
+fi
+
+echo "== lig t1: A6/OCR fix 9 regression: corrupt intent at scheduler start =="
+# A corrupted/changed install_intent.json (partial JSON) must be an EXPLICIT env-error at
+# scheduler startup (exit 2 FATAL), never partial assignments feeding the loop under set -u.
+INSTR=$(instr_for corruptintent)
+new_fixture "" ""
+seed_lease 600
+set_idle_fixture
+# A6/OCR fix 9 regression: a corrupted/changed intent (partial JSON) must be an EXPLICIT
+# env-error at SCHEDULER startup (exit 2 + named FATAL), never partial assignments under
+# set -u/e. Probed DIRECTLY (no arm): the arming invocation's overlap guard (intent without
+# receipt => REFUSED 3) is a different contract and would mask the scheduler startup verdict.
+printf '{"budget_secs": "60", "interval_se' > "$S/install_intent.json"   # shrunk mid-write file
+DLOG=$(INSTALL_TEST_MODE=1 INSTALL_ATTEMPTS=2 INSTALL_POLL_SECS=0.5 INSTALL_BUDGET_SECS=6 \
+  bash "$HERE/install_scheduler.sh" "$S" 2>&1); SCH_RC=$?
+assert "lig_corrupt_scheduler_exit2" 2 "$SCH_RC" "$DLOG"
+assert_contains "lig_corrupt_intent_named" "install intent unusable" "$DLOG"
+[ -f "$S/install_receipt.json" ] && assert "lig_corrupt_no_receipt" 0 1 "no receipt before intent validation" || assert "lig_corrupt_no_receipt" 0 0
+
+echo "== lig t1: A8 M2: TERM kills the in-flight gated child (no orphaned sender) =="
+# The gated child must never outlive the scheduler: on TERM the handler TERM+KILLs the
+# tracked child BEFORE finalizing the interrupted receipt. Fixture: scheduler in TEST mode
+# with the window pinned OPEN (clean gate), attempt 1 launches the child, whose fake node
+# (TERM-immune stub) waits on a marker file; the scheduler gets TERM as soon as the send
+# is observable; the child must be GONE (killed) and exactly one receipt ('interrupted')
+# must land. The stub proves the point: a TERM-IGNORING node can only die via the
+# handler's KILL escalation.
+INSTR=$(instr_for a8m2)
+new_fixture "" ""
+seed_lease -30
+set_idle_fixture
+STJSON="$ROOT/lig-state-clear4.json"
+printf '{"lifecycle": "executing", "pause": {"active": false, "reason": null, "actor": null, "paused_tasks": []}}' > "$STJSON"
+sed -i '' "s|HERMES_STATE_DB=|CAMPAIGN_STATE_PATH='$STJSON'\nHERMES_STATE_DB=|" "$S/campaign-chat.env"
+# A8 direct-scheduler probes: compute the window-seam zones ONCE (inside + outside; the
+# fixture-clock seam rides the scheduler's ENVIRONMENT in TEST mode — campaign-chat.env
+# sourcing does not export, and these probes invoke install_scheduler.sh DIRECTLY). Each
+# probe's served dir also gets a minimal VALID intent written directly (the gated child
+# must find a runnable controller; M4 covers the fallback-materialization path explicitly).
+write_a8_intent() {  # write_a8_intent <instr> — minimal VALID install_intent.json in $S
+  INSTR="$1" SERVED="$S" python3 - <<'PY'
+import base64, hashlib, json, os
+instr = os.environ["INSTR"]
+wire = "Run the ACD watch-shift: read " + instr + " and follow it exactly"
+d = {"armed_at": 0.0, "budget_secs": "60", "interval_secs": "60", "interval_token": "1m",
+     "instruction_path": instr, "instruction_b64": base64.b64encode(open(instr, "rb").read()).decode(),
+     "prompt": wire, "prompt_sha256": hashlib.sha256(wire.encode()).hexdigest(),
+     "session_id": "local-abc", "served_dir": os.environ["SERVED"]}
+with open(os.path.join(os.environ["SERVED"], "install_intent.json"), "w") as f:
+    json.dump(d, f)
+PY
+}
+WOUTTZ2=$(python3 -c '
+import datetime, zoneinfo
+now = datetime.datetime.now(datetime.timezone.utc)
+for name in sorted(zoneinfo.available_timezones()):
+    if "/" not in name:
+        continue
+    w = now.astimezone(zoneinfo.ZoneInfo(name))
+    if w.weekday() < 5 and w.hour >= 11:
+        print(name); break
+else:
+    print("")')
+if [ -z "$WOUTTZ2" ]; then
+  echo "SKIP a8m2_/a8m3_/a8m4_/a8m5_*: no outside-window zone exists right now (host clock edge)"
+  SKIP=$((SKIP+4))
+else
+export SCHED_TZ="$WOUTTZ2"
+# A8 M2 TERM-kill fixture: the send stub touches the STARTED marker, then hangs on a
+# RELEASE file that never appears — the child can only be ended by the scheduler's signal
+# handler (the send watchdog is the backstop). M2ORIG: the original $BIN/node is swapped
+# for the stub (guarded swap/restore); the M3 probes below need the REAL fake node back.
+cat > "$BIN/a8m2-stub" <<'STUB'
+#!/bin/bash
+: > "$A8M2_MARKER"    # visible: the send STARTED
+i=0
+while [ "$i" -lt 240 ]; do [ -f "$A8M2_RELEASE" ] && break; sleep 0.5; i=$((i+1)); done
+exit 0
+STUB
+chmod +x "$BIN/a8m2-stub"
+swap_node_to "$BIN/a8m2-stub" a8m2bak
+export A8M2_MARKER="$ROOT/a8m2-started" A8M2_RELEASE="$ROOT/a8m2-release-never"
+LOG="$ROOT/a8m2-log"; rm -f "$LOG" "$A8M2_MARKER"
+write_a8_intent "$(instr_for a8m2)"
+INSTALL_TEST_MODE=1 INSTALL_ATTEMPTS=1 INSTALL_POLL_SECS=0.5 INSTALL_BUDGET_SECS=25 \
+  bash "$HERE/install_scheduler.sh" "$S" >"$ROOT/a8m2-sched.log" 2>&1 &
+A8M2_SCHED=$!
+M2_T0=$SECONDS
+until [ -f "$A8M2_MARKER" ] || [ $((SECONDS - M2_T0)) -ge 30 ]; do sleep 0.1; done
+[ -f "$A8M2_MARKER" ] || { echo "FAIL a8m2_send_started_sync: child never reached the send"; FAIL=$((FAIL+1)); }
+kill -TERM "$A8M2_SCHED" 2>/dev/null
+M2_T0=$SECONDS
+until [ -f "$S/install_receipt.json" ] || [ $((SECONDS - M2_T0)) -ge 20 ]; do sleep 0.1; done
+wait "$A8M2_SCHED" 2>/dev/null
+M2STAT=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["status"])' "$S/install_receipt.json" 2>/dev/null)
+assert "a8m2_interrupted_receipt" "interrupted" "$M2STAT"
+sleep 0.4
+# reap-before-verdict (the run-5 lesson): the kill is a chain (controller TERM-trap waits on
+# its node stub) — wait BOUNDED (5s) for convergence, then assert; a real orphan persists
+# forever and still fails the case.
+K_T0=$SECONDS
+until [ -z "$(pgrep -f "campaign_controller.sh $S set --idle-gated" | head -n 1)" ] || [ $((SECONDS - K_T0)) -ge 5 ]; do sleep 0.1; done
+M2_ALIVE=$(pgrep -f "campaign_controller.sh $S set --idle-gated" | head -n 1)
+assert "a8m2_child_killed" "" "${M2_ALIVE:-}" "in-flight gated child (incl. its send-stub/watchdog subshells) must not survive the scheduler's TERM"
+restore_node a8m2bak
+unset A8M2_MARKER A8M2_RELEASE
+fi
+
+echo "== lig t1: A8 M3: exit 1 WITHOUT a VERDICT token = env-error, retryable =="
+# exit 1 + 'VERDICT: no-confirmation' stays budget-exhausted (fail-fast); exit 1 without a
+# token (the controller's unclassified send-fault path) must be env-error and RETRYABLE:
+# attempt 2 runs when the fault clears and installs. FK_EXIT1_NOTOKEN=1 (fake-node knob).
+if [ -z "$WOUTTZ2" ]; then
+  echo "SKIP a8m3_*: no outside-window zone exists right now (host clock edge)"
+  SKIP=$((SKIP+1))
+else
+export SCHED_TZ="$WOUTTZ2"
+INSTR=$(instr_for a8m3)
+new_fixture "" ""
+seed_lease -30
+set_idle_fixture
+STJSON="$ROOT/lig-state-clear5.json"
+printf '{"lifecycle": "executing", "pause": {"active": false, "reason": null, "actor": null, "paused_tasks": []}}' > "$STJSON"
+sed -i '' "s|HERMES_STATE_DB=|CAMPAIGN_STATE_PATH='$STJSON'\nHERMES_STATE_DB=|" "$S/campaign-chat.env"
+write_a8_intent "$INSTR"
+LOG="$ROOT/a8m3-log"; rm -f "$LOG" "$ROOT/.sendn"
+FK_EXIT1_NOTOKEN=1 FK_NODE_LOG="$LOG" FK_DB="$FXSTATE" FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+  FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+  INSTALL_TEST_MODE=1 INSTALL_ATTEMPTS=2 INSTALL_POLL_SECS=0.5 INSTALL_BUDGET_SECS=25 \
+  bash "$HERE/install_scheduler.sh" "$S" >"$ROOT/a8m3-sched.log" 2>&1
+M3STAT=$(python3 - <<PYEOF
+import json, sys
+d = json.load(open("$S/install_receipt.json"))
+att = [a for a in d["attempts"] if a.get("exit_code") is not None]
+ok = d["status"] == "installed" and len(att) == 2 and att[0]["exit_code"] == 1 and att[1]["exit_code"] == 0
+print("ok" if ok else "bad: status=%s attempts=%s" % (d["status"], [(a["exit_code"], a["verdict_line"][:40]) for a in att]))
+PYEOF
+) 2>/dev/null
+assert "a8m3_exit1_notoken_retries_then_installs" "ok" "$M3STAT"
+# exactly ONE send line: attempt 1's (faulting) send wrote the durable row via @WIRE_PROMPT;
+# attempt 2 must ALREADY-reuse (exit 0, no resend) — a second line would be a re-send bug.
+assert "a8m3_send_then_reuse" 1 "$(grep -c '^test-chat' "$LOG" | tr -d ' ')" "attempt 2 must reuse, never re-send"
+
+echo "== lig t1: A8 M3b: exit 1 WITH no-confirmation token stays budget-exhausted =="
+# S1 idle + S2 idle => the child SENDS, then burns its confirm budget instantly
+# (SET_CONFIRM 1x0, no durable row): exit 1 WITH the token => budget-exhausted => fail-fast
+# (attempt 2 must NEVER run, even though INSTALL_ATTEMPTS=2).
+new_fixture "" ""
+seed_lease -30
+set_idle_fixture
+STJSON="$ROOT/lig-state-clear6.json"
+printf '{"lifecycle": "executing", "pause": {"active": false, "reason": null, "actor": null, "paused_tasks": []}}' > "$STJSON"
+sed -i '' "s|HERMES_STATE_DB=|CAMPAIGN_STATE_PATH='$STJSON'\nHERMES_STATE_DB=|" "$S/campaign-chat.env"
+write_a8_intent "$(instr_for a8m3b)"
+LOG="$ROOT/a8m3b-log"; rm -f "$LOG" "$ROOT/.sendn"
+SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 FK_EXIT1_NOTOKEN="" FK_NODE_LOG="$LOG" \
+  INSTALL_TEST_MODE=1 INSTALL_ATTEMPTS=2 INSTALL_POLL_SECS=0.5 INSTALL_BUDGET_SECS=15 \
+  bash "$HERE/install_scheduler.sh" "$S" >"$ROOT/a8m3b-sched.log" 2>&1
+M3BSTAT=$(python3 - <<PYEOF
+import json, sys
+d = json.load(open("$S/install_receipt.json"))
+att = [a for a in d["attempts"] if a.get("exit_code") is not None]
+ok = d["status"] == "budget-exhausted" and len(att) == 1
+print("ok" if ok else "bad: status=%s attempts=%s" % (d["status"], len(att)))
+PYEOF
+) 2>/dev/null
+assert "a8m3b_notoken_budget_failfast" "ok" "$M3BSTAT"
+
+echo "== lig t1: A8 M4: fallback instruction PATH is STABLE per served dir =="
+# With the original instruction file deleted, the materialized fallback must live at ONE
+# stable path (<served>/.lig-instr-fallback.md) across arms, so the durable row (written
+# with the sent path at send time) can ALREADY-match on the next arm. Probe: arm 1 DIRECT
+# with the instruction file already deleted (the child sends the fallback path; @WIRE_PROMPT
+# pins the row to the SENT prompt, which embeds that path), then arm 2 DIRECT on the same
+# served dir: the own-timer reuse check must see the row as its OWN => ALREADY, zero sends.
+INSTR=$(instr_for a8m4)
+new_fixture "" ""
+seed_lease -30
+set_idle_fixture
+STJSON="$ROOT/lig-state-clear7.json"
+printf '{"lifecycle": "executing", "pause": {"active": false, "reason": null, "actor": null, "paused_tasks": []}}' > "$STJSON"
+sed -i '' "s|HERMES_STATE_DB=|CAMPAIGN_STATE_PATH='$STJSON'\nHERMES_STATE_DB=|" "$S/campaign-chat.env"
+write_a8_intent "$INSTR"
+LOG="$ROOT/a8m4-log"; rm -f "$LOG" "$ROOT/.sendn"
+rm -f "$INSTR"   # arm 1 must fall back to the materialized path
+FK_NODE_LOG="$LOG" FK_DB="$FXSTATE" FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+  FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+  INSTALL_TEST_MODE=1 INSTALL_ATTEMPTS=1 INSTALL_POLL_SECS=0.5 INSTALL_BUDGET_SECS=25 \
+  bash "$HERE/install_scheduler.sh" "$S" >"$ROOT/a8m4-sched1.log" 2>&1
+M4A=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["status"])' "$S/install_receipt.json" 2>/dev/null)
+assert "a8m4_arm1_installs" "installed" "$M4A"
+assert "a8m4_arm1_sent" 0 "$(send_logged "$LOG")"
+rm -f "$S/install_receipt.json"
+LOG2="$ROOT/a8m4-log2"; rm -f "$LOG2"
+FK_NODE_LOG="$LOG2" FK_DB="$FXSTATE" FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+  FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+  INSTALL_TEST_MODE=1 INSTALL_ATTEMPTS=1 INSTALL_POLL_SECS=0.5 INSTALL_BUDGET_SECS=25 \
+  bash "$HERE/install_scheduler.sh" "$S" >"$ROOT/a8m4-sched2.log" 2>&1
+M4STAT=$(python3 - <<PYEOF
+import json, sys
+d = json.load(open("$S/install_receipt.json"))
+att = [a for a in d["attempts"] if a.get("exit_code") is not None]
+v = att[-1]["verdict_line"] if att else ""
+ok = d["status"] == "installed" and "ALREADY" in v
+print("ok" if ok else "bad: status=%s verdict=%s" % (d["status"], v))
+PYEOF
+) 2>/dev/null
+assert "a8m4_second_arm_already" "ok" "$M4STAT"
+assert "a8m4_second_arm_no_send" 1 "$(send_logged "$LOG2")" "the stable fallback path lets the durable row ALREADY-match"
+
+echo "== lig t1: A8 M5: INSTALL_MAX_ATTEMPT_RECORDS survives the detached exec =="
+# A pinned cap knob must REACH the detached scheduler (campaign-chat.env sourcing does not
+# export; the detached exec drops non-exported vars). Fixture: arm through the controller
+# with INSTALL_MAX_ATTEMPT_RECORDS=3 while the session is BUSY (lease held): every attempt
+# is a busy refusal (exit 3), the loop retries (attempts set high), hold records ACCUMULATE
+# one per poll, the budget expires — the receipt must be capped at 3 with the honest total.
+INSTR=$(instr_for a8m5)
+new_fixture "" ""
+seed_lease 600
+set_idle_fixture
+LOG="$ROOT/a8m5-log"; rm -f "$LOG" "$ROOT/.sendn"
+FK_EXIT1_NOTOKEN="" FK_NODE_LOG="$LOG" INSTALL_TEST_MODE=1 INSTALL_MAX_ATTEMPT_RECORDS=3 \
+  INSTALL_ATTEMPTS=40 INSTALL_POLL_SECS=0.3 INSTALL_BUDGET_SECS=10 \
+  run_cc "$S" set --after-idle 20 "$INSTR" 1m
+assert "a8m5_armed" 0 "$RC" "$OUT"
+M5_T0=$SECONDS
+until [ -f "$S/install_receipt.json" ] || [ $((SECONDS - M5_T0)) -ge 30 ]; do sleep 0.5; done
+M5STAT=$(python3 - <<PYEOF
+import json, sys
+d = json.load(open("$S/install_receipt.json"))
+att = d["attempts"]
+ok = d.get("attempts_capped") is True and isinstance(att, dict) \
+     and att.get("__capped__", 0) >= 4 and isinstance(att.get("records"), list) \
+     and len(att["records"]) == 3 and d.get("attempts_total") == att["__capped__"] \
+     and d["status"] == "refused-agent-running"
+print("ok" if ok else "bad: capped=%s total=%s records=%s status=%s" % (d.get("attempts_capped"), d.get("attempts_total"), len(att.get("records", [])) if isinstance(att, dict) else "?", d["status"]))
+PYEOF
+) 2>/dev/null
+assert "a8m5_cap_reached_scheduler" "ok" "$M5STAT" "the pinned cap (3) must bound the detached scheduler's receipt"
+assert "a8m5_zero_sends" 1 "$(send_logged "$LOG")" "busy session must never send"
+FK_EXIT1_NOTOKEN="" FK_MUTATE_DB="" FK_DB="" FK_READ_TEXT="" FK_NODE_LOG=""
+unset SCHED_TZ
+fi
+
+echo "== lig t1: scheduler hygiene =="
+# AC7: the scheduler holds NO lock while sleeping and inherits NO gate fds — overlapping
+# pause/stop must SUCCEED while a scheduler sleeps between attempts.
+INSTR=$(instr_for hygiene)
+new_fixture "" "$HB_ACTIVE_60"
+seed_lease 600
+set_idle_fixture
+LOG="$ROOT/lig-hyglog"; rm -f "$LOG"
+FK_NODE_LOG="$LOG" INSTALL_TEST_MODE=1 INSTALL_ATTEMPTS=2 INSTALL_POLL_SECS=5 INSTALL_BUDGET_SECS=30 \
+  run_cc "$S" set --after-idle 60 "$INSTR" 1m
+assert "lig_hyg_armed" 0 "$RC" "$OUT"
+# while the scheduler is sleeping (receipt not yet final), a pause must NOT be refused by the
+# lock AND must SUCCEED: the fixture seeds an ACTIVE legacy heartbeat so the pause tiebreak
+# lands on heartbeat:<sid> (loop absent), and the fake gateway flips that row on the poll read.
+OUTP=$(SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 FK_READ_TEXT='⏸ Loop paused: hyg' FK_DB="$FXSTATE" FK_MUTATE_DB="heartbeat:local-abc|status|paused" "$CC" "$S" pause 2>&1); RC_P=$?
+case "$OUTP" in *"another controller invocation holds"*) assert "lig_hyg_pause_not_lock_blocked" 0 1 "scheduler holds the lock while sleeping: $OUTP";; *) assert "lig_hyg_pause_not_lock_blocked" 0 0;; esac
+assert "lig_hyg_pause_succeeded" 0 "$RC_P" "pause must SUCCEED while a scheduler sleeps (no lock refusal)" "$OUTP"
+assert_contains "lig_hyg_pause_ok_line" "pause ok: durable heartbeat:<local-abc> status=paused" "$OUTP"
+HBS_HYG=$(sqlite3 "$FXSTATE" "SELECT json_extract(value,'\$.status') FROM state_meta WHERE key='heartbeat:local-abc';")
+assert "lig_hyg_heartbeat_flipped_paused" "paused" "$HBS_HYG"
+# and no gate fd leaks: a scheduler-running arming invocation leaves NO controller.lock claim side-car
+[ -e "$S/controller.lock.claim" ] && assert "lig_hyg_no_lock_sidecar" 0 1 "side-car present outside a controller run" || assert "lig_hyg_no_lock_sidecar" 0 0
+
+echo "== lig t1: status structural NATIVE rule (AC5) =="
+# (a) restatement-only tail (no post-send opener row) => NATIVE: none (no post-send /loop turn found)
+INSTR=$(instr_for natrest)
+new_fixture "" ""
+set_idle_fixture
+FK_READ_TEXT='the loop is installed and ticks every minute (coordinator prose)' run_cc "$S" status
+assert "lig_status_restatement_rc" 0 "$RC" "$OUT"
+assert "lig_status_restatement_native_none" "NATIVE: none (no post-send /loop turn found)" "$(printf '%s' "$OUT" | grep '^NATIVE:')"
+ROWS_OUT=$(printf '%s' "$OUT" | grep '^ROWS:')
+assert "lig_status_restatement_rows_unchanged" 1 "$([ -n "$ROWS_OUT" ] && echo 1 || echo 0)" "ROWS line still printed"
+
+# (b) genuine post-send opener row => NATIVE prints the tail
+INSTR=$(instr_for natopen)
+new_fixture "" ""
+seed_opener
+set_idle_fixture
+FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' run_cc "$S" status
+assert "lig_status_opener_rc" 0 "$RC" "$OUT"
+assert "lig_status_opener_native_line" "NATIVE: ↻ Loop set (every 1m): Run the ACD watch-shift" "$(printf '%s' "$OUT" | grep '^NATIVE:')"
+assert "lig_status_opener_rows" "ROWS: loop=absent legacy=absent" "$(printf '%s' "$OUT" | grep '^ROWS:')"
+
+# (c) opener row for a DIFFERENT (older) send — timestamp before the run's baseline => none
+INSTR=$(instr_for natold)
+new_fixture "" ""
+sqlite3 "$FXSTATE" "INSERT INTO messages(session_id, role, content, timestamp) VALUES('local-abc', 'user', '/loop 30m old send text', 1.0);"
+set_idle_fixture
+FK_READ_TEXT='restatement again' run_cc "$S" status
+assert "lig_status_old_opener_still_none" "NATIVE: none (no post-send /loop turn found)" "$(printf '%s' "$OUT" | grep '^NATIVE:')"
+
+# (d) messages table read failure => exit 2 (fail-closed everywhere)
+INSTR=$(instr_for natfault)
+new_fixture "" ""
+sqlite3 "$FXSTATE" "DROP TABLE messages;"
+set_idle_fixture
+FK_READ_TEXT='x' run_cc "$S" status
+assert "lig_status_opener_fault_exit2" 2 "$RC" "$OUT"
+
+# (e) no messages rows at all (opener scan returns 0) => NATIVE none
+INSTR=$(instr_for natempty)
+new_fixture "" ""
+set_idle_fixture
+FK_READ_TEXT='prose only' run_cc "$S" status
+assert "lig_status_no_openers_none" "NATIVE: none (no post-send /loop turn found)" "$(printf '%s' "$OUT" | grep '^NATIVE:')"
+
+# (f) B6/OCR fix 5a: PREFIX matching is the frozen rule — an opener row carrying the exact
+# sent text PLUS a gateway suffix (e.g. '(edited)') must still qualify (pre-fix the pattern
+# lacked the trailing % => EXACT equality => NATIVE none).
+INSTR=$(instr_for natprefix)
+new_fixture "" ""
+seed_opener_suffixed ' (annotated by the gateway)'
+set_idle_fixture
+FK_READ_TEXT='↻ Loop set (every 1m): annotated run' run_cc "$S" status
+assert "lig_status_prefix_suffix_opener_qualifies" "NATIVE: ↻ Loop set (every 1m): annotated run" "$(printf '%s' "$OUT" | grep '^NATIVE:')"
+
+# (g) B6/OCR fix 5b: a fresh opener row WITHOUT a following assistant reply must NOT leak
+# the stale pre-send tail — NATIVE: none (BINDING: no fresh reply after the opener = no
+# native claim), even though the settled tail differs from the baseline.
+INSTR=$(instr_for natstale)
+new_fixture "" ""
+sqlite3 "$FXSTATE" "INSERT INTO messages(session_id, role, content, timestamp) VALUES('local-abc', 'assistant', 'stale reply from before the send', $(python3 -c 'import time;print(time.time()-30)'));"
+sqlite3 "$FXSTATE" "INSERT INTO messages(session_id, role, content, timestamp) VALUES('local-abc', 'user', '/loop status', $(python3 -c 'import time;print(time.time()+10)'));"
+set_idle_fixture
+FK_FIRST_TEXT='stale reply from before the send' FK_READ_TEXT='stale reply from before the send' run_cc "$S" status
+assert "lig_status_stale_tail_fresh_opener_rc" 0 "$RC" "$OUT"
+assert "lig_status_fresh_opener_no_reply_none" "NATIVE: none (no post-send /loop turn found)" "$(printf '%s' "$OUT" | grep '^NATIVE:')"
+
+# (g2) the stale-tail misattribution is BLOCKED when the opener row is itself stale (landed
+# BEFORE this send, timestamp <= SEND_T0, and no fresh qualifier follows): the pre-send
+# tail must yield NATIVE: none, never the stale reply.
+INSTR=$(instr_for natstale2)
+new_fixture "" ""
+sqlite3 "$FXSTATE" "INSERT INTO messages(session_id, role, content, timestamp) VALUES('local-abc', 'assistant', 'stale reply from before the send', $(python3 -c 'import time;print(time.time()-30)'));"
+sqlite3 "$FXSTATE" "INSERT INTO messages(session_id, role, content, timestamp) VALUES('local-abc', 'user', '/loop status', $(python3 -c 'import time;print(time.time()-40)'));"
+set_idle_fixture
+FK_FIRST_TEXT='stale reply from before the send' FK_READ_TEXT='stale reply from before the send' run_cc "$S" status
+assert "lig_status_stale_opener_stale_tail_none" "NATIVE: none (no post-send /loop turn found)" "$(printf '%s' "$OUT" | grep '^NATIVE:')"
+
+# (g3) positive precedence control: a stale assistant reply BEFORE the opener + the FRESH
+# reply AFTER it — the opener PRECEDES its reply, so the rule qualifies and NATIVE is the
+# settled fresh tail (the stale pre-send tail is never leaked).
+INSTR=$(instr_for natpair)
+new_fixture "" ""
+sqlite3 "$FXSTATE" "INSERT INTO messages(session_id, role, content, timestamp) VALUES('local-abc', 'assistant', 'stale reply from before the send', $(python3 -c 'import time;print(time.time()-30)'));"
+sqlite3 "$FXSTATE" "INSERT INTO messages(session_id, role, content, timestamp) VALUES('local-abc', 'user', '/loop status', $(python3 -c 'import time;print(time.time()+10)'));"
+sqlite3 "$FXSTATE" "INSERT INTO messages(session_id, role, content, timestamp) VALUES('local-abc', 'assistant', 'fresh reply after the opener', $(python3 -c 'import time;print(time.time()+15)'));"
+set_idle_fixture
+FK_FIRST_TEXT='stale reply from before the send' FK_READ_TEXT='fresh reply after the opener' run_cc "$S" status
+assert "lig_status_pair_precedence_rc" 0 "$RC" "$OUT"
+assert "lig_status_pair_precedence_native" "NATIVE: fresh reply after the opener" "$(printf '%s' "$OUT" | grep '^NATIVE:')"
+
+# (h) fix 11 regression: an apostrophe in the SENT TEXT (here: a set whose instruction path
+# carries one) must not corrupt the .param binding — the scan still answers, exit 0.
+INSTR="$ROOT/it's-quoted-instr.md"; printf 'watch the thing\n' > "$INSTR"
+new_fixture "" ""
+seed_opener_suffixed ' (annotated by the gateway)'
+set_idle_fixture
+FK_READ_TEXT='↻ Loop set (every 1m): quoted path' run_cc "$S" status
+assert "lig_status_apostrophe_text_scan_ok" 0 "$RC" "$OUT"
+case "$OUT" in
+  *"FATAL: durable read failed (opener scan)"*) FAIL=$((FAIL+1)); echo "FAIL lig_status_apostrophe_no_scan_fault: apostrophe corrupted the binding";;
+  *) PASS=$((PASS+1)); echo "PASS lig_status_apostrophe_no_scan_fault";;
+esac
+
+echo "== lig t1: state-db write invariance (non-goal guard) =="
+INSTR=$(instr_for roguard)
+new_fixture "" ""
+seed_lease 600
+SNAP_BEFORE=$(sqlite3 "$FXSTATE" "SELECT key||'='||value FROM state_meta ORDER BY key;" ; sqlite3 "$FXSTATE" "SELECT conversation_id||holder FROM session_turn_leases;")
+set_idle_fixture
+FK_READ_TEXT='x' run_cc "$S" set --idle-gated "$INSTR" 1m
+SNAP_AFTER=$(sqlite3 "$FXSTATE" "SELECT key||'='||value FROM state_meta ORDER BY key;" ; sqlite3 "$FXSTATE" "SELECT conversation_id||holder FROM session_turn_leases;")
+assert "lig_ro_db_untouched" "$SNAP_BEFORE" "$SNAP_AFTER" "mode=ro invariant: no HERMES_STATE_DB writes anywhere"
+
 
 echo
-echo "SUMMARY: PASS=$PASS FAIL=$FAIL"
+echo "SUMMARY: PASS=$PASS FAIL=$FAIL SKIP=$SKIP"
 [ "$FAIL" -eq 0 ]
