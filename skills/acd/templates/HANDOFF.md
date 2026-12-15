@@ -99,14 +99,33 @@ for a TUI-only coordinator the watcher boxes alone suffice.
 - [ ] **Served directory**: `<served-dir>` created (0700) with `campaign-chat.env`
       pinning `CAMPAIGN_CHAT_ID`, `ORCA_ASAR_DIR`, `CHAT_SEND_JS`,
       `ORCA_USER_DATA_PATH`, `ORCA_CLI_PATH`, `ORCA_RUNTIME_ID`, `HERMES_STATE_DB`
-      (read-only use only), plus the dispatch-pinned `runtime.json`.
-- [ ] **Instruction copied**: `cp skills/acd/templates/chatkind_loop_instruction.md
-      <served-dir>/`.
-- [ ] **Backup loop timer armed with CONFIRMATION**:
-      `campaign_controller.sh <served-dir> set <served-dir>/chatkind_loop_instruction.md 30m`
-      exited 0 (native `↻ Loop set (every 30m)` + durable `loop:<sid>` all-field
-      match, status=active). 1m is allowed ONLY for acceptance runs, never a
+      (read-only use only), and `CAMPAIGN_STATE_PATH` (campaign STATE json -
+      MANDATORY in production; creation is part of the normal START flow, no
+      manual environment prep; a missing/unreadable pin ⇒ scheduler hold without
+      send; skip ONLY via the designated isolated test mode
+      `INSTALL_TEST_MODE=1`, recorded in the receipt),
+      plus the dispatch-pinned `runtime.json`.
+- [ ] **Instruction copied**: instantiated with sed (`{prefix}`, `<served>`) -
+      `skills/acd/templates/chatkind_loop_instruction.md` to
+      `<served-dir>/chatkind_loop_instruction.md` (a plain `cp` does NOT
+      instantiate metavariables; the window step ships inside the template).
+- [ ] **Backup loop armed DEFERRED with receipt**:
+      `campaign_controller.sh <served-dir> set --after-idle <served-dir>/chatkind_loop_instruction.md 30m`
+      exited 0 `ARMED: receipt <served-dir>/install_receipt.json` (ARMED ≠
+      installed); autonomy claimed ONLY after the receipt reads
+      `installed` AND the durable `loop:<sid>` row is re-verified all-field
+      (status active); `refused-agent-running`/`budget-exhausted` ⇒ re-arm with
+      backoff (max 2), then operator ping. The scheduler NEVER sends on a manual
+      operator pause, on lifecycle paused/needs_operator/completed in the pinned
+      campaign STATE, inside weekday 07:00-11:01 Europe/Warsaw, or without
+      BOTH-leg idle confirmation. 1m is allowed ONLY for acceptance runs, never a
       production campaign.
+- [ ] **Install receipt durable and re-verified**: the receipt
+      `<served-dir>/install_receipt.json` exists with `status: installed`
+      (atomic write, `session_id` + `prompt_sha256` recorded) and the
+      coordinator's OWN read-only durable check matches all fields
+      (exact instruction, interval numeric, status active) - a coordinator
+      restatement of receipt text is NOT the durable verification.
 - [ ] **Legacy situation captured**: `campaign_controller.sh <served-dir> status`
       run and its `ROWS: loop=… legacy=…` recorded BEFORE the session is called
       autonomous; a foreign timer means escalate/isolate, never overwrite.

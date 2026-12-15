@@ -241,6 +241,36 @@ The same guarded path governs every input, set and clear alike:
 5. Unknown outcome: no blind retry. Use `--retry-request` only with the same exact
    request the tool itself returned and supports - never invent IDs.
 
+Arming the backup loop (chat-kind deferred install; the ONLY sanctioned install):
+prepare the install parameters at START (served dir + instantiated instruction
+copy), then arm via `campaign_controller.sh <served> set --after-idle <instruction> 30m`
+(default idle budget 1800s, env knob `INSTALL_ATTEMPTS`) - it runs the
+pre-checks, writes `install_intent.json`, spawns the detached scheduler
+(`install_scheduler.sh`), and exits 0 printing
+`ARMED: receipt <served>/install_receipt.json`; ARMED ≠ installed, never
+counted as success. Per bounded attempt the scheduler invokes the controller
+`--idle-gated` and SENDS only when the idle decision table positively confirms
+BOTH legs: the `session_turn_leases` row absent/expired AND the Orca side
+positively idle - lease absent/expired + unknown Orca state =
+«простой не подтверждён»: hold, no send (an S1 read failure exits 2
+fail-closed, never "idle"). A direct `set --idle-gated` into a busy session
+answers `REFUSED: Agent is running (lease/session busy)` and exits 3 BEFORE any
+send - retry only after a NEW confirmed idle, never a blind re-send into the
+same turn; success is receipt `installed` (atomic tmp+rename write, 0600,
+recording `status`, `attempts` with per-attempt holds, `session_id`,
+`prompt_sha256`, `instruction_path`, `interval`) + the coordinator's own durable
+`loop:<sid>` re-verification only (a coordinator restatement of either text is
+never native). Per attempt the scheduler additionally HOLDS - records the hold,
+never sends - on a manual operator pause, on lifecycle
+paused/needs_operator/completed in the `CAMPAIGN_STATE_PATH` pin (missing or
+unreadable pin in production = hold without send; the ONLY skip is the
+designated isolated test mode `INSTALL_TEST_MODE=1`, recorded in the receipt),
+and inside weekday 07:00-11:01 Europe/Warsaw (the tick-side twin is the
+instruction's Step 0.5 `WINDOW-PAUSED` reply; window holds are never counted as
+refusals or attempt consumption). `refused-agent-running` /
+`budget-exhausted` receipts re-arm with backoff (max 2 re-arms), then ping the
+operator.
+
 Clearing or pausing at a terminal campaign state uses the same path on the SAME
 verified terminal. On Hermes >= 0.23.6 there is NO pause/clear route to a legacy
 heartbeat: retired names (`/heartbeat pause|clear`) run nothing on any surface, and
