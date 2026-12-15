@@ -79,17 +79,28 @@ case "$*" in
     #   FK_SHOW_UNSETTLED  journal.unsettled_items (default 0)
     #   FK_SHOW_TURNLAST   journal.latest_turn_lifecycle (default "completed" = positively idle)
     #   FK_SHOW_FAIL=1     the probe FAILS (non-zero exit / garbage) = unknown S2 = hold
-    #   FK_SHOW_PLACERID   places[].runtimeId (default "rid-test" = pinned; "" or "other-rid"
-    #                      emulates a place with a missing/EMPTY/foreign runtimeId = hold, B6/OCR fix 4)
+    #   FK_SHOW_PLACERID   places[].runtimeId (default "rid-test" = pinned; "other-rid"
+    #                      emulates a place from a FOREIGN runtime = hold, B6/OCR fix 4/A12:
+    #                      a PRESENT-but-mismatched place runtimeId must never pass)
     # The DEFAULT (no knobs) keeps the legacy `_meta.runtimeId` shape byte-identical:
     # runtime-binding checks only read _meta, and s2_idle's default journal payload is
     # positively idle (state done, 0 unsettled, completed) — but legacy callers never
     # consult s2_idle, so nothing changes for them.
+    # A12 FK_SHOW_REALSHAPE=1: the REAL live host shape — envelope _meta at the TOP level,
+    # places with NO runtimeId key at all, NO journal key at all (s2_idle must pin on the
+    # envelope and fall back to the hermes state.db for the journal facts).
+    # A12 FK_SHOW_NOJOURNAL=1: legacy _meta-in-result shape but WITHOUT the journal key
+    # (journal fallback fires; per-place runtimeId pin still enforced).
     if [ -n "${FK_SHOW_FAIL:-}" ]; then echo "probe failure: simulated orca outage" >&2; exit 1; fi
-    # FK_SHOW_NORID=1: the place carries NO runtimeId key at all (B6/OCR fix 4 missing case);
-    # FK_SHOW_PLACERID overrides the place's runtimeId value ("" alone is read as unset by the
-    # ${FK_SHOW_PLACERID:-rid-test} default and cannot emulate the empty-string case).
-    if [ -n "${FK_SHOW_NORID:-}" ]; then
+    # FK_SHOW_NORID=1: the place carries NO runtimeId key at all (legacy shape, B6/OCR fix 4
+    # missing case = hold there); FK_SHOW_PLACERID overrides the place's runtimeId value.
+    if [ -n "${FK_SHOW_REALSHAPE:-}" ]; then
+      printf '{"id": "x", "ok": true, "result": {"orcaSessionId": "c", "kind": "chat", "places": [{"orcaSessionId": "c", "kind": "chat", "agent": "hermes", "state": "%s", "worktreeId": "w", "workspace": "ws", "repo": "r"}]}, "_meta": {"runtimeId": "%s"}}\n' \
+        "${FK_SHOW_STATE:-done}" "${FK_SHOW_RUNTIME:-rid-test}"
+    elif [ -n "${FK_SHOW_NOJOURNAL:-}" ]; then
+      printf '{"result": {"_meta": {"runtimeId": "%s"}, "places": [{"state": "%s", "runtimeId": "%s"}]}}\n' \
+        "${FK_SHOW_RUNTIME:-rid-test}" "${FK_SHOW_STATE:-done}" "${FK_SHOW_PLACERID:-rid-test}"
+    elif [ -n "${FK_SHOW_NORID:-}" ]; then
       printf '{"result": {"_meta": {"runtimeId": "%s"}, "places": [{"state": "%s"}], "journal": {"unsettled_items": %s, "latest_turn_lifecycle": "%s"}}}\n' \
         "${FK_SHOW_RUNTIME:-rid-test}" "${FK_SHOW_STATE:-done}" "${FK_SHOW_UNSETTLED:-0}" "${FK_SHOW_TURNLAST:-completed}"
     else
@@ -237,6 +248,7 @@ run_cc() {  # run_cc <served> <args...> -> sets globals RC (exit code) and OUT (
     FK_MESSAGES=\"\${FK_MESSAGES:-}\" \
     FK_SHOW_STATE=\"\${FK_SHOW_STATE:-}\" FK_SHOW_UNSETTLED=\"\${FK_SHOW_UNSETTLED:-}\" FK_SHOW_TURNLAST=\"\${FK_SHOW_TURNLAST:-}\" \
     FK_SHOW_PLACERID=\"\${FK_SHOW_PLACERID:-}\" FK_SHOW_NORID=\"\${FK_SHOW_NORID:-}\" \
+    FK_SHOW_REALSHAPE=\"\${FK_SHOW_REALSHAPE:-}\" FK_SHOW_NOJOURNAL=\"\${FK_SHOW_NOJOURNAL:-}\" \
     FK_SHOW_FAIL=\"\${FK_SHOW_FAIL:-}\" INSTALL_TEST_MODE=\"\${INSTALL_TEST_MODE:-}\" INSTALL_ATTEMPTS=\"\${INSTALL_ATTEMPTS:-}\" \
     INSTALL_BUDGET_SECS=\"\${INSTALL_BUDGET_SECS:-}\" INSTALL_POLL_SECS=\"\${INSTALL_POLL_SECS:-}\" PATH=\"\$PATH\" \
     \"\$CC\" \"\$served\" $* " 2>&1)
@@ -253,7 +265,10 @@ new_fixture() {
   printf '{"runtimeId": "rid-test", "pid": "%d"}' "$SLEEP_PID" > "$FXDIR/profile/orca-runtime.json"
   # lig t1: sessions + state_meta + messages (structural NATIVE rule) + session_turn_leases
   # (S1 idle gate) — empty by default: every pre-existing case stays byte-identical.
-  sqlite3 "$FXDIR/state.db" "CREATE TABLE sessions(id TEXT PRIMARY KEY, chat_id TEXT, started_at REAL); CREATE TABLE state_meta(key TEXT PRIMARY KEY, value TEXT); CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT, timestamp REAL NOT NULL); CREATE TABLE session_turn_leases(conversation_id TEXT PRIMARY KEY, holder TEXT NOT NULL, acquired_at REAL NOT NULL, expires_at REAL NOT NULL); INSERT INTO sessions VALUES('local-abc', 'test-chat', 1.0);"
+  # A12: gateway_routing + worker_executions (the s2_idle journal fallback's two durable
+  # legs) — created but EMPTY by default: legacy journal fixtures never reach the fallback,
+  # and A12 real-shape cases seed rows explicitly.
+  sqlite3 "$FXDIR/state.db" "CREATE TABLE sessions(id TEXT PRIMARY KEY, chat_id TEXT, started_at REAL); CREATE TABLE state_meta(key TEXT PRIMARY KEY, value TEXT); CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT, timestamp REAL NOT NULL); CREATE TABLE session_turn_leases(conversation_id TEXT PRIMARY KEY, holder TEXT NOT NULL, acquired_at REAL NOT NULL, expires_at REAL NOT NULL); CREATE TABLE gateway_routing(scope TEXT NOT NULL DEFAULT '', session_key TEXT NOT NULL, entry_json TEXT NOT NULL, updated_at REAL NOT NULL, PRIMARY KEY (scope, session_key)); CREATE TABLE worker_executions(execution_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, kind TEXT, owner_epoch INTEGER, generation INTEGER, status TEXT, adoption_digest TEXT, last_sequence INTEGER DEFAULT 0); INSERT INTO sessions VALUES('local-abc', 'test-chat', 1.0);"
   [ -n "$loop_row" ] && sqlite3 "$FXDIR/state.db" "INSERT INTO state_meta VALUES('loop:local-abc', '$loop_row');"
   [ -n "$hb_row" ] && sqlite3 "$FXDIR/state.db" "INSERT INTO state_meta VALUES('heartbeat:local-abc', '$hb_row');"
   cat > "$FXDIR/served/campaign-chat.env" <<ENV
@@ -1592,7 +1607,7 @@ assert "r10t2_eperm_claim_refused" 2 "$RC" "$OUT"
 assert_contains "r10t2_names_live_pid" "live holder pid 1" "$OUT"
 
 # reset run_cc forwarded knobs so no lig knob leaks into the scheduler section helpers
-FK_SHOW_STATE="" FK_SHOW_UNSETTLED="" FK_SHOW_TURNLAST="" FK_SHOW_PLACERID="" FK_SHOW_NORID="" FK_SHOW_FAIL="" INSTALL_TEST_MODE=""
+FK_SHOW_STATE="" FK_SHOW_UNSETTLED="" FK_SHOW_TURNLAST="" FK_SHOW_PLACERID="" FK_SHOW_NORID="" FK_SHOW_FAIL="" FK_SHOW_REALSHAPE="" FK_SHOW_NOJOURNAL="" INSTALL_TEST_MODE=""
 
 # ============================== lig t1: deferred-install protocol ==============================
 # Contracts (lig_PLAN § Shared contracts, BINDING): `set --after-idle [BUDGET_SECS]` arms
@@ -1625,7 +1640,7 @@ seed_opener_suffixed() {  # seed_opener_suffixed <suffix> — opener with a gate
   sqlite3 "$FXSTATE" "INSERT INTO messages(session_id, role, content, timestamp) VALUES('local-abc', 'assistant', 'assistant reply to the status send', $(python3 -c 'import time;print(time.time()+125)'));"
 }
 set_idle_fixture() {  # positively idle S2 + no lease
-  FK_SHOW_STATE="" FK_SHOW_UNSETTLED="" FK_SHOW_TURNLAST="" FK_SHOW_PLACERID="" FK_SHOW_NORID="" FK_SHOW_FAIL=""
+  FK_SHOW_STATE="" FK_SHOW_UNSETTLED="" FK_SHOW_TURNLAST="" FK_SHOW_PLACERID="" FK_SHOW_NORID="" FK_SHOW_FAIL="" FK_SHOW_REALSHAPE="" FK_SHOW_NOJOURNAL=""
 }
 
 INSTR=$(instr_for idlebusy)
@@ -1642,11 +1657,12 @@ assert "lig_busy_no_send" 1 "$(send_logged "$LOG")" "busy session must NEVER sen
 assert "lig_busy_verdict_token_emitted" "VERDICT: busy-refused" "$(printf '%s' "$OUT" | grep '^VERDICT: ')"
 
 # expired lease + S2 activity (state != done) = BUSY (both legs must be positive)
+# A12: exercised on the REAL live host shape (envelope _meta, no place runtimeId, no journal)
 INSTR=$(instr_for idleexpact)
 new_fixture "" ""
 seed_lease -30
 LOG="$ROOT/lig-expactlog"; rm -f "$LOG"
-FK_SHOW_STATE="running" FK_NODE_LOG="$LOG" FK_READ_TEXT='baseline tail' run_cc "$S" set --idle-gated "$INSTR" 1m
+FK_SHOW_REALSHAPE=1 FK_SHOW_STATE="running" FK_NODE_LOG="$LOG" FK_READ_TEXT='baseline tail' run_cc "$S" set --idle-gated "$INSTR" 1m
 assert "lig_expired_lease_s2_activity_exit3" 3 "$RC" "$OUT"
 assert "lig_expired_lease_s2_activity_no_send" 1 "$(send_logged "$LOG")"
 
@@ -1680,18 +1696,12 @@ FK_SHOW_FAIL="1" FK_NODE_LOG="$LOG" run_cc "$S" set --idle-gated "$INSTR" 1m
 assert "lig_orca_outage_exit3" 3 "$RC" "$OUT"
 assert "lig_orca_outage_no_send" 1 "$(send_logged "$LOG")"
 
-# A6/OCR fix 4 regression: place runtimeId is NEVER inherited from _meta — a place with a
-# missing/EMPTY runtimeId (it used to inherit meta.runtimeId, which is equality-checked
-# elsewhere but was never checked at THIS point) must be UNKNOWN (hold), never idle.
-INSTR=$(instr_for idlenk3)
-new_fixture "" ""
-seed_lease -30
-LOG="$ROOT/lig-placerid-log"; rm -f "$LOG"
-FK_SHOW_NORID=1 FK_NODE_LOG="$LOG" run_cc "$S" set --idle-gated "$INSTR" 1m
-assert "lig_place_empty_rid_hold_exit3" 3 "$RC" "$OUT"
-assert "lig_place_empty_rid_no_send" 1 "$(send_logged "$LOG")" "missing/empty place runtimeId = unknown = hold"
-
-# ... and a place from a FOREIGN runtime stays a hold (equality, not inheritance)
+# A6/OCR fix 4 regression (A12-updated): a place from a FOREIGN runtime — a runtimeId key
+# PRESENT on the place but != the pin — must be UNKNOWN (hold), never idle. B6/OCR fix 4's
+# original "missing place runtimeId = hold" assertion is SUPERSEDED by A12: the frozen
+# contract does NOT require a per-place runtimeId (the live host's places carry none), and
+# the probe is already pinned via the envelope _meta check; the missing case is now the
+# POSITIVE lig_realshape_* block below.
 INSTR=$(instr_for idlenk4)
 new_fixture "" ""
 seed_lease -30
@@ -1734,6 +1744,188 @@ assert "lig_idle_send_exit0" 0 "$RC" "$OUT"
 assert_contains "lig_idle_set_ok_line" "SET ok: durable loop:<local-abc> verified" "$OUT"
 assert "lig_idle_send_happened" 0 "$(send_logged "$LOG")"
 assert "lig_idle_row_active" active "$(sqlite3 "$FXSTATE" "SELECT json_extract(value,'\$.status') FROM state_meta WHERE key='loop:local-abc';")"
+
+# ============================== lig t1 A12: REAL live host shape ==============================
+# The live host's `orca agent show` output: {"id","ok","result":{...places...}}, "_meta" at
+# the ENVELOPE top level, places carry NO runtimeId, NO journal key. s2_idle must pin the
+# runtime on the ENVELOPE, accept the missing place runtimeId (probe already pinned), and
+# get the journal facts from the hermes state.db fallback (gateway_routing active-turn leg +
+# worker_executions unsettled-work leg). Seeded row: one gateway_routing row with NULL
+# active-turn fields (the live shape; session_key CONTAINS the hermes session id), no
+# worker_executions rows.
+seed_route_row() {  # seed_route_row [active_turn_started_at_json] — gateway_routing leg; default NULL = no active turn
+  sqlite3 "$FXSTATE" "INSERT INTO gateway_routing(scope, session_key, entry_json, updated_at) VALUES('', 'agent:main:local:dm:${HERMES_SEED_ID:-local-abc}', '{\"active_turn_started_at\": ${1:-null}, \"active_turn_token\": null, \"chat_type\": \"dm\"}', 1.0);"
+}
+seed_worker_row() {  # seed_worker_row <status> — non-terminal row = unsettled background work
+  sqlite3 "$FXSTATE" "INSERT INTO worker_executions(execution_id, session_id, kind, owner_epoch, generation, status, adoption_digest, last_sequence) VALUES('wx1', '${HERMES_SEED_ID:-local-abc}', 'kanban', 1, 1, '$1', 'd', 0);"
+}
+
+# THE blocker case: real shape, idle chat, journal-less — state.db fallback must positively
+# confirm (routing row NULL active-turn + no workers) => SEND (exit 0, durable row active).
+INSTR=$(instr_for a12real)
+new_fixture "" ""
+LOG="$ROOT/lig-a12-reallog"; rm -f "$LOG"
+seed_route_row
+set_idle_fixture
+FK_SHOW_REALSHAPE=1 FK_NODE_LOG="$LOG" FK_DB="$FXSTATE" \
+FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+run_cc "$S" set --idle-gated "$INSTR" 1m
+assert "lig_realshape_idle_send_exit0" 0 "$RC" "$OUT"
+assert_contains "lig_realshape_idle_set_ok_line" "SET ok: durable loop:<local-abc> verified" "$OUT"
+assert "lig_realshape_idle_send_happened" 0 "$(send_logged "$LOG")" "real host shape (no journal, no place runtimeId) + NULL active-turn fallback MUST send, not hold"
+assert "lig_realshape_row_active" active "$(sqlite3 "$FXSTATE" "SELECT json_extract(value,'\$.status') FROM state_meta WHERE key='loop:local-abc';")"
+
+# real shape + ACTIVE turn in the routing row (both gateway scopes) = BUSY (leg 1 negative)
+INSTR=$(instr_for a12act)
+new_fixture "" ""
+seed_lease -30
+LOG="$ROOT/lig-a12-actlog"; rm -f "$LOG"
+seed_route_row '"2026-12-15T21:53:35"'
+set_idle_fixture
+FK_SHOW_REALSHAPE=1 FK_NODE_LOG="$LOG" run_cc "$S" set --idle-gated "$INSTR" 1m
+assert "lig_realshape_active_turn_hold_exit3" 3 "$RC" "$OUT"
+assert "lig_realshape_active_turn_verdict" "VERDICT: unknown-s2" "$(printf '%s' "$OUT" | grep '^VERDICT: ')"
+assert "lig_realshape_active_turn_no_send" 1 "$(send_logged "$LOG")"
+
+# real shape + unsettled background work (non-terminal worker_execution) = BUSY (leg 2 negative)
+INSTR=$(instr_for a12wrk)
+new_fixture "" ""
+seed_lease -30
+LOG="$ROOT/lig-a12-wrklog"; rm -f "$LOG"
+seed_route_row
+seed_worker_row "running"
+set_idle_fixture
+FK_SHOW_REALSHAPE=1 FK_NODE_LOG="$LOG" run_cc "$S" set --idle-gated "$INSTR" 1m
+assert "lig_realshape_unsettled_worker_hold_exit3" 3 "$RC" "$OUT"
+assert "lig_realshape_unsettled_worker_no_send" 1 "$(send_logged "$LOG")"
+
+# terminal worker rows are SETTLED: with the routing leg NULL, real shape stays idle => send
+INSTR=$(instr_for a12term)
+new_fixture "" ""
+LOG="$ROOT/lig-a12-termlog"; rm -f "$LOG"
+seed_route_row
+seed_worker_row "terminal"
+set_idle_fixture
+FK_SHOW_REALSHAPE=1 FK_NODE_LOG="$LOG" FK_DB="$FXSTATE" \
+FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+run_cc "$S" set --idle-gated "$INSTR" 1m
+assert "lig_realshape_terminal_worker_idle_exit0" 0 "$RC" "$OUT"
+assert "lig_realshape_terminal_worker_send_happened" 0 "$(send_logged "$LOG")"
+
+# FAIL-CLOSED: routing row absent entirely (turn state unreadable) = hold unknown-S2, no send
+INSTR=$(instr_for a12nrow)
+new_fixture "" ""
+seed_lease -30
+LOG="$ROOT/lig-a12-nrowlog"; rm -f "$LOG"
+set_idle_fixture
+FK_SHOW_REALSHAPE=1 FK_NODE_LOG="$LOG" run_cc "$S" set --idle-gated "$INSTR" 1m
+assert "lig_realshape_no_route_row_hold_exit3" 3 "$RC" "$OUT"
+assert "lig_realshape_no_route_row_verdict" "VERDICT: unknown-s2" "$(printf '%s' "$OUT" | grep '^VERDICT: ')"
+assert "lig_realshape_no_route_row_no_send" 1 "$(send_logged "$LOG")"
+
+# FAIL-CLOSED: missing gateway_routing TABLE = unreadable turn state = hold unknown-S2,
+# no send (python exit 2 -> s2_idle false -> the decision-table HOLD, exit 3 — the same
+# surface verdict as every other unknown-S2 case)
+INSTR=$(instr_for a12notbl)
+new_fixture "" ""
+seed_lease -30
+LOG="$ROOT/lig-a12-notbllog"; rm -f "$LOG"
+sqlite3 "$FXSTATE" "DROP TABLE gateway_routing;"
+set_idle_fixture
+FK_SHOW_REALSHAPE=1 FK_NODE_LOG="$LOG" run_cc "$S" set --idle-gated "$INSTR" 1m
+assert "lig_realshape_missing_table_hold_exit3" 3 "$RC" "$OUT"
+assert "lig_realshape_missing_table_verdict" "VERDICT: unknown-s2" "$(printf '%s' "$OUT" | grep '^VERDICT: ')"
+assert "lig_realshape_missing_table_no_send" 1 "$(send_logged "$LOG")"
+
+# FAIL-CLOSED: malformed entry_json (unparsable) = json_extract errors = unreadable = hold
+INSTR=$(instr_for a12bad)
+new_fixture "" ""
+seed_lease -30
+LOG="$ROOT/lig-a12-badlog"; rm -f "$LOG"
+sqlite3 "$FXSTATE" "INSERT INTO gateway_routing(scope, session_key, entry_json, updated_at) VALUES('', 'agent:main:local:dm:local-abc', '{bad json', 1.0);"
+set_idle_fixture
+FK_SHOW_REALSHAPE=1 FK_NODE_LOG="$LOG" run_cc "$S" set --idle-gated "$INSTR" 1m
+assert "lig_realshape_malformed_entry_hold_exit3" 3 "$RC" "$OUT"
+assert "lig_realshape_malformed_entry_verdict" "VERDICT: unknown-s2" "$(printf '%s' "$OUT" | grep '^VERDICT: ')"
+assert "lig_realshape_malformed_entry_no_send" 1 "$(send_logged "$LOG")"
+
+# FAIL-CLOSED: envelope _meta missing/unpinned on the real shape = exit 2 hold (runtime pin)
+INSTR=$(instr_for a12meta)
+new_fixture "" ""
+seed_lease -30
+LOG="$ROOT/lig-a12-metalog"; rm -f "$LOG"
+seed_route_row
+set_idle_fixture
+FK_SHOW_REALSHAPE=1 FK_SHOW_RUNTIME="other-runtime" FK_NODE_LOG="$LOG" run_cc "$S" set --idle-gated "$INSTR" 1m
+assert "lig_realshape_envelope_rid_mismatch_hold_exit3" 3 "$RC" "$OUT"
+assert "lig_realshape_envelope_rid_no_send" 1 "$(send_logged "$LOG")" "unpinned ENVELOPE runtimeId = unknown = hold"
+
+# hermes-id resolution: the fallback MUST key on HERMES_CHAT_ID (the gateway's local id),
+# not the campaign pin — route row under local-xyz session_key; probe legacy-journal-less
+# shape without per-place runtimeId. Idle on both legs => send; row verified under local-xyz.
+INSTR=$(instr_for a12herm)
+new_fixture "" ""
+LOG="$ROOT/lig-a12-hermlog"; rm -f "$LOG"
+sed -i '' "s/CAMPAIGN_CHAT_ID='test-chat'/CAMPAIGN_CHAT_ID='test-chat'\nHERMES_CHAT_ID='local-xyz'/" "$S/campaign-chat.env"
+sqlite3 "$FXSTATE" "INSERT INTO sessions VALUES('local-xyz', 'local-xyz', 1.0);" "INSERT INTO gateway_routing(scope, session_key, entry_json, updated_at) VALUES('', 'agent:main:local:dm:local-xyz', '{\"active_turn_started_at\": null, \"active_turn_token\": null}', 1.0);"
+set_idle_fixture
+FK_SHOW_NOJOURNAL=1 FK_NODE_LOG="$LOG" FK_DB="$FXSTATE" \
+FK_MUTATE_DB="loop:local-xyz|prompt|@WIRE_PROMPT" \
+FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+run_cc "$S" set --idle-gated "$INSTR" 1m
+assert "lig_realshape_hermes_id_fallback_send_exit0" 0 "$RC" "$OUT"
+assert "lig_realshape_hermes_id_send_happened" 0 "$(send_logged "$LOG")"
+assert "lig_realshape_hermes_id_row_active" active "$(sqlite3 "$FXSTATE" "SELECT json_extract(value,'\$.status') FROM state_meta WHERE key='loop:local-xyz';")"
+
+# ... and WITHOUT the local row the fallback must stay a hold (needle matched nothing)
+INSTR=$(instr_for a12herm2)
+new_fixture "" ""
+seed_lease -30
+LOG="$ROOT/lig-a12-herm2log"; rm -f "$LOG"
+sed -i '' "s/CAMPAIGN_CHAT_ID='test-chat'/CAMPAIGN_CHAT_ID='test-chat'\nHERMES_CHAT_ID='local-nomatch'/" "$S/campaign-chat.env"
+sqlite3 "$FXSTATE" "INSERT INTO sessions VALUES('local-nomatch', 'local-nomatch', 1.0);"
+seed_route_row   # row exists ONLY for local-abc — local-nomatch has none
+set_idle_fixture
+FK_SHOW_REALSHAPE=1 FK_NODE_LOG="$LOG" run_cc "$S" set --idle-gated "$INSTR" 1m
+assert "lig_realshape_hermes_id_no_row_hold_exit3" 3 "$RC" "$OUT"
+assert "lig_realshape_hermes_id_no_row_no_send" 1 "$(send_logged "$LOG")"
+
+# FK_SHOW_NOJOURNAL legacy-meta shape: fallback fires, per-place runtimeId pin still enforced
+# (place carries the pin here; the foreign-place case above already covers the mismatch)
+INSTR=$(instr_for a12noj)
+new_fixture "" ""
+LOG="$ROOT/lig-a12-nojlog"; rm -f "$LOG"
+seed_route_row
+set_idle_fixture
+FK_SHOW_NOJOURNAL=1 FK_NODE_LOG="$LOG" FK_DB="$FXSTATE" \
+FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+run_cc "$S" set --idle-gated "$INSTR" 1m
+assert "lig_nojournal_fallback_send_exit0" 0 "$RC" "$OUT"
+assert "lig_nojournal_fallback_send_happened" 0 "$(send_logged "$LOG")"
+
+# --after-idle end-to-end on the REAL shape: arm busy, lease expires mid-budget, the detached
+# scheduler's gated child installs EXACTLY once through envelope-pin + fallback-idle S2.
+INSTR=$(instr_for a12arm)
+new_fixture "" ""
+seed_lease 4
+LOG="$ROOT/lig-a12-armlog"; rm -f "$LOG"
+seed_route_row
+set_idle_fixture
+FK_SHOW_REALSHAPE=1 FK_NODE_LOG="$LOG" FK_DB="$FXSTATE" \
+FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+INSTALL_TEST_MODE=1 INSTALL_ATTEMPTS=8 INSTALL_POLL_SECS=1 INSTALL_BUDGET_SECS=30 \
+  run_cc "$S" set --after-idle 60 "$INSTR" 1m
+assert "lig_realshape_armed_exit0" 0 "$RC" "$OUT"
+S_T0=$SECONDS
+until [ -f "$S/install_receipt.json" ] || [ $((SECONDS - S_T0)) -ge 45 ]; do sleep 0.5; done
+RECEIPT_STATUS=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["status"])' "$S/install_receipt.json" 2>/dev/null)
+assert "lig_realshape_receipt_installed" "installed" "$RECEIPT_STATUS"
+LS_SENDS=$(grep -c "	/loop 1m Run the ACD watch-shift: read " "$LOG" || true)
+assert "lig_realshape_exactly_one_send" 0 "$(( LS_SENDS - 1 ))" "exactly ONE send through the real-shape idle path"
 
 # busy + idle-gated poll budget: refusal must be IMMEDIATE (≪ confirm budget; no poll rounds)
 INSTR=$(instr_for idlerapid)
