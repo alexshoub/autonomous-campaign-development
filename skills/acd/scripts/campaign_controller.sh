@@ -181,6 +181,12 @@ lease_state() {  # lease_state <session_id> -> "busy"|"idle" (S1); 2 = read fail
   fi
 }
 # s2_idle -> 0 only on POSITIVE idle confirmation; 1 = busy/unknown/probe failure (hold).
+# lig t1 A12 (live-shape fix): the REAL `orca agent show` on this host is the ENVELOPE shape —
+# _meta sits at the TOP level (d["_meta"]), places carry NO runtimeId at all, and there is NO
+# journal key (no unsettled_items, no latest_turn_lifecycle). The parser must not require
+# result._meta (exit 2 hold on an idle chat). Binding semantics unchanged: IDLE = POSITIVE
+# confirmation from BOTH legs = all places done AND no unsettled turn work; anything unreadable
+# = NOT idle = hold (fail-closed preserved — never weakened).
 s2_idle() {
   local raw st
   raw=$( ( exec 42>&-; ORCA_USER_DATA_PATH="$ORCA_USER_DATA_PATH" "$ORCA_CLI_PATH" agent show "$CAMPAIGN_CHAT_ID" --json 2>/dev/null ) ) || return 1
@@ -190,12 +196,19 @@ try:
     d = json.load(sys.stdin)
 except Exception:
     raise SystemExit(2)
-d = d.get("result", d)
-meta = d.get("_meta") or {}
+# runtimeId pin: the ENVELOPE _meta (live shape). Older shapes kept result._meta as fallback.
+# Missing envelope runtimeId (either location) = exit 2 = unknown = hold.
+meta = d.get("_meta") or (d.get("result") or {}).get("_meta") or {}
 if not meta.get("runtimeId"):
     raise SystemExit(2)
+d = d.get("result", d)
 # A5/OCR fix 11: aggregate over ALL places (places[0] alone misses a second busy place) and
 # require the probe answer from the PINNED runtime (a foreign-runtime probe must not pass).
+# B6/OCR fix 4 narrowed by A12 (live shape): the frozen contract does NOT require a per-place
+# runtimeId — on this host places carry none — so a MISSING place runtimeId is acceptable
+# ONLY because the envelope runtimeId already matched the pin (the probe came from the
+# pinned runtime above). A place runtimeId PRESENT but != pin stays exit 2: a foreign place
+# must never pass.
 places = d.get("places") or []
 if not places:
     raise SystemExit(2)   # no places = no positive confirmation = unknown = hold
@@ -203,20 +216,65 @@ states = []
 for p in places:
     if not isinstance(p, dict):
         raise SystemExit(2)
-    rid = p.get("runtimeId") or ""
-    if rid != os.environ["ORCA_RUNTIME_ID"]:
-        raise SystemExit(2)   # missing/EMPTY/foreign place runtimeId = unknown = hold (B6/OCR fix 4)
+    rid = p.get("runtimeId")
+    if rid is not None and rid != os.environ["ORCA_RUNTIME_ID"]:
+        raise SystemExit(2)   # PRESENT-but-foreign place runtimeId = unknown = hold (B6/OCR fix 4)
     states.append((p.get("state") or "", p))
-sess = d.get("journal") or {}
+sess = d.get("journal")
 if any(s != "done" for s, _ in states):
     raise SystemExit(1)
+if sess is None:
+    # Live shape: NO journal key at all. Fall back to the hermes state.db (mode=ro) for the
+    # same two facts — the state.db legs read via FK env so the harness can exercise them.
+    raise SystemExit(os.environ.get("FK_JOURNAL_FALLBACK_RC", "1"))
 if sess.get("unsettled_items"):
     raise SystemExit(1)
 turnlast = sess.get("latest_turn_lifecycle") or ""
 if turnlast not in ("completed", "interrupted"):
     raise SystemExit(1)
-') || return 1
+') || st=$?
+  st=${st:-0}                     # empty stdout + exit 0 = the success path (python never prints)
+  [ "$st" = "0" ] && return 0
+  [ "$st" = "1" ] || return 1     # probe failure/unknown shape (2) = hold, never a fallback
+  s2_fallback_idle || return 1    # journal-less live shape: the state.db legs must POSITIVELY confirm idle
   return 0
+}
+
+# lig t1 A12 journal fallback — the SAME two facts s2 evaluates from the show journal, read
+# durably from the hermes state.db (mode=ro) when the show output carries NO journal at all:
+#   leg 1: no active turn  — gateway_routing entry_json.active_turn_started_at IS NULL for the
+#          session_key containing the hermes session id;
+#   leg 2: no unsettled background work — zero non-terminal worker_executions rows for the
+#          session (empty for the session = no unsettled work).
+# READ FAILURE / MISSING TABLE / MALFORMED JSON / EMPTY OR MISSING ROUTING ROW = exit 2 =
+# unknown-S2 hold (FAIL-CLOSED — never fail open). Every value is parameter-bound or
+# charset-guarded before it touches sqlite (the controller's injection discipline).
+s2_fallback_idle() {
+  local sid active nonterm
+  sid="${HERMES_CHAT_ID:-$SESSION_ID}"
+  case "$sid" in *[!A-Za-z0-9_-]*|"") echo "FATAL: s2 fallback: unusable hermes session id" >&2; return 2;; esac
+  # The hermes charset allows '_' — a LIKE WILDCARD — so :sid binds a pre-ESCAPED needle
+  # (both % and _ literalised, ESCAPE '/') and both queries match ONLY the session's row.
+  local esc; esc=${sid//%//%}; esc=${esc//_//_}
+  active=$(printf ".param init\n.param set :sid '%%%s%%'\nSELECT count(*) FROM gateway_routing WHERE session_key LIKE :sid ESCAPE '/' AND CAST(json_extract(entry_json, '\$.active_turn_started_at') AS TEXT) IS NOT NULL;\n" "$esc" \
+    | sqlite3 "file:${HERMES_STATE_DB}?mode=ro" 2>/dev/null) \
+    || { echo "FATAL: s2 fallback: gateway_routing read failed" >&2; return 2; }
+  case "$active" in *[!0-9]*) echo "FATAL: s2 fallback: malformed gateway_routing count '$active'" >&2; return 2;; esac
+  if [ "$active" = "0" ]; then
+    # no routing row at all is an UNREADABLE turn state (the row is the only durable turn fact
+    # on journal-less hosts) — fail-closed exit 2, never read as "no active turn".
+    local rows
+    rows=$(printf ".param init\n.param set :sid '%%%s%%'\nSELECT count(*) FROM gateway_routing WHERE session_key LIKE :sid ESCAPE '/';\n" "$esc" \
+      | sqlite3 "file:${HERMES_STATE_DB}?mode=ro" 2>/dev/null) \
+      || { echo "FATAL: s2 fallback: gateway_routing row-count read failed" >&2; return 2; }
+    case "$rows" in *[!0-9]*) echo "FATAL: s2 fallback: malformed gateway_routing row count '$rows'" >&2; return 2;; esac
+    [ "$rows" -gt 0 ] || { echo "FATAL: s2 fallback: no gateway_routing row for $sid (turn state unreadable)" >&2; return 2; }
+  fi
+  nonterm=$(printf ".param init\n.param set :sid '%s'\nSELECT count(*) FROM worker_executions WHERE session_id = :sid AND status <> 'terminal';\n" "$sid" \
+    | sqlite3 "file:${HERMES_STATE_DB}?mode=ro" 2>/dev/null) \
+    || { echo "FATAL: s2 fallback: worker_executions read failed" >&2; return 2; }
+  case "$nonterm" in *[!0-9]*) echo "FATAL: s2 fallback: malformed worker_executions count '$nonterm'" >&2; return 2;; esac
+  [ "$active" = "0" ] && [ "$nonterm" = "0" ]
 }
 
 # --- dispatch table: command -> send text --------------------------------------
