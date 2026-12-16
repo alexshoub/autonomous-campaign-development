@@ -84,7 +84,12 @@ trap 'rm -f "$SERVED/controller.lock.claim" 2>/dev/null' EXIT  # holder cleanup 
 # send child + watchdog BEFORE dying — the scheduler's kill -TERM CHILD then collapses the whole
 # subtree deterministically. (SIGKILL of the controller leaves the watchdog's own budget + PPID
 # checks as the backstop.)
-trap 'kill -TERM "${SEND_PID:-}" "${WATCHDOG_PID:-}" 2>/dev/null; rm -f "$SERVED/controller.lock.claim" 2>/dev/null' TERM INT HUP
+# H1 (ocr r2): bash RESUMES after a trapped handler — the old shared handler only killed the
+# children and the controller CONTINUED (it could still send/ledger/verdict after a TERM, and
+# INT/HUP never terminated at all). Per-signal traps end with an explicit exit $((128+N)).
+trap 'kill -TERM "${SEND_PID:-}" "${WATCHDOG_PID:-}" 2>/dev/null; rm -f "$SERVED/controller.lock.claim" 2>/dev/null; exit 143' TERM
+trap 'kill -TERM "${SEND_PID:-}" "${WATCHDOG_PID:-}" 2>/dev/null; rm -f "$SERVED/controller.lock.claim" 2>/dev/null; exit 130' INT
+trap 'kill -TERM "${SEND_PID:-}" "${WATCHDOG_PID:-}" 2>/dev/null; rm -f "$SERVED/controller.lock.claim" 2>/dev/null; exit 129' HUP
 # inner pass: the ambient fd must prove it IS this run's held lock (r9 RH1)
 python3 -c 'import os, sys, fcntl
 lp, fdn, mypid = sys.argv[1], int(os.environ.get("CONTROLLER_LOCK_FD", "")), sys.argv[2]
@@ -158,6 +163,22 @@ row_state() {
 }
 
 numeric_eq() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a+0 == b+0) }'; }  # equal as numbers (float "1800.0" vs int "1800")
+# ocr r2 low: ONE interval parser — the ~15-line python block existed verbatim in three places
+# (cmd_reconcile, the set dispatch, the post-dispatch guard); a drift between them would make the
+# classifier and the confirmation poll disagree on what interval a send carries.
+parse_interval_secs() {  # parse_interval_secs <token> -> seconds (stdout); "BAD" when unusable
+  INTERVAL="$1" python3 -c '
+import os, re
+tok = os.environ["INTERVAL"].strip()
+m = re.fullmatch(r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?", tok)
+h, mnt, s = (int(g) if g else 0 for g in m.groups()) if m and any(m.groups()) else (None, None, None)
+if h is None:
+    u = {"s": 1, "m": 60, "h": 3600}.get(tok[-1:].lower())
+    try: secs = int(float(tok[:-1]) * u) if u and float(tok[:-1]) > 0 else None
+    except (ValueError, TypeError): secs = None
+else: secs = h * 3600 + mnt * 60 + s
+print(secs if secs else "BAD")'
+}
 
 # check_loop_row <prompt-exact> <interval> <status> -> 0 iff the loop:<sid> row carries ALL fields: prompt EQUALITY (a strict prefix must not own-match), numeric interval, status. Failed read / malformed row -> 2.
 check_loop_row() {
@@ -316,6 +337,10 @@ s2_fallback_idle() {
 # <served>/pause_origin.json (actor auto|manual, cause, timestamp, lifecycle-at-pause).
 # A manual actor is NEVER auto-resumed and the marker is never rewritten or removed for a
 # manual pause; a new controller pause OVERWRITES the file (the latest pause's origin wins).
+# Writer seams: `pause` -> actor=manual (operator intent); `pause --auto` -> actor=auto,
+# cause=window-auto-stop — the seam the window/auto-stop paths use so the auto-resume arm
+# (auto marker + STATE executing) is reachable in production, not only via hand-seeded
+# fixtures (ocr r2 M5).
 #
 # Budget restore (dir 9): `resume` does NOT reset ticks_fired (loops.py:481-489 vs
 # 602-607), so budget-exhausted restore = re-set with `--forever` (max_ticks=0, loops.py:463)
@@ -381,13 +406,18 @@ except Exception: print("unknown")' "$sp" 2>/dev/null
 }
 # identity gate: identity_gate <surface> -> 0 = verified (OWN_CHAT_ID set), else exit 2/3 with verdict; ZERO writes on any failure.
 identity_gate() {
-  local surface="$1" env_chat="" env_id="" state_id="" stamp_ok=0 campaign_env=""
+  local surface="$1" env_chat="" env_id="" state_id="" campaign_env=""
+  local stamp_campaign="" cron_cid="" snap=""   # ocr r2 low: these were leaking as globals
   campaign_env="${ARO_CAMPAIGN_ID:-aro}"
   case "$surface" in
     session)
       env_chat="${HERMES_SESSION_CHAT_ID:-}"; env_id="${HERMES_SESSION_ID:-}"
       [ -n "$env_chat" ] || { echo "REFUSED: session surface identity missing (HERMES_SESSION_CHAT_ID unset) — no send, no write"; exit 2; }
       [ "$env_chat" = "$CAMPAIGN_CHAT_ID" ] || { echo "REFUSED: session env chat $env_chat != served pin $CAMPAIGN_CHAT_ID — no send, no write"; exit 2; }
+      # ocr r2 low: enforce the FOUR-WAY binding on the session id too (dir 13/20) — a present
+      # env HERMES_SESSION_ID must equal the DB-resolved SESSION_ID (chat_id lookup); a stale
+      # env id from ANOTHER session would otherwise pass the chat check alone.
+      [ -z "$env_id" ] || [ "$env_id" = "$SESSION_ID" ] || { echo "REFUSED: session env id $env_id != resolved session $SESSION_ID — no send, no write"; exit 2; }
       state_id=$(STATE_CAMPAIGN_ID)
       if [ -n "$state_id" ] && [ "$state_id" != "$campaign_env" ]; then
         echo "REFUSED: STATE campaign id $state_id != served campaign id $campaign_env — no send, no write"; exit 2
@@ -514,7 +544,11 @@ HERMES_BIN="${CAMPAIGN_HERMES_BIN:-${HERMES_BIN:-hermes}}"
 #   paused unmarked / marker-STATE-disagree / 2nd cleared / foreign -> HOLD/REFUSE, NO send
 #   absent/cleared(first)/own-done+executing -> controller `set` (arm/restore once)
 cmd_reconcile() {
-  local surface="${RECONCILE_SURFACE:-session}" raw decision="active" action=""
+  # ocr r2 low: the CLI positional wins over any ambient env — an explicit `reconcile cron <instr>`
+  # must not silently run whatever surface a stale RECONCILE_SURFACE names (env stays the override
+  # seam for harness use only, i.e. when NO positional word is given).
+  local surface="session" raw decision="active" action=""
+  case "${1:-}" in session|cron|detached) surface="$1";; *) surface="${RECONCILE_SURFACE:-session}";; esac
   local instr="${2:-}"; local secs_arg="${3:-30m}"   # called as cmd_reconcile <surface> <instr> [interval]
   [ -n "$instr" ] && [ -f "$instr" ] || { echo "REFUSED: reconcile needs an instruction path (arg 4, or arg 3 when no surface word is given)"; exit 3; }
   ROW_ST=""  # GLOBAL (no local): the restore-confirm case block below the dispatch reads it
@@ -523,32 +557,34 @@ cmd_reconcile() {
   identity_gate "$surface"
   echo "IDENTITY: ok ($surface surface, chat $OWN_CHAT_ID)"
   # --- watcher check INDEPENDENT of the loop row (pidfile + alive + start-match) ---
-  # M4 (ocr r1): portable start-match. The arm-time record (watcher.started) is an epoch written
-  # by arm_watcher_wrapper. Deriving the epoch from `ps -o lstart=` needs BSD date -j (absent on
-  # GNU/Linux). Parse portably: try BSD date -j, then GNU date -d, and when NEITHER parser exists
-  # or the parse fails, treat the match as UNKNOWN — report the verdict with wmatch=2 (unknown)
-  # instead of false-dead: the liveness verdict line says so explicitly and the tick instruction
-  # still re-arms (fail-safe, never a false healthy claim).
-  local WPID WSTART walive=0 wmatch=0 LSTART WSTART_GNU
+  # M2 (ocr r2): portable start-match via AGE COMPARISON, no lstart parsing. The arm-time record
+  # (watcher.started, epoch) and `ps -o etimes=` (elapsed seconds, macOS + modern Linux ps) give
+  # two independent ages of the same process; a live pid whose ages agree within the skew window
+  # is THE armed watcher, a recycled pid's ages disagree wildly. No date dialects involved — the
+  # A4 lstart/epoch parser was dead on GNU/Linux (date -d never reads stdin; -j/-f is BSD-only).
+  # etimes missing (exotic ps) or arithmetic fault -> wmatch=2 UNKNOWN, fail-safe (never false-
+  # healthy), verdict line says so.
+  local WPID WSTART walive=0 wmatch=0 ETIMES AGE_REC AGE_DIFF
   if [ -f "$SERVED/watcher.pid" ]; then
     WPID=$(cat "$SERVED/watcher.pid" 2>/dev/null); WSTART=$(cat "$SERVED/watcher.started" 2>/dev/null)
     case "$WPID" in ""|*[!0-9]*) WPID="";; esac
     if [ -n "$WPID" ] && kill -0 "$WPID" 2>/dev/null; then
       walive=1
-      LSTART=$(ps -p "$WPID" -o lstart= 2>/dev/null)
-      WSTART_GNU=$(printf '%s' "$LSTART" | date -d "%s" +"%s" 2>/dev/null || true)
-      if [ -z "$WSTART_GNU" ]; then
-        WSTART_GNU=$(printf '%s' "$LSTART" | date -j -f "%a %b %e %T %Y" +%s 2>/dev/null || true)
-      fi
-      if [ -z "$WSTART_GNU" ]; then
-        wmatch=2   # unknown — no portable parser for this host; fail-safe, never false-healthy
-      elif [ -n "$WSTART" ] && [ "$WSTART_GNU" = "$WSTART" ]; then
-        wmatch=1
+      ETIMES=$(ps -p "$WPID" -o etimes= 2>/dev/null | tr -d ' ')
+      case "$ETIMES" in ''|*[!0-9]*) ETIMES="";; esac
+      case "$WSTART" in ''|*[!0-9]*) WSTART="";; esac
+      if [ -n "$ETIMES" ] && [ -n "$WSTART" ]; then
+        AGE_REC=$(( $(date +%s) - WSTART ))
+        [ "$AGE_REC" -ge 0 ] || AGE_REC=0   # clock skew / future stamp: clamp, never negative-match
+        AGE_DIFF=$(( ETIMES - AGE_REC )); [ "$AGE_DIFF" -lt 0 ] && AGE_DIFF=$((-AGE_DIFF))
+        [ "$AGE_DIFF" -le 5 ] && wmatch=1 || wmatch=0   # 5s skew budget: ps sampling vs stamp write
+      else
+        wmatch=2   # no etimes on this ps, or unparsable/missing record — UNKNOWN, fail-safe
       fi
     fi
   fi
-  if [ "$walive" = 1 ] && [ "$wmatch" = 1 ]; then echo "WATCHER: ok (pid $WPID, start-match)"
-  elif [ "$walive" = 1 ] && [ "$wmatch" = 2 ]; then echo "WATCHER: alive (pid $WPID); start-match UNKNOWN on this host (no portable date parser) — operator FYI"
+  if [ "$walive" = 1 ] && [ "$wmatch" = 1 ]; then echo "WATCHER: ok (pid $WPID, age-match)"
+  elif [ "$walive" = 1 ] && [ "$wmatch" = 2 ]; then echo "WATCHER: alive (pid $WPID); start-match UNKNOWN on this host (no ps etimes or no epoch record) — operator FYI"
   else echo "WATCHER: dead or pid-mismatch (walive=$walive wmatch=$wmatch) — re-arm is the tick instruction's Step 2 (operator FYI, not a controller send)"; fi
   # --- loop row decision table on the RAW status, OWN rows only (route.chat_id == own) ---
   raw=$(meta_value "loop:$SESSION_ID") || { echo "FATAL: loop row read failed (reconcile)" >&2; exit 2; }
@@ -565,17 +601,7 @@ cmd_reconcile() {
   ROW_ST=$(row_raw_status loop) || { echo "FATAL: raw status read failed (reconcile)" >&2; exit 2; }
   # SECS/WIRE_PROMPT for the restore sends ride the `set` parser defaults (30m);
   # reconcile's decision table keys the instruction-match on the reconcile arg.
-  SECS=$(INTERVAL="$secs_arg" python3 -c '
-import os, re
-tok = os.environ["INTERVAL"].strip()
-m = re.fullmatch(r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?", tok)
-h, mnt, s = (int(g) if g else 0 for g in m.groups()) if m and any(m.groups()) else (None, None, None)
-if h is None:
-    u = {"s": 1, "m": 60, "h": 3600}.get(tok[-1:].lower())
-    try: secs = int(float(tok[:-1]) * u) if u and float(tok[:-1]) > 0 else None
-    except (ValueError, TypeError): secs = None
-else: secs = h * 3600 + mnt * 60 + s
-print(secs if secs else "BAD")') || SECS="BAD"
+  SECS=$(parse_interval_secs "$secs_arg") || SECS="BAD"
   [ "$SECS" != "BAD" ] || { echo "REFUSED: unusable reconcile interval '$secs_arg'"; exit 3; }
   WIRE_PROMPT="Run the ACD watch-shift: read $instr and follow it exactly (ESTOP check, STATE read first, watcher arm/check, auto-stop)"
   # H3 (ocr r1): a FATAL branch of loop_decision writes to STDERR and exits 2 — stdout is EMPTY
@@ -611,7 +637,12 @@ loop_decision() {  # loop_decision <raw-status> -> one-line decision; ACTION:<te
   local st="$1"
   case "$st" in
     active)
-      if check_loop_row "$WIRE_PROMPT" "$SECS" active; then echo "no-op: own loop active and correct"
+      # M3 (ocr r2): classify against the DURABLE interval (ROW_INTERVAL_SECS from the row),
+      # never the caller argument — an automated tick without an interval must not misclassify
+      # a legitimately-armed loop as wrong and then REPLACE the operator's interval. The caller
+      # arg only matters when an explicit replace is requested (RESTORE_REPLACE_CONFIG=1 sends
+      # the caller interval; absent/restore classes keep the durable one).
+      if check_loop_row "$WIRE_PROMPT" "${ROW_INTERVAL_SECS:-$SECS}" active; then echo "no-op: own loop active and correct"
       else echo "wrong-instruction-or-interval — replace ONCE|set"; fi;;
     paused)
       # M1 (ocr r1): the pause-origin carrier is the SERVED FILE <served>/pause_origin.json —
@@ -632,7 +663,17 @@ loop_decision() {  # loop_decision <raw-status> -> one-line decision; ACTION:<te
         *"tick budget exhausted"*)
           echo "budget-exhausted — re-set with max_ticks=0 in the SAME step (never a bare resume, dir 9)|set";;
         *)
-          echo "schedule pause (auto origin, STATE executing) — resume ONCE|resume";;
+          # M4 (ocr r2): the paused_reason wording is loops.py's, outside this repo — classify
+          # ALSO from the durable fields: both counters present and fired >= max = budget class,
+          # regardless of wording. A bare resume does not reset ticks_fired (loops.py:481-489),
+          # so misrouting budget into the schedule branch would violate dir 9 with a false
+          # 'restored' verdict.
+          if [ -n "${ROW_TICKS:-}" ] && [ -n "${ROW_MAX_TICKS:-}" ] && [ "${ROW_MAX_TICKS:-0}" != "0" ] \
+             && awk -v a="${ROW_TICKS}" -v b="${ROW_MAX_TICKS}" 'BEGIN { exit !(a+0 >= b+0) }'; then
+            echo "budget-exhausted (ticks_fired >= max_ticks) — re-set with max_ticks=0 in the SAME step (never a bare resume, dir 9)|set"
+          else
+            echo "schedule pause (auto origin, STATE executing) — resume ONCE|resume"
+          fi;;
       esac;;
     absent) echo "absent — arm once|set";;
     cleared)
@@ -734,17 +775,7 @@ case "$CMD" in
     case "$SET_MODE" in after-idle)
       case "$AFTER_IDLE_BUDGET" in ""|*[!0-9]*|0) echo "FATAL: --after-idle BUDGET_SECS must be a bare positive integer, got '$AFTER_IDLE_BUDGET'" >&2; exit 2;; esac;; esac
     [ -f "$INSTR" ] || { echo "REFUSED: instruction file missing: $INSTR"; exit 3; }
-    SECS=$(INTERVAL="$INTERVAL" python3 -c '
-import os, re
-tok = os.environ["INTERVAL"].strip()
-m = re.fullmatch(r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?", tok)
-h, mnt, s = (int(g) if g else 0 for g in m.groups()) if m and any(m.groups()) else (None, None, None)
-if h is None:
-    u = {"s": 1, "m": 60, "h": 3600}.get(tok[-1:].lower())
-    try: secs = int(float(tok[:-1]) * u) if u and float(tok[:-1]) > 0 else None
-    except (ValueError, TypeError): secs = None
-else: secs = h * 3600 + mnt * 60 + s
-print(secs if secs else "BAD")') || SECS="BAD"
+    SECS=$(parse_interval_secs "$INTERVAL") || SECS="BAD"
     [ "$SECS" != "BAD" ] || { echo "REFUSED: unusable interval '$INTERVAL'"; exit 3; }
     [ "$SECS" -ge "$MIN_INTERVAL_SECS" ] || { echo "REFUSED: interval ${SECS}s below loops.min_interval_seconds ($MIN_INTERVAL_SECS); set would silently raise it (loops.py:455) and interval==requested verification would be impossible"; exit 3; }
     TEXT="/loop $INTERVAL Run the ACD watch-shift: read $INSTR and follow it exactly (ESTOP check, STATE read first, watcher arm/check, auto-stop) --later --forever";;
@@ -754,7 +785,7 @@ print(secs if secs else "BAD")') || SECS="BAD"
     # RECONCILE_SURFACE env overrides; a literal surface word as arg 3 selects the surface,
     # otherwise arg 3 IS the instruction (session surface implied).
     RARG="${3:-}"
-    case "$RARG" in session|cron|detached) RECONCILE_SURFACE="${RECONCILE_SURFACE:-$RARG}"; RINSTR="${4:-}"; RINTERVAL="${5:-30m}";;
+    case "$RARG" in session|cron|detached) RECONCILE_SURFACE="$RARG"; RINSTR="${4:-}"; RINTERVAL="${5:-30m}";;   # ocr r2 low: the CLI word WINS over a stale ambient env
       *) RECONCILE_SURFACE="${RECONCILE_SURFACE:-session}"; RINSTR="$RARG"; RINTERVAL="${4:-30m}";;
     esac
     cmd_reconcile "$RECONCILE_SURFACE" "$RINSTR" "$RINTERVAL"
@@ -790,17 +821,7 @@ WIRE_PROMPT="Run the ACD watch-shift: read $INSTR and follow it exactly (ESTOP c
 # ONLY set/reconcile need SECS — status/pause/resume/stop must NOT parse the (empty) INTERVAL
 # or they would exit 3 before running (the ROWS regression this guard fixes).
 if [ "$CMD" = "set" ] || [ "$CMD" = "reconcile" ]; then
-  [ -n "$SECS" ] || SECS=$(INTERVAL="$INTERVAL" python3 -c '
-import os, re
-tok = os.environ["INTERVAL"].strip()
-m = re.fullmatch(r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?", tok)
-h, mnt, s = (int(g) if g else 0 for g in m.groups()) if m and any(m.groups()) else (None, None, None)
-if h is None:
-    u = {"s": 1, "m": 60, "h": 3600}.get(tok[-1:].lower())
-    try: secs = int(float(tok[:-1]) * u) if u and float(tok[:-1]) > 0 else None
-    except (ValueError, TypeError): secs = None
-else: secs = h * 3600 + mnt * 60 + s
-print(secs if secs else "BAD")') || SECS="BAD"
+  [ -n "$SECS" ] || SECS=$(parse_interval_secs "$INTERVAL") || SECS="BAD"
   [ "$SECS" != "BAD" ] || { echo "REFUSED: unusable interval '$INTERVAL'"; exit 3; }
 fi
 # r6 R6-4: PRE-SEND durable validation — a PRESENT row unparseable or status not active|paused refuses exit 2 BEFORE any node invocation. "cleared" is wire-WRITTEN on BOTH rows (loops.py:274-279 stop => audit-preserving; has_loop() = active|paused at :384 — absent-equivalent, same as row_state's mapping).
@@ -936,12 +957,15 @@ LEDGER_TS=$(python3 -c 'import time;print("%.6f" % time.time())')
 # ocr r1 low: build the record via python json.dumps (NOT raw printf interpolation) — a quote or
 # backslash inside CAMPAIGN_CHAT_ID (a served env pin) must not yield malformed JSON that would
 # break patch_ledger's json.loads.
+# ocr r2 low: the ledger carries target chat ids — create it 0600 like every sibling served
+# carrier (pause_origin.json, runtime_shas.json, install intent), not umask-wide.
 CMD="$CMD" TARGET_CHAT="$CAMPAIGN_CHAT_ID" LEDGER_TS="$LEDGER_TS" python3 -c '
 import json, os
 rec = {"ts": float(os.environ["LEDGER_TS"]), "cmd": os.environ["CMD"],
        "target": os.environ["TARGET_CHAT"], "verdict": "attempted"}
 print(json.dumps(rec))
 ' >> "$LEDGER" 2>/dev/null || { echo "FATAL: cannot append send ledger" >&2; exit 2; }
+chmod 600 "$LEDGER" 2>/dev/null || true
 patch_ledger() {  # patch_ledger <verdict> — rewrite the ATTEMPTED line's verdict (last line)
   local v="$1"
   python3 - "$LEDGER" "$v" <<'PY'
@@ -954,20 +978,52 @@ try:
     with open(tmp, "w") as f: f.write("\n".join(lines[:-1] + [json.dumps(rec)]) + "\n"); f.flush(); os.fsync(f.fileno())
     os.replace(tmp, path)
 except Exception:
-    pass  # the attempt line is already durable; a failed verdict patch must never fail the send
+    # ocr r2 low: a corrupt tail must not stay 'attempted' SILENTLY (audit gap) — leave a
+    # distinct machine-readable trace line, then keep the send's success verdict intact.
+    sys.stderr.write("LEDGER-PATCH-FAILED: corrupt send_ledger.jsonl tail — verdict stays 'attempted' (audit gap)\n")
 PY
 }
 echo "== send to campaign chat $CAMPAIGN_CHAT_ID (runtime $ORCA_RUNTIME_ID, profile $ORCA_USER_DATA_PATH): $TEXT"
 # freshness baselines MUST be captured BEFORE the send (a later baseline could already contain the reply); stop already took its own above
 case "$CMD" in set|status|pause|resume|reconcile) B_TAIL=$(read_tail);; esac
-# bounded send (SEND_TIMEOUT_SECS, default 60s); node stdio DETACHED: an orphaned child inheriting stdout/stderr would hold the caller's capture pipe open forever — judged by EXIT STATUS only. r6 R6-2 TWO-STAGE watchdog: SIGTERM at budget, SIGKILL after SEND_KILL_GRACE_SECS — a TERM-immune child must never wedge `wait`; the FATAL timeout verdict ALWAYS lands. r7 M2/r8 L206: knobs validated BEFORE the send, PURE-BASH on the RAW string (NO awk -v: BSD awk processes escapes, '5\60' validates as "50" while sleep sees the raw and dies -> watchdog disarmed) — a value sleep rejects would abort the watchdog subshell (set -e) BEFORE kill -TERM/KILL: silently DISARMS the timeout.
+# ocr r2 low: re-validate the row's RAW status immediately before the restore send — the decision
+# table read the row BEFORE the cron leg, and a concurrent gateway transition in between (operator
+# /loop stop clearing the row mid-flight) must not get re-armed by a stale classification. The
+# single-flight lock serializes controller invocations only, never gateway transitions.
+# Semantics: the target of every restore action is ACTIVE. Row unchanged -> send. Row ALREADY
+# active -> the gateway applied the effect concurrently (fixture emulators apply the mutation on
+# the first CLI read): withhold the redundant send, verdict reconciled, ledger 'skipped-concurrent'.
+# Row moved to ANY OTHER state (cleared/done/absent — e.g. an operator /loop stop landed) ->
+# fail-closed abort, no send.
+if [ "$CMD" = "reconcile" ] && [ -n "${ARO_RESTORE_ACTION:-}" ]; then
+  NOW_ST=$(row_raw_status loop) || { echo "FATAL: raw status re-read failed (pre-send)" >&2; exit 2; }
+  if [ "$NOW_ST" != "$ROW_ST" ] && [ "$NOW_ST" != "active" ]; then
+    echo "FATAL: loop row changed under reconcile ($ROW_ST -> $NOW_ST) between classification and send — aborting, no restore" >&2
+    patch_ledger "stale-classification"
+    exit 2
+  fi
+  if [ "$NOW_ST" = "active" ] && [ "$ROW_ST" != "active" ]; then
+    echo "ROW: loop row already active (gateway applied the restore concurrently) — send withheld"
+    patch_ledger "skipped-concurrent"
+    echo "VERDICT: reconciled"
+    exit 0
+  fi
+fi
+# bounded send (SEND_TIMEOUT_SECS, default 60s); node stdio DETACHED: an orphaned child inheriting stdout/stderr would hold the caller's capture pipe open forever — judged by EXIT STATUS only. r6 R6-2 TWO-STAGE watchdog: SIGTERM at budget, SIGKILL after SEND_KILL_GRACE_SECS — a TERM-immune child must never wedge `wait`; the FATAL timeout verdict ALWAYS lands. r7 M2/r8 L206: knobs validated BEFORE the send, PURE-BASH on the RAW string (NO awk -v: BSD awk processes escapes, '5\60' validates as "50" while sleep sees the raw and dies -> watchdog disarmed). M6 (ocr r2): decimals are validated then CEILED into whole 1s watchdog steps (SEND_TIMEOUT_STEPS/SEND_KILL_GRACE_STEPS) — the loop keeps integer arithmetic, a fractional value can no longer skip the loop and fire TERM at t≈0.
 SEND_TIMEOUT_SECS="${SEND_TIMEOUT_SECS:-60}"; SEND_KILL_GRACE_SECS="${SEND_KILL_GRACE_SECS:-2}"
+# M6 (ocr r2): the knob validator accepts bare positive DECIMALS (lig contract: 0.5s timeouts are
+# exercised and must fire — r7m2/r8l206), but the sliced 1s-step watchdog loop does integer [ -lt ]
+# arithmetic: '60s'/backslashes/signs/zero stay FATAL, and each accepted value is CEILED to whole
+# 1s steps for the loop counters (0.5 -> 1 step) so the loop can never skip and TERM at t≈0. The
+# FATAL timeout verdict reports the ORIGINAL knob value.
 for KNOB in SEND_TIMEOUT_SECS SEND_KILL_GRACE_SECS; do
   V="${!KNOB}"; BAD=0
   case "$V" in ""|*[!0-9.]*|*.*.*|.*|*.) BAD=1;; esac                          # empty/backslash/sign/suffix/>1 dot/dangling dot
-  case "$V" in *[1-9]*) ;; *) BAD=1;; esac                                     # zero (0 never disables the timeout)
+  case "$V" in *[1-9]*) ;; *) BAD=1;; esac                                     # zero never disables the timeout
   [ "$BAD" = 0 ] || { echo "FATAL: $KNOB must be a bare positive decimal, got '$V'" >&2; exit 2; }
 done
+SEND_TIMEOUT_STEPS=$(python3 -c 'import math,sys; print(math.ceil(float(sys.argv[1])))' "$SEND_TIMEOUT_SECS")
+SEND_KILL_GRACE_STEPS=$(python3 -c 'import math,sys; print(math.ceil(float(sys.argv[1])))' "$SEND_KILL_GRACE_SECS")
 SEND_T0=$(python3 -c 'import time;print(time.time())')  # structural-rule (b): the opener must be timestamped AFTER THIS SEND, not process start (A5/OCR fix 1)
 CAMPAIGN_CHAT_ID="$CAMPAIGN_CHAT_ID" ORCA_ASAR_DIR="$ORCA_ASAR_DIR" ORCA_USER_DATA_PATH="$ORCA_USER_DATA_PATH" \
   42>&- "$NODE" "$CHAT_SEND_JS" "$CAMPAIGN_CHAT_ID" "$TEXT" </dev/null >/dev/null 2>&1 &
@@ -982,9 +1038,9 @@ SEND_PID=$!
 # Worst-case orphan lifetime: ~1s. Two-stage semantics unchanged.
 CTRL_PID=$$
 ( exec 42>&-; \
-  T=0; while [ "$T" -lt "$SEND_TIMEOUT_SECS" ]; do sleep 1 2>/dev/null; T=$((T+1)); kill -0 "$CTRL_PID" 2>/dev/null || exit 0; done; \
+  T=0; while [ "$T" -lt "$SEND_TIMEOUT_STEPS" ]; do sleep 1 2>/dev/null; T=$((T+1)); kill -0 "$CTRL_PID" 2>/dev/null || exit 0; done; \
   kill -TERM "$SEND_PID" 2>/dev/null; \
-  G=0; while [ "$G" -lt "$SEND_KILL_GRACE_SECS" ]; do sleep 1 2>/dev/null; G=$((G+1)); kill -0 "$CTRL_PID" 2>/dev/null || exit 0; done; \
+  G=0; while [ "$G" -lt "$SEND_KILL_GRACE_STEPS" ]; do sleep 1 2>/dev/null; G=$((G+1)); kill -0 "$CTRL_PID" 2>/dev/null || exit 0; done; \
   kill -KILL "$SEND_PID" 2>/dev/null ) </dev/null >/dev/null 2>&1 &
 WATCHDOG_PID=$!
 set +e
@@ -1035,6 +1091,10 @@ case "$CMD" in
     # all-fields verify) or the resume poll (tiebreak status), then appends the reconcile
     # verdict lines. Exactly ONE restore action ran; a second reconcile re-evaluates.
     if [ "$ARO_RESTORE_ACTION" = "resume" ]; then
+      # H2 (ocr r2): confirm's inline tiebreak compares $ST against $WANT — on this path the
+      # pause|resume arm (the only other WANT writer) never ran, and under set -u the first
+      # poll round crashed rc 1 AFTER the /loop resume send went out (unbound variable).
+      WANT=active
       confirm '▶ Loop resumed' : \
         && { echo "RESUME ok: durable $TIEBREAK_PREFIX:<$SESSION_ID> verified active"; echo "VERDICT: restored"; exit 0; }
       echo "FATAL: reconcile resume not confirmed within budget ($POLL_N x ${POLL_SECS}s)"; echo "VERDICT: no-confirmation"; exit 1
@@ -1095,10 +1155,16 @@ case "$CMD" in
     echo "ROWS: loop=$([ "$LOOP_S" != "absent" ] && echo "$LOOP_S" || echo absent) legacy=$([ "$LEGACY_S" != "absent" ] && echo "$LEGACY_S" || echo absent)"
     exit 0;;
   pause|resume)
+    # M5 (ocr r2): `pause --auto` is the SEAM for window/auto-stop paths — it records the
+    # origin with actor=auto (dir 8: every controller-performed pause carries an origin, and
+    # the auto-resume arm in loop_decision is reachable in production, not only via hand-seeded
+    # fixtures). Plain `pause` stays actor=manual (operator intent, NEVER auto-resumed).
+    PAUSE_ACTOR="manual"; PAUSE_CAUSE="operator-pause"
+    if [ "${3:-}" = "--auto" ]; then PAUSE_ACTOR="auto"; PAUSE_CAUSE="window-auto-stop"; fi   # SERVED=$1 CMD=$2 → the flag rides $3
     WANT=$([ "$CMD" = "pause" ] && echo paused || echo active); MARK=$([ "$CMD" = "pause" ] && echo '⏸ Loop paused' || echo '▶ Loop resumed')
     confirm "$MARK" : && { echo "$CMD ok: durable $TIEBREAK_PREFIX:<$SESSION_ID> status=$WANT";
-      # dir 8: every controller-performed pause records its ORIGIN (auto, cause, ts, lifecycle)
-      [ "$CMD" = "pause" ] && { write_pause_origin "$SESSION_ID" "operator-pause" "manual" || exit 2; echo "PAUSE-ORIGIN: recorded (manual, operator-pause, lifecycle $(STATE_LIFECYCLE))"; }
+      # dir 8: every controller-performed pause records its ORIGIN (actor, cause, ts, lifecycle)
+      [ "$CMD" = "pause" ] && { write_pause_origin "$SESSION_ID" "$PAUSE_CAUSE" "$PAUSE_ACTOR" || exit 2; echo "PAUSE-ORIGIN: recorded ($PAUSE_ACTOR, $PAUSE_CAUSE, lifecycle $(STATE_LIFECYCLE))"; }
       exit 0; }  # r6 R6-3: inline tiebreak re-checked EVERY round (a $(row_state …) helper dies only its subshell); abort exit 2 on the FIRST failed read
     echo "FATAL: $CMD not confirmed within budget ($POLL_N x ${POLL_SECS}s): no fresh native [$MARK] + durable $TIEBREAK_PREFIX:<$SESSION_ID> status=$WANT"; exit 1;;
   stop)
