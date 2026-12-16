@@ -277,6 +277,325 @@ s2_fallback_idle() {
   [ "$active" = "0" ] && [ "$nonterm" = "0" ]
 }
 
+# --- aro t1: monitoring-reconcile contract executor (W3, PLAN dir 8/9/13/19/20/21/23/24) ---
+# `reconcile` at every lifecycle seam: identity gate per surface -> watcher check -> loop row
+# decision table on the RAW status -> each restore verified from durable state before success
+# is reported. Safe to run from tick turns, cron wakes and watchdog wakes; one quiet one-line
+# verdict per action; unknown/unreadable = fail-closed hold + report; a refused reconcile
+# NEVER writes (exit 2 with verdict, zero sends, zero durable mutations).
+#
+# Row schema (state_meta loop:<sid>): status active|paused|cleared|done + paused_reason +
+# interval_seconds + ticks_fired + max_ticks + route.chat_id + prompt. The RAW status is
+# READ here — row_state() collapses done/cleared into "absent", which is exactly what
+# reconcile must NOT do (critic r2 #10).
+#
+# Exit codes: 0 ok (no-op / restored / held / armed), 2 environment or identity refusal,
+# 3 refused (decision-table refusal: STATE disagreement, second cleared re-arm, foreign-row
+# replacement attempt). Existing subcommand exit codes are UNCHANGED (non-goal).
+#
+# Pause-origin marker (dir 8): the controller writes the pause ORIGIN at every pause it
+# performs — window pause / auto-stop — as `loop:<sid>.pause_origin` in state_meta plus
+# <served>/pause_origin.json (actor auto|manual, cause, timestamp, lifecycle-at-pause).
+# Never rewritten or removed for a manual pause.
+#
+# Budget restore (dir 9): `resume` does NOT reset ticks_fired (loops.py:481-489 vs
+# 602-607), so budget-exhausted restore = re-set with `--forever` (max_ticks=0, loops.py:463)
+# IN THE SAME STEP — never a bare resume.
+#
+# Identity (dir 13/20, F2 per surface): session = caller-env HERMES_SESSION_CHAT_ID/ID ↔
+# served CAMPAIGN_CHAT_ID ↔ STATE campaign id ↔ row route.chat_id; cron = served ownership
+# stamp + campaign id in job prompt/args ↔ STATE (cron wakes carry NO HERMES_SESSION_* —
+# cron/scheduler.py _CronRunScope clears them); detached = live inheritance probe, fallback
+# served/invoker_identity.json snapshot; fail-closed on absence.
+raw_status() {  # raw_status <prefix> -> full row json or ""; read failure exits 2 (subshell-captured by caller re-check)
+  local raw; raw=$(meta_value "$1:$SESSION_ID") || exit 2
+  printf '%s' "$raw"
+}
+row_raw_status() {  # row_raw_status <prefix> -> active|paused|cleared|done|absent (malformed PRESENT row = exit 2)
+  local raw st; raw=$(meta_value "$1:$SESSION_ID") || exit 2
+  [ -n "$raw" ] || { echo "absent"; return; }
+  st=$(json_field "$raw" status) || { echo "FATAL: malformed durable row for $1:$SESSION_ID (json unparsable)" >&2; exit 2; }
+  case "$st" in active|paused|cleared|done) echo "$st";; *) echo "FATAL: malformed durable row for $1:$SESSION_ID (raw status '$st' outside the contract set)" >&2; exit 2;; esac
+}
+ROUTE_CHAT_ID=""; ROW_TICKS=""; ROW_MAX_TICKS=""; ROW_PAUSED_REASON=""
+read_own_row() {  # read_own_row <prefix> -> sets ROUTE_CHAT_ID/ROW_TICKS/ROW_MAX_TICKS/ROW_PAUSED_REASON; 2 = malformed
+  local raw; raw=$(meta_value "$1:$SESSION_ID") || return 2
+  [ -n "$raw" ] || return 1  # absent
+  ROUTE_CHAT_ID=$(printf '%s' "$raw" | python3 -c 'import sys,json
+try: d=json.loads(sys.stdin.read())
+except Exception: raise SystemExit(3)
+r=d.get("route")
+print(r.get("chat_id","") if isinstance(r,dict) else ("" if r is None else str(r)))') || { echo "FATAL: malformed durable row for $1:$SESSION_ID (route unparsable)" >&2; return 2; }
+  ROW_TICKS=$(json_field "$raw" ticks_fired) || { echo "FATAL: malformed durable row for $1:$SESSION_ID (ticks unparsable)" >&2; return 2; }
+  ROW_MAX_TICKS=$(json_field "$raw" max_ticks) || { echo "FATAL: malformed durable row for $1:$SESSION_ID (max_ticks unparsable)" >&2; return 2; }
+  ROW_PAUSED_REASON=$(json_field "$raw" paused_reason) || { echo "FATAL: malformed durable row for $1:$SESSION_ID (paused_reason unparsable)" >&2; return 2; }
+  return 0
+}
+write_pause_origin() {  # write_pause_origin <sid> <cause> — controller-performed pauses carry an ORIGIN (dir 8)
+  # Carrier: <served>/pause_origin.json ONLY — {prefix}_STATE.json is coordinator-owned (sole
+  # writer: the coordinator); the controller never writes it. The marker is written AFTER the
+  # durable pause is verified; its fsync+rename makes it crash-atomic.
+  local sid="$1" cause="$2" lifecycle now
+  lifecycle=$(STATE_LIFECYCLE)
+  now=$(python3 -c 'import time;print("%.6f" % time.time())')
+  python3 - "$SERVED/pause_origin.json" "$sid" "$cause" "$lifecycle" "$now" <<'PY'
+import json, os, sys
+path, sid, cause, lifecycle, now = sys.argv[1:]
+rec = {"loop_row": f"loop:{sid}", "actor": "auto", "cause": cause,
+       "timestamp": float(now), "lifecycle_at_pause": lifecycle}
+tmp = path + ".tmp.%d" % os.getpid()
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w") as f:
+    json.dump(rec, f, indent=1); f.flush(); os.fsync(f.fileno())
+os.replace(tmp, path)
+PY
+}
+STATE_LIFECYCLE() {  # campaign STATE lifecycle read (STATE path pinned via campaign-chat.env)
+  local sp="${CAMPAIGN_STATE_PATH:-}"
+  [ -n "$sp" ] && [ -f "$sp" ] || { echo "unknown"; return; }
+  python3 -c 'import json,sys
+try: print(json.load(open(sys.argv[1])).get("lifecycle") or "unknown")
+except Exception: print("unknown")' "$sp" 2>/dev/null
+}
+# identity gate: identity_gate <surface> -> 0 = verified (OWN_CHAT_ID set), else exit 2/3 with verdict; ZERO writes on any failure.
+identity_gate() {
+  local surface="$1" env_chat="" env_id="" state_id="" stamp_ok=0 campaign_env=""
+  campaign_env="${ARO_CAMPAIGN_ID:-aro}"
+  case "$surface" in
+    session)
+      env_chat="${HERMES_SESSION_CHAT_ID:-}"; env_id="${HERMES_SESSION_ID:-}"
+      [ -n "$env_chat" ] || { echo "REFUSED: session surface identity missing (HERMES_SESSION_CHAT_ID unset) — no send, no write"; exit 2; }
+      [ "$env_chat" = "$CAMPAIGN_CHAT_ID" ] || { echo "REFUSED: session env chat $env_chat != served pin $CAMPAIGN_CHAT_ID — no send, no write"; exit 2; }
+      state_id=$(STATE_CAMPAIGN_ID)
+      if [ -n "$state_id" ] && [ "$state_id" != "$campaign_env" ]; then
+        echo "REFUSED: STATE campaign id $state_id != served campaign id $campaign_env — no send, no write"; exit 2
+      fi
+      OWN_CHAT_ID="$CAMPAIGN_CHAT_ID";;
+    cron)
+      # cron wakes carry NO HERMES_SESSION_* (cron/scheduler.py _CronRunScope) — the carrier is
+      # the served ownership stamp + campaign id baked into the job prompt/args; env MUST be absent.
+      [ -z "${HERMES_SESSION_CHAT_ID:-}${HERMES_SESSION_ID:-}" ] || { echo "REFUSED: cron surface must NOT carry session env (foreign session leaked in) — no send, no write"; exit 2; }
+      [ -f "$SERVED/ownership_stamp.json" ] || { echo "REFUSED: cron surface: served ownership stamp missing — no send, no write"; exit 2; }
+      STAMP_OK=$(python3 -c 'import json,sys
+try:
+    d=json.load(open(sys.argv[1])); print("ok" if d.get("campaign_id") else "bad")
+except Exception:
+    print("bad")' "$SERVED/ownership_stamp.json" 2>/dev/null) || STAMP_OK="bad"
+      [ "$STAMP_OK" = "ok" ] || { echo "REFUSED: cron surface: ownership stamp malformed — no send, no write"; exit 2; }
+      stamp_campaign=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("campaign_id",""))' "$SERVED/ownership_stamp.json" 2>/dev/null || echo "")
+      [ "$stamp_campaign" = "$campaign_env" ] || { echo "REFUSED: cron stamp campaign id $stamp_campaign != $campaign_env — no send, no write"; exit 2; }
+      # the cron job identity also rides the SERVED CRON_IDENTITY marker (written at arm time);
+      # its campaign id must match STATE's (when STATE carries one).
+      state_id=$(STATE_CAMPAIGN_ID)
+      if [ -n "$state_id" ] && [ -f "$SERVED/cron_identity.json" ]; then
+        cron_cid=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("campaign_id",""))' "$SERVED/cron_identity.json" 2>/dev/null || echo "")
+        [ "$cron_cid" = "$state_id" ] || { echo "REFUSED: cron identity campaign $cron_cid != STATE $state_id — no send, no write"; exit 2; }
+      fi
+      OWN_CHAT_ID="$CAMPAIGN_CHAT_ID";;
+    detached)
+      env_chat="${HERMES_SESSION_CHAT_ID:-}"
+      if [ -n "$env_chat" ]; then
+        [ "$env_chat" = "$CAMPAIGN_CHAT_ID" ] || { echo "REFUSED: detached env chat $env_chat != served pin — no send, no write"; exit 2; }
+      else
+        # no inherited env: the invoker-identity snapshot is MANDATORY (fail-closed on absence)
+        [ -f "$SERVED/invoker_identity.json" ] || { echo "REFUSED: detached surface: no inherited HERMES_SESSION_CHAT_ID and no invoker_identity.json snapshot — no send, no write"; exit 2; }
+        snap=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("chat_id",""))' "$SERVED/invoker_identity.json" 2>/dev/null || echo "")
+        [ "$snap" = "$CAMPAIGN_CHAT_ID" ] || { echo "REFUSED: detached snapshot chat $snap != served pin — no send, no write"; exit 2; }
+      fi
+      OWN_CHAT_ID="$CAMPAIGN_CHAT_ID";;
+    *) echo "REFUSED: unknown identity surface '$surface'"; exit 2;;
+  esac
+}
+STATE_CAMPAIGN_ID() {
+  local sp="${CAMPAIGN_STATE_PATH:-}"
+  [ -n "$sp" ] && [ -f "$sp" ] || { echo ""; return; }
+  python3 -c 'import json,sys
+try: print(json.load(open(sys.argv[1])).get("campaign",{}).get("name") or "")
+except Exception: print("")' "$sp" 2>/dev/null
+}
+# hermes cron helpers (F4: operate ONLY on own jobs — name prefix `aro-<campaign>-`; foreign
+# jobs are read-only facts, never listed for mutation).
+CRON_NAME_PREFIX="aro-${ARO_CAMPAIGN_ID:-aro}-"
+cron_list_raw() { "$HERMES_BIN" cron list --json 2>/dev/null; }
+own_cron_jobs() {  # own_cron_jobs -> lines "<id> <name>" for OWN jobs only
+  cron_list_raw | python3 -c '
+import sys, json
+try: d = json.load(sys.stdin)
+except Exception: raise SystemExit(1)
+jobs = d.get("result", {}).get("jobs") if isinstance(d.get("result"), dict) else d.get("jobs")
+if jobs is None: raise SystemExit(1)
+for j in jobs:
+    name = j.get("name") or ""
+    if name.startswith(sys.argv[1]): print("%s %s" % (j.get("id", ""), name))
+' "$CRON_NAME_PREFIX"
+}
+cron_arm_confirm() {  # cron_arm_confirm <expected-name> -> 0 iff a cron list parse finds it
+  local want="$1" found
+  found=$(own_cron_jobs | grep -F " $want" | head -1)
+  [ -n "$found" ]
+}
+verify_hash_record() {  # verify_hash_record — self-hash gate against served/runtime_shas.json (dir 23)
+  local rec me mine want
+  rec="$SERVED/runtime_shas.json"
+  [ -f "$rec" ] || { echo "REFUSED: runtime_shas.json missing — pin the runtime first (hash-pin subcommand)"; exit 2; }
+  me="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+  mine=$(shasum -a 256 "$me" 2>/dev/null | awk '{print $1}') || { echo "FATAL: cannot hash the controller" >&2; exit 2; }
+  want=$(python3 -c 'import json,sys
+try: print(json.load(open(sys.argv[1])).get("campaign_controller.sh",""))
+except Exception: print("")' "$rec")
+  [ -n "$want" ] || { echo "REFUSED: runtime_shas.json carries no campaign_controller.sh record"; exit 2; }
+  [ "$mine" = "$want" ] || { echo "REFUSED: controller SHA $mine != pinned $want (runtime topology changed — re-pin before use)"; exit 2; }
+}
+ledger_send() {  # ledger_send <target> <verdict> — send-attempt audit trail (dir 24, AC6)
+  printf '{"ts": %s, "surface": "%s", "target": "%s", "verdict": "%s"}\n' \
+    "$(python3 -c 'import time;print("%.6f" % time.time())')" "${ARO_SURFACE:-unknown}" "$1" "$2" \
+    >> "$SERVED/send_ledger.jsonl" 2>/dev/null || { echo "FATAL: cannot append send ledger" >&2; exit 2; }
+}
+window_next_applicable_workday() {  # nearest future weekday 11:01 Europe/Warsaw (dir 19); weekends skipped
+  python3 -c '
+import datetime, zoneinfo, sys
+tz = zoneinfo.ZoneInfo("Europe/Warsaw")
+now = datetime.datetime.now(tz)
+d = now.date()
+t = datetime.time(11, 1)
+cand = datetime.datetime.combine(d, t, tzinfo=tz)
+if cand <= now or d.weekday() >= 5:
+    cand += datetime.timedelta(days=1); cand = cand.replace(hour=11, minute=1)
+    while cand.weekday() >= 5: cand += datetime.timedelta(days=1)
+print(cand.isoformat())'
+}
+# hermes cron binary: the served pin (CAMPAIGN_CONTROLLER_BIN class, dir 23) wins; PATH `hermes`
+# is the fallback (fixtures pin a fake `hermes` inside the served env file for this).
+HERMES_BIN="${CAMPAIGN_HERMES_BIN:-${HERMES_BIN:-hermes}}"
+# `reconcile` — the W3 executor. Order: identity gate -> watcher -> loop row table -> cron.
+# Restore actions run through the SAME bounded send+confirm machinery as the legacy commands
+# (one action per invocation per row class: exactly-once semantics per seam — a second
+# reconcile run re-evaluates and reports no-op/hold). Action mapping (matrix AC4):
+#   active+correct -> no-op          active+wrong -> controller `set` (replace once)
+#   paused auto+executing, budget -> `set --forever` re-arm (max_ticks=0 same step, dir 9)
+#   paused auto+executing, schedule -> controller `resume`
+#   paused unmarked / marker-STATE-disagree / 2nd cleared / foreign -> HOLD/REFUSE, NO send
+#   absent/cleared(first)/own-done+executing -> controller `set` (arm/restore once)
+cmd_reconcile() {
+  local surface="${RECONCILE_SURFACE:-session}" raw decision="active" action=""
+  local instr="${2:-}"; local secs_arg="${3:-30m}"   # called as cmd_reconcile <surface> <instr> [interval]
+  [ -n "$instr" ] && [ -f "$instr" ] || { echo "REFUSED: reconcile needs an instruction path (arg 4, or arg 3 when no surface word is given)"; exit 3; }
+  ROW_ST=""  # GLOBAL (no local): the restore-confirm case block below the dispatch reads it
+             # for the cleared-re-arm exactly-once carrier — function locals would die here.
+  verify_hash_record
+  identity_gate "$surface"
+  echo "IDENTITY: ok ($surface surface, chat $OWN_CHAT_ID)"
+  # --- watcher check INDEPENDENT of the loop row (pidfile + alive + start-match) ---
+  local WPID WSTART walive=0 wmatch=0
+  if [ -f "$SERVED/watcher.pid" ]; then
+    WPID=$(cat "$SERVED/watcher.pid" 2>/dev/null); WSTART=$(cat "$SERVED/watcher.started" 2>/dev/null)
+    case "$WPID" in ""|*[!0-9]*) WPID="";; esac
+    if [ -n "$WPID" ] && kill -0 "$WPID" 2>/dev/null; then
+      walive=1
+      if [ -n "$WSTART" ] && [ "$(ps -p "$WPID" -o lstart= 2>/dev/null | date -j -f "%a %b %e %T %Y" +%s 2>/dev/null)" = "$WSTART" ]; then wmatch=1; fi
+    fi
+  fi
+  if [ "$walive" = 1 ] && [ "$wmatch" = 1 ]; then echo "WATCHER: ok (pid $WPID, start-match)"
+  else echo "WATCHER: dead or pid-mismatch (walive=$walive wmatch=$wmatch) — re-arm is the tick instruction's Step 2 (operator FYI, not a controller send)"; fi
+  # --- loop row decision table on the RAW status, OWN rows only (route.chat_id == own) ---
+  raw=$(meta_value "loop:$SESSION_ID") || { echo "FATAL: loop row read failed (reconcile)" >&2; exit 2; }
+  if [ -n "$raw" ]; then
+    read_own_row loop; local rrc=$?
+    [ "$rrc" = 2 ] && { echo "FATAL: malformed own loop row — fail-closed hold" >&2; exit 2; }
+    if [ -n "$ROUTE_CHAT_ID" ] && [ "$ROUTE_CHAT_ID" != "$OWN_CHAT_ID" ]; then
+      echo "ROW: foreign (route.chat_id $ROUTE_CHAT_ID != own $OWN_CHAT_ID) — read-only fact, never modified (F4)"; echo "VERDICT: reconciled"; exit 0
+    fi
+  fi
+  ROW_ST=$(row_raw_status loop) || { echo "FATAL: raw status read failed (reconcile)" >&2; exit 2; }
+  # SECS/WIRE_PROMPT for the restore sends ride the `set` parser defaults (30m);
+  # reconcile's decision table keys the instruction-match on the reconcile arg.
+  SECS=$(INTERVAL="$secs_arg" python3 -c '
+import os, re
+tok = os.environ["INTERVAL"].strip()
+m = re.fullmatch(r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?", tok)
+h, mnt, s = (int(g) if g else 0 for g in m.groups()) if m and any(m.groups()) else (None, None, None)
+if h is None:
+    u = {"s": 1, "m": 60, "h": 3600}.get(tok[-1:].lower())
+    try: secs = int(float(tok[:-1]) * u) if u and float(tok[:-1]) > 0 else None
+    except (ValueError, TypeError): secs = None
+else: secs = h * 3600 + mnt * 60 + s
+print(secs if secs else "BAD")') || SECS="BAD"
+  [ "$SECS" != "BAD" ] || { echo "REFUSED: unusable reconcile interval '$secs_arg'"; exit 3; }
+  WIRE_PROMPT="Run the ACD watch-shift: read $instr and follow it exactly (ESTOP check, STATE read first, watcher arm/check, auto-stop)"
+  decision=$(loop_decision "$ROW_ST") || decision=$?
+  case "$decision" in
+    HOLD:*|REFUSE:*|FATAL:*) echo "ROW: $decision"; exit "$([ "${decision%%:*}" = REFUSE ] && echo 3 || echo 0)";;
+  esac
+  action="${decision##*|}"   # decision format: "<one-line report>|<send action>"; no "|" = no send
+  echo "ROW: ${decision%%|*}"
+  # --- cron verification AFTER the row table, BEFORE any restore send (dir 19: idempotent) ---
+  if [ "${ARO_RECONCILE_SKIP_CRON:-0}" != "1" ]; then
+    reconcile_cron_state
+  fi
+  case "$decision" in *\|*) ;; *) echo "VERDICT: reconciled"; exit 0;; esac
+  # --- perform the restore through the bounded send+confirm path (one action) ---
+  ARO_RESTORE_ACTION="$action"
+  return 0
+}
+loop_decision() {  # loop_decision <raw-status> -> one-line decision; ACTION:<text>|<send-text> when a restore send is due
+  local st="$1"
+  case "$st" in
+    active)
+      if check_loop_row "$WIRE_PROMPT" "$SECS" active; then echo "no-op: own loop active and correct"
+      else echo "wrong-instruction-or-interval — replace ONCE|set"; fi;;
+    paused)
+      local origin marker_state lifecycle
+      origin=$(meta_value "loop:$SESSION_ID.pause_origin") || { echo "FATAL: pause_origin read failed" >&2; exit 2; }
+      if [ -z "$origin" ]; then echo "HOLD: paused unmarked (manual/user pause) — never resumed"; return 0; fi
+      marker_state=$(json_field "$origin" actor) || { echo "FATAL: pause_origin malformed" >&2; exit 2; }
+      [ "$marker_state" = "auto" ] || { echo "HOLD: pause origin actor '$marker_state' — not auto-resumable"; return 0; }
+      lifecycle=$(STATE_LIFECYCLE)
+      [ "$lifecycle" = "executing" ] || { echo "REFUSE: pause origin auto but STATE lifecycle '$lifecycle' disagrees — operator notify (never a PASS)"; return 0; }
+      case "$ROW_PAUSED_REASON" in
+        *"tick budget exhausted"*)
+          echo "budget-exhausted — re-set with max_ticks=0 in the SAME step (never a bare resume, dir 9)|set";;
+        *)
+          echo "schedule pause (auto origin, STATE executing) — resume ONCE|resume";;
+      esac;;
+    absent) echo "absent — arm once|set";;
+    cleared)
+      if [ -f "$SERVED/.cleared_rearm_used" ]; then echo "REFUSE: cleared already re-armed once (carrier marker present)"; return 0; fi
+      echo "cleared — re-arm ONCE (carrier: cleared_rearm_used marker)|set";;
+    done)
+      local lifecycle; lifecycle=$(STATE_LIFECYCLE)
+      if [ "$lifecycle" = "executing" ]; then echo "own-done + STATE executing (permitted continuation, R-C3/R-C4 class) — restore ONCE|set"
+      else echo "HOLD: own-done + STATE lifecycle '$lifecycle' — not a permitted continuation"; fi;;
+    *) echo "FATAL: unreadable raw status '$st' — fail-closed hold" >&2; exit 2;;
+  esac
+}
+reconcile_cron_state() {  # verify/arm the 11:01 return one-shot (dir 19: armed in advance, idempotent)
+  # FAIL-SOFT BY CONTRACT: the cron leg never aborts the reconcile (a cron-leg fault is an
+  # operator-warning verdict, not a row-restore refusal). set +e for the whole leg; every
+  # outcome prints its one-line verdict and returns 0.
+  local want11="$CRON_NAME_PREFIX""return-1101" found when
+  set +e
+  found=$(own_cron_jobs 2>/dev/null | grep -F " $want11" | head -1)
+  if [ -n "$found" ]; then
+    echo "CRON: 11:01 return one-shot present ($found)"; set -e; return 0
+  fi
+  echo "CRON: 11:01 return one-shot NOT present in cron list (list parse: $(own_cron_jobs >/dev/null 2>&1 && echo ok || echo FAULT — foreign jobs untouched, verdict below))"
+  if [ "${INSTALL_TEST_MODE:-0}" = "1" ]; then
+    echo "CRON: test mode: arm recorded in served marker only (no live cron)"
+    : > "$SERVED/.cron_1101_armed" 2>/dev/null
+    set -e; return 0
+  fi
+  when=$(window_next_applicable_workday) || when="unparsable-clock"
+  "$HERMES_BIN" cron create --name "$want11" \
+    --timezone Europe/Warsaw --grace-minutes 5 --deliver "platform:$OWN_CHAT_ID" \
+    "$when" "aro ${ARO_CAMPAIGN_ID:-aro} reconcile tick: campaign id ${ARO_CAMPAIGN_ID:-aro}" >/dev/null 2>&1
+  if [ $? -eq 0 ] && cron_arm_confirm "$want11"; then
+    echo "CRON: 11:01 return one-shot ARMED + installation confirmed for $when"
+  else
+    echo "CRON: arm FAILED/UNCONFIRMED — advance operator warning (dir 19)"
+  fi
+  set -e
+  return 0
+}
 # --- dispatch table: command -> send text --------------------------------------
 # lig t1 deferred-install protocol: `set --after-idle [BUDGET_SECS] <instr> [interval]`
 # arms the detached scheduler (params + intent, NO send); `set --idle-gated <instr>
@@ -285,6 +604,30 @@ s2_fallback_idle() {
 # unchanged for existing callers). Exit codes: 0 ok/ALREADY/ARMED, 1 no-confirmation,
 # 2 environment, 3 refused.
 INTERVAL=""; INSTR=""; SET_MODE="legacy"
+# `hash-pin` (dir 23): write/refresh the served runtime_shas.json — the ONLY pinning mechanism;
+# covers the controller (+ scheduler and receipt_waiter.sh WHEN THEY EXIST — dir 22). Every
+# consumer re-verifies its own SHA against this record and refuses exit 2 on mismatch.
+cmd_hash_pin() {
+  local rec="$SERVED/runtime_shas.json" h p
+  for f in campaign_controller.sh install_scheduler.sh receipt_waiter.sh; do
+    p="$(cd "$(dirname "$0")" && pwd)/$f"
+    [ -f "$p" ] || continue   # receipt_waiter.sh is t3 — covered only when it exists (dir 22)
+    h=$(shasum -a 256 "$p" 2>/dev/null | awk '{print $1}') || { echo "FATAL: cannot hash $p" >&2; exit 2; }
+    python3 - "$rec" "$f" "$h" <<'PY'
+import json, os, sys
+path, name, h = sys.argv[1:]
+try: rec = json.load(open(path))
+except Exception: rec = {}
+rec[name] = h
+tmp = path + ".tmp.%d" % os.getpid()
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w") as f: json.dump(rec, f, indent=1); f.flush(); os.fsync(f.fileno())
+os.replace(tmp, path)
+PY
+  done
+  chmod 600 "$rec" 2>/dev/null || true
+  echo "HASH-PIN ok: $rec refreshed (controller$( [ -f "$(dirname "$0")/install_scheduler.sh" ] && echo ' + scheduler' )$( [ -f "$(dirname "$0")/receipt_waiter.sh" ] && echo ' + receipt_waiter' ))"
+}
 case "$CMD" in
   set)
     FIRST="${3:?usage: … set [--after-idle [BUDGET_SECS]|--idle-gated] <instruction-path> [interval]}"
@@ -325,16 +668,59 @@ print(secs if secs else "BAD")') || SECS="BAD"
     [ "$SECS" -ge "$MIN_INTERVAL_SECS" ] || { echo "REFUSED: interval ${SECS}s below loops.min_interval_seconds ($MIN_INTERVAL_SECS); set would silently raise it (loops.py:455) and interval==requested verification would be impossible"; exit 3; }
     TEXT="/loop $INTERVAL Run the ACD watch-shift: read $INSTR and follow it exactly (ESTOP check, STATE read first, watcher arm/check, auto-stop) --later --forever";;
   status) TEXT="/loop status";; pause) TEXT="/loop pause";; resume) TEXT="/loop resume";; stop) TEXT="/loop stop";;
-  *) echo "REFUSED: command '$CMD' not whitelisted (set|status|pause|resume|stop)"; exit 3;;
+  reconcile)
+    # usage: campaign_controller.sh <served> reconcile [session|cron|detached] <instruction-path> [interval]
+    # RECONCILE_SURFACE env overrides; a literal surface word as arg 3 selects the surface,
+    # otherwise arg 3 IS the instruction (session surface implied).
+    RARG="${3:-}"
+    case "$RARG" in session|cron|detached) RECONCILE_SURFACE="${RECONCILE_SURFACE:-$RARG}"; RINSTR="${4:-}"; RINTERVAL="${5:-30m}";;
+      *) RECONCILE_SURFACE="${RECONCILE_SURFACE:-session}"; RINSTR="$RARG"; RINTERVAL="${4:-30m}";;
+    esac
+    cmd_reconcile "$RECONCILE_SURFACE" "$RINSTR" "$RINTERVAL"
+    # cmd_reconcile returns 0 with ARO_RESTORE_ACTION set when a restore send is due; a
+    # restore rides THIS invocation's bounded send+confirm path below — the same machinery,
+    # the same poll budget, one action per reconcile (exactly-once per seam).
+    INSTR="$RINSTR"
+    INTERVAL="$RINTERVAL"; SECS=""
+    case "$ARO_RESTORE_ACTION" in
+      set)    TEXT="/loop $INTERVAL Run the ACD watch-shift: read $INSTR and follow it exactly (ESTOP check, STATE read first, watcher arm/check, auto-stop) --later --forever";;
+      resume) TEXT="/loop resume";;
+      *) echo "FATAL: unusable restore action '$ARO_RESTORE_ACTION'"; exit 2;;
+    esac
+    WIRE_PROMPT="Run the ACD watch-shift: read $INSTR and follow it exactly (ESTOP check, STATE read first, watcher arm/check, auto-stop)"
+    RESTORE_CONFIRM_CASE=1;;
+  hash-pin) cmd_hash_pin; exit 0;;
+  *) echo "REFUSED: command '$CMD' not whitelisted (set|status|pause|resume|stop|reconcile|hash-pin)"; exit 3;;
 esac
 [ "$CMD" != "set" ] || case "$SET_MODE" in legacy|after-idle|idle-gated) ;; *) echo "REFUSED: unusable set mode '$SET_MODE'"; exit 3;; esac
 WIRE_PROMPT="Run the ACD watch-shift: read $INSTR and follow it exactly (ESTOP check, STATE read first, watcher arm/check, auto-stop)"  # EXACT key for check_loop_row (a substring once let a prefix misclassify)
+# aro t1 reconcile restore: SECS was parsed in cmd_reconcile; the legacy `WIRE_PROMPT` line
+# above re-derives the identical text (INSTR was set in the reconcile dispatch arm), so
+# check_loop_row's EXACT key matches for both the pre-check and the confirmation poll.
+# ONLY set/reconcile need SECS — status/pause/resume/stop must NOT parse the (empty) INTERVAL
+# or they would exit 3 before running (the ROWS regression this guard fixes).
+if [ "$CMD" = "set" ] || [ "$CMD" = "reconcile" ]; then
+  [ -n "$SECS" ] || SECS=$(INTERVAL="$INTERVAL" python3 -c '
+import os, re
+tok = os.environ["INTERVAL"].strip()
+m = re.fullmatch(r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?", tok)
+h, mnt, s = (int(g) if g else 0 for g in m.groups()) if m and any(m.groups()) else (None, None, None)
+if h is None:
+    u = {"s": 1, "m": 60, "h": 3600}.get(tok[-1:].lower())
+    try: secs = int(float(tok[:-1]) * u) if u and float(tok[:-1]) > 0 else None
+    except (ValueError, TypeError): secs = None
+else: secs = h * 3600 + mnt * 60 + s
+print(secs if secs else "BAD")') || SECS="BAD"
+  [ "$SECS" != "BAD" ] || { echo "REFUSED: unusable interval '$INTERVAL'"; exit 3; }
+fi
 # r6 R6-4: PRE-SEND durable validation — a PRESENT row unparseable or status not active|paused refuses exit 2 BEFORE any node invocation. "cleared" is wire-WRITTEN on BOTH rows (loops.py:274-279 stop => audit-preserving; has_loop() = active|paused at :384 — absent-equivalent, same as row_state's mapping).
 for PREF in loop heartbeat; do
   PRAW=$(meta_value "$PREF:$SESSION_ID") || exit 2
   [ -n "$PRAW" ] || continue
   PST=$(json_field "$PRAW" status) || { echo "FATAL: malformed durable row for $PREF:$SESSION_ID (json unparsable)" >&2; exit 2; }
-  case "$PST" in active|paused|cleared) ;; *) echo "FATAL: malformed durable row for $PREF:$SESSION_ID (status not active|paused)" >&2; exit 2;; esac
+  # aro t1: reconcile already classified the RAW row (done/cleared are restore classes for it);
+  # the legacy send-path validation must not abort a reconcile restore on those statuses.
+  case "$PST" in active|paused|cleared) ;; *) [ "$CMD" = "reconcile" ] || { echo "FATAL: malformed durable row for $PREF:$SESSION_ID (status not active|paused)" >&2; exit 2; } ;; esac
 done
 
 # --- set step 0: durable pre-check BEFORE any send ------------------------------
@@ -349,7 +735,15 @@ if [ "$CMD" = "set" ]; then  # FOREIGN live loop is never silently replaced (loo
   fi
   LOOP_ST=$(row_state loop) || exit 2
   if [ "$LOOP_ST" != "absent" ] && ! check_loop_row "$WIRE_PROMPT" "$SECS" paused; then
-    echo "REFUSED: foreign loop:<$SESSION_ID> timer is $LOOP_ST (prompt/interval differ) — left in place"; exit 3
+    # aro t1 reconcile restore: the reconcile decision table ALREADY classified this row
+    # (paused-auto/executing → its own restore; unmarked/foreign/disagreeing → HOLD/REFUSE
+    # before any send). A plain `set` keeps the strict foreign-row refusal; a reconcile
+    # restore `set` reports the re-arm instead (still one action, still own rows only).
+    if [ "${RESTORE_CONFIRM_CASE:-0}" = "1" ]; then
+      echo "RESTORE: re-arm issued for loop:<$SESSION_ID> (previous raw status: $LOOP_ST — reconcile-classified)"
+    else
+      echo "REFUSED: foreign loop:<$SESSION_ID> timer is $LOOP_ST (prompt/interval differ) — left in place"; exit 3
+    fi
   fi
   # --- idle-gated: the decision table gates EVERY send; busy refuses exit 3 immediately ---
   if [ "$SET_MODE" = "idle-gated" ]; then
@@ -448,9 +842,30 @@ NODE="$(command -v node 2>/dev/null || true)"
 [ -n "$NODE" ] || { for c in "$HOME"/.hermes/tools/node-*/bin/node; do [ -x "$c" ] && NODE="$c" && break; done; }
 [ -n "$NODE" ] || { echo "FATAL: node not found"; exit 2; }
 [ -n "${CHAT_SEND_JS:-}" ] && [ -f "$CHAT_SEND_JS" ] || { echo "FATAL: CHAT_SEND_JS not pinned or missing"; exit 2; }
+# aro t1 send ledger (dir 24, AC6): every send attempt = one ledger line (target + verdict).
+# The verdict is patched after the bounded send below; the ATTEMPT line exists BEFORE the
+# send so a hang/kill can never lose the audit record (patch-on-complete, .tmp+rename).
+LEDGER="$SERVED/send_ledger.jsonl"
+LEDGER_TS=$(python3 -c 'import time;print("%.6f" % time.time())')
+printf '{"ts": "%s", "cmd": "%s", "target": "%s", "verdict": "attempted"}\n' "$LEDGER_TS" "$CMD" "$CAMPAIGN_CHAT_ID" >> "$LEDGER" 2>/dev/null || { echo "FATAL: cannot append send ledger" >&2; exit 2; }
+patch_ledger() {  # patch_ledger <verdict> — rewrite the ATTEMPTED line's verdict (last line)
+  local v="$1"
+  python3 - "$LEDGER" "$v" <<'PY'
+import json, os, sys
+path, verdict = sys.argv[1:]
+try:
+    lines = open(path).read().splitlines()
+    rec = json.loads(lines[-1]); rec["verdict"] = verdict
+    tmp = path + ".tmp.%d" % os.getpid()
+    with open(tmp, "w") as f: f.write("\n".join(lines[:-1] + [json.dumps(rec)]) + "\n"); f.flush(); os.fsync(f.fileno())
+    os.replace(tmp, path)
+except Exception:
+    pass  # the attempt line is already durable; a failed verdict patch must never fail the send
+PY
+}
 echo "== send to campaign chat $CAMPAIGN_CHAT_ID (runtime $ORCA_RUNTIME_ID, profile $ORCA_USER_DATA_PATH): $TEXT"
 # freshness baselines MUST be captured BEFORE the send (a later baseline could already contain the reply); stop already took its own above
-case "$CMD" in set|status|pause|resume) B_TAIL=$(read_tail);; esac
+case "$CMD" in set|status|pause|resume|reconcile) B_TAIL=$(read_tail);; esac
 # bounded send (SEND_TIMEOUT_SECS, default 60s); node stdio DETACHED: an orphaned child inheriting stdout/stderr would hold the caller's capture pipe open forever — judged by EXIT STATUS only. r6 R6-2 TWO-STAGE watchdog: SIGTERM at budget, SIGKILL after SEND_KILL_GRACE_SECS — a TERM-immune child must never wedge `wait`; the FATAL timeout verdict ALWAYS lands. r7 M2/r8 L206: knobs validated BEFORE the send, PURE-BASH on the RAW string (NO awk -v: BSD awk processes escapes, '5\60' validates as "50" while sleep sees the raw and dies -> watchdog disarmed) — a value sleep rejects would abort the watchdog subshell (set -e) BEFORE kill -TERM/KILL: silently DISARMS the timeout.
 SEND_TIMEOUT_SECS="${SEND_TIMEOUT_SECS:-60}"; SEND_KILL_GRACE_SECS="${SEND_KILL_GRACE_SECS:-2}"
 for KNOB in SEND_TIMEOUT_SECS SEND_KILL_GRACE_SECS; do
@@ -470,9 +885,10 @@ wait "$SEND_PID" 2>/dev/null; SEND_RC=$?
 kill "$WATCHDOG_PID" 2>/dev/null || true; wait "$WATCHDOG_PID" 2>/dev/null || true
 set -e
 if [ "$SEND_RC" -ne 0 ]; then  # verdict AFTER the bounded wait (r6 R6-2: the timeout must be OBSERVED, never raced)
-  case "$SEND_RC" in 143|137) echo "FATAL: send exceeded ${SEND_TIMEOUT_SECS}s (SEND_TIMEOUT_SECS) — node killed, exchange NOT counted";;
-    *) echo "FATAL: send failed (exit $SEND_RC) — exchange NOT counted";; esac; exit 1
+  case "$SEND_RC" in 143|137) echo "FATAL: send exceeded ${SEND_TIMEOUT_SECS}s (SEND_TIMEOUT_SECS) — node killed, exchange NOT counted"; patch_ledger "send-timeout";;
+    *) echo "FATAL: send failed (exit $SEND_RC) — exchange NOT counted"; patch_ledger "send-failed";; esac; exit 1
 fi
+patch_ledger "sent"
 # --- confirmation poll: ONE tracked process per command. The checker is one of THIS SCRIPT'S OWN functions (never caller data); its exit 2 is ENVIRONMENT: ABORT as exit 2 immediately, never demote it to a failed poll round.
 run_durable() {  # sets DURABLE_RC: 0 ok, 1 not-confirmed, 2 environment
   local fn="$1"; shift; set +e; ( "$fn" "$@" ); DURABLE_RC=$?; set -e
@@ -507,6 +923,20 @@ case "$CMD" in
     confirm '↻ Loop set' check_loop_row "$WIRE_PROMPT" "$SECS" active \
       && { echo "SET ok: durable loop:<$SESSION_ID> verified (prompt exact, interval $SECS numeric, active)"; echo "VERDICT: installed"; exit 0; }
     echo "FATAL: set not confirmed within budget ($POLL_N x ${POLL_SECS}s): no fresh native «↻ Loop set» + durable all-fields match — installation NOT counted"; echo "VERDICT: no-confirmation"; exit 1;;
+  reconcile)
+    # aro t1 restore confirmation: the reconcile restore reuses the `set` poll (durable
+    # all-fields verify) or the resume poll (tiebreak status), then appends the reconcile
+    # verdict lines. Exactly ONE restore action ran; a second reconcile re-evaluates.
+    if [ "$ARO_RESTORE_ACTION" = "resume" ]; then
+      confirm '▶ Loop resumed' : \
+        && { echo "RESUME ok: durable $TIEBREAK_PREFIX:<$SESSION_ID> verified active"; echo "VERDICT: restored"; exit 0; }
+      echo "FATAL: reconcile resume not confirmed within budget ($POLL_N x ${POLL_SECS}s)"; echo "VERDICT: no-confirmation"; exit 1
+    fi
+    confirm '↻ Loop set' check_loop_row "$WIRE_PROMPT" "$SECS" active \
+      && { echo "RESTORE ok: durable loop:<$SESSION_ID> verified (prompt exact, interval $SECS numeric, active)";
+           [ "$ROW_ST" = "cleared" ] && : > "$SERVED/.cleared_rearm_used"   # exactly-once carrier (dir 4/13)
+           echo "VERDICT: restored"; exit 0; }
+    echo "FATAL: reconcile restore not confirmed within budget ($POLL_N x ${POLL_SECS}s)"; echo "VERDICT: no-confirmation"; exit 1;;
   status)
     # R3 (r5): the first post-send read can be STALE (gateway lag) — settle vs the pre-send baseline (max 3 rounds) until the tail DIFFERS or is unchanged.
     SETTLE_N=$(( POLL_N < 3 ? POLL_N : 3 )); SETTLE=$(read_tail)
@@ -559,7 +989,10 @@ case "$CMD" in
     exit 0;;
   pause|resume)
     WANT=$([ "$CMD" = "pause" ] && echo paused || echo active); MARK=$([ "$CMD" = "pause" ] && echo '⏸ Loop paused' || echo '▶ Loop resumed')
-    confirm "$MARK" : && { echo "$CMD ok: durable $TIEBREAK_PREFIX:<$SESSION_ID> status=$WANT"; exit 0; }  # r6 R6-3: inline tiebreak re-checked EVERY round (a $(row_state …) helper dies only its subshell); abort exit 2 on the FIRST failed read
+    confirm "$MARK" : && { echo "$CMD ok: durable $TIEBREAK_PREFIX:<$SESSION_ID> status=$WANT";
+      # dir 8: every controller-performed pause records its ORIGIN (auto, cause, ts, lifecycle)
+      [ "$CMD" = "pause" ] && { write_pause_origin "$SESSION_ID" "controller-pause" || exit 2; echo "PAUSE-ORIGIN: recorded (auto, controller-pause, lifecycle $(STATE_LIFECYCLE))"; }
+      exit 0; }  # r6 R6-3: inline tiebreak re-checked EVERY round (a $(row_state …) helper dies only its subshell); abort exit 2 on the FIRST failed read
     echo "FATAL: $CMD not confirmed within budget ($POLL_N x ${POLL_SECS}s): no fresh native [$MARK] + durable $TIEBREAK_PREFIX:<$SESSION_ID> status=$WANT"; exit 1;;
   stop)
     # errexit-safe poll (HIGH-2/r2 M-B; r4 F5; r5 R1): the durable absence check is an INLINE capture re-check EVERY round — a $(row_state loop) helper
