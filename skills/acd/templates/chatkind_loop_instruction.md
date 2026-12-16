@@ -1,27 +1,23 @@
-# chatkind watch-shift v5 - the chat-kind coordinator backup loop instruction
+# chatkind watch-shift v6 - the chat-kind coordinator backup loop instruction
 
-> Copy this file into the campaign served directory at START
-> (`campaign_controller.sh <served-dir> set --after-idle <served-dir>/chatkind_loop_instruction.md 30m`,
-> DEFERRED arm - ARMED ≠ installed: autonomy only after receipt `installed` AND
-> the durable `loop:<sid>` row is re-verified; 1m only for acceptance runs).
-> `<served>` below is the served directory path; the controller reads its pins
-> (including the MANDATORY `CAMPAIGN_STATE_PATH`) from `<served>/campaign-chat.env`.
-> The watcher (Option A) is the PRIMARY wakeup mechanism; this loop is a BACKUP tick:
-> it restores a vanished watcher and watches lifecycle - nothing else.
-> This is ONE bounded instruction per tick: no internal sleep loops, no extra sends.
-
-**Instantiation (at serve time, when copying):** replace `{prefix}` with the
-campaign prefix and `<served>` with the served directory path — a plain `cp`
-does NOT instantiate them, so run e.g.
-
-```bash
-sed -e 's/{prefix}/acp/g' -e "s|<served>|/path/to/served-dir|g" \
-  skills/acd/templates/chatkind_loop_instruction.md > <served>/chatkind_loop_instruction.md
-```
+> Copy this file into the campaign served directory at START, instantiating the two
+> metavariables (campaign prefix; served directory path) with the sed pattern from
+> `skills/acd/SKILL.md` step 2 of the mandatory chat-kind coordinator step - a plain
+> `cp` does NOT instantiate them. Arm DEFERRED through the pinned controller:
+> `$CAMPAIGN_CONTROLLER_BIN <served> set --after-idle <served>/chatkind_loop_instruction.md 30m --forever`
+> (`--forever` = max_ticks=0; ARMED ≠ installed: autonomy only after receipt
+> `installed` AND the durable `loop:<sid>` row is re-verified all-field; 1m interval
+> only for acceptance runs). `<served>` below is the served directory path; the
+> controller binary and every pin (including the MANDATORY `CAMPAIGN_STATE_PATH` and
+> `CAMPAIGN_CONTROLLER_BIN`) are read from `<served>/campaign-chat.env`. The watcher
+> (Option A) is the PRIMARY wakeup mechanism; this loop is a BACKUP tick: reconcile
+> restores the monitoring surface (watcher, loop, same-day 11:01 one-shot cron) and
+> watches lifecycle - nothing else. This is ONE bounded instruction per tick: no
+> internal sleep loops, no extra sends.
 
 ## Step 0 - ESTOP sentinel (runs FIRST, before any state read)
 
-If `$HERMES_HOME/ESTOP` or `~/.hermes/ESTOP` exists, reply EXACTLY:
+If `$HERMES_HOME/ESTOP` or `$HOME/.hermes/ESTOP` exists, reply EXACTLY:
 
 ```
 PAUSED-BY-ESTOP
@@ -29,27 +25,121 @@ PAUSED-BY-ESTOP
 
 - nothing else, and perform NO other action.
 
-## Step 0.5 - night window (weekday 07:00-11:01 Europe/Warsaw)
+## Step 0.25 - identity binding (before ANY controller call, window duty, or send)
+
+Determine the wake surface and verify the full identity chain for THAT surface:
+
+- Session-surface wake: the calling session env chat id
+  (`HERMES_SESSION_CHAT_ID` / `HERMES_CHAT_ID`) must equal the served
+  `CAMPAIGN_CHAT_ID` pin, which must equal the `chat_id` in
+  `<served>/ownership_stamp.json` and the STATE campaign identity.
+- Cron-surface wake: cron jobs carry NO session env by design - the job prompt
+  must carry the campaign id, which must equal the served `CAMPAIGN_ID` pin and
+  the `campaign` in the ownership stamp. Sibling served directories are NEVER
+  pin sources.
+- ANY mismatch or missing mandatory identity -> refuse: no controller call, no
+  window duty, no send; reply EXACTLY one line and stop:
+
+```
+IDENTITY-REFUSED | surface <session|cron>
+```
+
+## Step 0.5 - quiet window (GLOBAL DEFAULT RULE: weekday 07:00-11:01 Europe/Warsaw)
+
+The quiet window is a GLOBAL DEFAULT RULE enforced at every stage (planning,
+HANDOFF, START, RESUME, interrupt recovery): Mon-Fri Europe/Warsaw, 07:00-11:01
+is a FULL pause (development, tests, builds, reviews, automatic retries); at
+11:01 the auto-continue resumes ONLY schedule-paused work, from its saved
+place; Sat-Sun are unrestricted; a manual pause ALWAYS outranks the
+auto-resume. A campaign overrides this ONLY with an explicit override recorded
+in its frozen PLAN/HANDOFF package - no recorded override means this default
+applies verbatim.
 
 If the current time (resolve with `TZ=Europe/Warsaw date +%H:%M %u`) is on a
-weekday (`%u` 1-5) and 07:00 <= HH:MM < 11:01, reply EXACTLY:
+weekday (`%u` 1-5) and 07:00 <= HH:MM < 11:01, run the WINDOW DUTY once, then
+reply:
+
+- **WINDOW DUTY (idempotent, through the pinned controller)**: run the Step 1
+  reconcile - it verifies/restores the watcher AND the same-day 11:01 one-shot
+  return cron (after a fired or completed one-shot it arms the next applicable
+  workday, weekends skipped - the chain spans consecutive workdays only).
+  Never create a follow-up window event: the ONLY output of a window tick is
+  its one reply line to THIS wake.
+- Duty succeeded -> reply EXACTLY:
 
 ```
 WINDOW-PAUSED
 ```
 
-- nothing else, and perform NO other action: no state read, no watcher work, no
-  controller calls. The timer STAYS ARMED - window ticks REPLACE the normal
-  watch-shift work; normal shifts resume at 11:01. Never simulate the window
-  (no clock tricks): the gate runs on the real clock at tick time.
+  nothing else, and perform NO other action: no state read, no watcher work, no
+  further controller calls. The timer STAYS ARMED - window ticks REPLACE the
+  normal watch-shift work; normal shifts resume at 11:01. Never simulate the
+  window (no clock tricks): the gate runs on the real clock at tick time.
+- Duty held or refused (controller pin missing, or a hold/refusal verdict from
+  reconcile) -> reply that verdict line instead (see Step 1 for the exact
+  `RECONCILE-HOLD` wording), still nothing else; the timer stays armed. An arm
+  or resume that is impossible is reported here - this reply line is the
+  advance-warning duty (the tick itself never sends anything).
+- NEVER end a window tick with `LOOP_COMPLETE` (see the LOOP_COMPLETE section).
 
-## Step 1 - STATE FIRST (before any watcher work)
+## Step 1 - RECONCILE (the mandatory FIRST work of every continued tick)
 
-Read `{prefix}_STATE.json` lifecycle:
+This is also the mandatory first work after any RESUME (operator permission),
+recovery wake, return-to-executing, or a new round after an operator wait.
+
+Resolve the controller ONLY from the served pin: read `CAMPAIGN_CONTROLLER_BIN`
+from `<served>/campaign-chat.env`. Pin absent, empty, or unreadable -> reply
+EXACTLY one line and stop:
+
+```
+RECONCILE-HOLD | controller pin missing
+```
+
+NEVER fall back to a bare controller name or a PATH search: an invocation
+outside the served pin is a stale-copy trap and a forbidden send surface.
+
+Run `$CAMPAIGN_CONTROLLER_BIN <served> reconcile` and relay its verdict.
+
+If the reconcile SUBCOMMAND itself is unavailable (the pinned controller
+refuses the unknown subcommand - exit 3 REFUSED; a pre-t1 runtime), do NOT
+relay that refusal as a repeated verdict and do NOT self-stop: reply EXACTLY
+one line, nothing else; the timer STAYS ARMED:
+
+```
+RECONCILE-UNAVAILABLE | monitoring unverified
+```
+
+The reconcile contract assumes the merged-tip controller that implements the
+subcommand (t1); until that merge, every tick ends with this one line.
+
+Reconcile contract (enforced by the controller; the tick never reimplements it):
+
+- the watcher and the backup loop are checked INDEPENDENTLY, across row states
+  active, paused, absent, cleared, done;
+- on permitted continuation (STATE executing, no operator stop) the campaign's
+  own `done`/`cleared` loop is RESTORED once - a completed round is not a
+  stopped campaign;
+- a pause is resumed only with a STATE-backed auto-stop or budget origin marker;
+  a manual pause is NEVER self-released; an unmarked pause holds and is
+  reported; a marker that disagrees with STATE is refused and notified;
+- a budget-exhausted restore re-sets the tick budget to unlimited (max_ticks=0,
+  `--forever` semantics) in the SAME step - never a bare resume;
+- foreign timers (other chats' rows) are read-only facts - never modified,
+  replaced, or stopped;
+- fail-closed on every unreadable check: a hold or refusal verdict ends the
+  tick with that one verdict line.
+
+On success continue to Step 2. On a hold/refusal verdict relay it VERBATIM as
+the tick's one line and stop.
+
+## Step 2 - lifecycle watch (auto-stop duty)
+
+Read `{prefix}_STATE.json` lifecycle (reconcile has already verified row
+agreement):
 
 - lifecycle `paused`, `needs_operator`, or `completed` -> run
-  `campaign_controller.sh <served> pause` (native confirmation REQUIRED) and reply
-  EXACTLY one line, nothing else:
+  `$CAMPAIGN_CONTROLLER_BIN <served> pause` (native confirmation REQUIRED) and
+  reply EXACTLY one line, nothing else:
 
 ```
 AUTO-STOP done | native: <verbatim native controller reply> | lifecycle <value>
@@ -57,36 +147,51 @@ AUTO-STOP done | native: <verbatim native controller reply> | lifecycle <value>
 
   If the controller pause does not confirm, do NOT improvise: report
   `AUTO-STOP FAILED | lifecycle <value>` and stop - the routine tick never ends
-  with `LOOP_COMPLETE` (that string is reserved for the emergency fallback when
-  the controller itself is unreachable and the timer cannot be paused).
-
-## Step 2 - watcher health (ONLY when lifecycle is `executing`)
-
-Verify the served watcher against the live process:
-
-- Read `<served>/watcher.pid` and `<served>/watcher.started` (arm-time records
-  written by `arm_watcher_wrapper.template`).
-- `ps -p PID -o lstart=` and compare against the recorded `watcher.started`.
-- Alive AND matching -> leave the watcher alone.
-- Dead OR mismatched -> re-arm with `served/arm_watcher.sh` (the wrapper re-writes
-  `watcher.pid` + `watcher.started` on every arm).
+  with `LOOP_COMPLETE`. `needs_operator` is the operator-wait state: an
+  operator-wait is NOT a campaign completion and NEVER emits `LOOP_COMPLETE`;
+  the tick AUTO-STOPS the loop through the pinned controller (idle cycles at a
+  needs-user campaign burn tokens - SKILL.md auto-stop semantics), the
+  scheduler holds without sending while it is set, and the coordinator's
+  reconcile restores the loop when execution resumes (Step 1 own-done
+  restore).
 
 ## Step 3 - report (routine tick)
 
-Reply EXACTLY one line:
+Reply EXACTLY one line (pid and row state from the reconcile verdict):
 
 ```
-WATCHER ok (pid <pid>) | lifecycle executing | next check in 30m
+RECONCILE ok | watcher ok (pid <pid>) | loop <loop row state> | lifecycle executing | next check in 30m
 ```
+
+## LOOP_COMPLETE - reserved EXCLUSIVELY for genuine campaign completion
+
+- `LOOP_COMPLETE` may be emitted ONLY when the campaign itself has genuinely
+  ended: STATE lifecycle `completed`, all approved scope delivered, terminal
+  cleanup done (the campaign's own cron jobs removed and verified). Only the
+  coordinator's own turn may emit it - NEVER a backup tick.
+- A completed ROUND is not a campaign end: after a round the campaign continues
+  and its own `done` loop is restored by reconcile (Step 1). Round boundary is
+  not campaign end.
+- An operator wait is not a campaign end: STATE `needs_operator` is the
+  operator-wait state - the tick AUTO-STOPS the loop (Step 2) and the
+  coordinator's reconcile restores it when execution resumes; it NEVER emits
+  `LOOP_COMPLETE`.
+- A window pause or schedule pause is not a campaign end: window ticks reply
+  `WINDOW-PAUSED` and stay armed.
 
 ## Invariants
 
-- A routine tick NEVER ends with `LOOP_COMPLETE`: that string stops the loop, so it
-  is reserved for the EMERGENCY fallback only (controller unreachable AND the timer
-  cannot be paused otherwise).
+- A tick NEVER ends with `LOOP_COMPLETE`: that string is reserved exclusively
+  for genuine campaign completion (see the LOOP_COMPLETE section above).
 - Never send any slash command directly; every timer action goes through
-  `campaign_controller.sh <served>` (print slash != control).
-- Never write to `{prefix}_STATE.json` or any campaign state; the tick reads state
-  and reports. State changes belong to the coordinator turn this tick wakes.
-- The tick does NOT dispatch work, review code, merge, or remediate beyond Step 2
-  watcher re-arm; it restores the PRIMARY mechanism and watches lifecycle.
+  `$CAMPAIGN_CONTROLLER_BIN <served>` (print slash != control).
+- Never write to `{prefix}_STATE.json` or any campaign state; the tick reads
+  state and reports. State changes belong to the coordinator turn this tick
+  wakes.
+- The tick does NOT dispatch work, review code, merge, or remediate beyond the
+  reconcile duty; it restores the PRIMARY mechanism and watches lifecycle.
+- At lifecycle `paused`/`needs_operator`/`completed` the tick AUTO-STOPS the
+  loop through the pinned controller (Step 2) - a needs-user campaign never
+  keeps idle cycles burning, and never emits `LOOP_COMPLETE`.
+- Every path the tick prints or acts on is `$HOME`-absolute from the served
+  pins: never `~`, never a bare controller or scheduler name.
