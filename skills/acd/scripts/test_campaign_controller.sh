@@ -2904,8 +2904,6 @@ echo "== aro t1: reconcile decision matrix (AC4) =="
 # helper: campaign STATE fixture (lifecycle field drives the STATE-agreement legs)
 seed_state_lifecycle() {  # seed_state_lifecycle <lifecycle> — §7-setup analog: STATE pin + runtime SHA record
   printf '{"schema_version": 2, "revision": 1, "lifecycle": "%s", "campaign": {"name": "aro", "prefix": "aro"}}' "$1" > "$ROOT/aro-state-$$.json"
-  sqlite3 "$FXSTATE" "UPDATE state_meta SET value = value WHERE key = 'loop:local-abc';" 2>/dev/null
-  STATE_PATH_FIXTURE="$ROOT/aro-state-$$.json"
   # append the pin to THIS fixture's env file (new_fixture wrote it fresh)
   grep -q CAMPAIGN_STATE_PATH "$S/campaign-chat.env" || printf "CAMPAIGN_STATE_PATH='%s'\n" "$ROOT/aro-state-$$.json" >> "$S/campaign-chat.env"
   # the hash-pin record is part of the setup surface (dir 23): reconcile refuses without it
@@ -2923,11 +2921,21 @@ recon_env() {  # reconcile session-surface env (identity chain must hold for its
   # FK_* fixture knobs are forwarded EXPLICITLY: a function-call prefix assignment persists in the
   # shell but is NOT exported — run_cc evals them onto the command; recon_env must do the same or
   # the controller subprocess (and its fake node) never sees them (the fixture-7 bug class).
+  # INSTALL_TEST_MODE is forwarded too (M6): a test that needs the test-mode cron seam passes it
+  # explicitly; without the forward it silently falls back to production behavior.
   env RECONCILE_SURFACE=session HERMES_SESSION_CHAT_ID=test-chat HERMES_SESSION_ID=local-abc \
     FK_NODE_LOG="${FK_NODE_LOG:-}" FK_READ_TEXT="${FK_READ_TEXT:-}" FK_FIRST_TEXT="${FK_FIRST_TEXT:-}" \
     FK_MUTATE_DB="${FK_MUTATE_DB:-}" FK_DB="${FK_DB:-}" FK_WIRE_STATUS="${FK_WIRE_STATUS:-}" SET_CONFIRM_POLL_N="${SET_CONFIRM_POLL_N:-}" \
-    SET_CONFIRM_POLL_SECS="${SET_CONFIRM_POLL_SECS:-}" "$@"
+    SET_CONFIRM_POLL_SECS="${SET_CONFIRM_POLL_SECS:-}" INSTALL_TEST_MODE="${INSTALL_TEST_MODE:-}" "$@"
 }
+# M5 (ocr r1): reset every matrix knob BEFORE the reconcile suite — function-call prefix
+# assignments persist in the shell across fixtures; without the reset the matrix is
+# order-dependent (a knob set by fixture N silently applies to fixture N+1).
+FK_NODE_LOG=""; FK_READ_TEXT=""; FK_FIRST_TEXT=""; FK_MUTATE_DB=""; FK_DB=""; FK_WIRE_STATUS=""
+SET_CONFIRM_POLL_N=""; SET_CONFIRM_POLL_SECS=""; INSTALL_TEST_MODE=""; FK_SHOW_FAIL=""; FK_SHOW_STATE=""
+FK_SHOW_UNSETTLED=""; FK_SHOW_TURNLAST=""; FK_SHOW_PLACERID=""; FK_SHOW_NORID=""; FK_SHOW_REALSHAPE=""
+FK_SHOW_NOJOURNAL=""; FK_DEL_LOOP_AFTER=""; FK_FLIP_BACK_AT=""; FK_MESSAGES=""; FK_EXIT1_NOTOKEN=""
+FK_NODE_LOG="" FK_DB="" FK_MUTATE_DB="" FK_READ_TEXT=""; unset SCHED_TZ 2>/dev/null || true
 
 INSTR=$(instr_for reconok)
 new_fixture "$(printf '%s' "$LOOP_ACTIVE_60" | sed 's/INSTR_PLACEHOLDER/INSTRRECON/')" ""
@@ -2968,7 +2976,7 @@ WP="Run the ACD watch-shift: read $INSTR and follow it exactly (ESTOP check, STA
 WESC="${WP//\'/\'\'}"
 sqlite3 "$FXSTATE" "INSERT INTO state_meta VALUES('loop:local-abc', json('{\"prompt\": \"\", \"status\": \"paused\", \"mode\": \"interval\", \"interval_seconds\": 60.0, \"ticks_fired\": 12, \"max_ticks\": 12, \"paused_reason\": \"tick budget exhausted (12/12)\"}'));"
 sqlite3 "$FXSTATE" "UPDATE state_meta SET value = json_set(value, '\$.prompt', json_quote('$WESC')) WHERE key = 'loop:local-abc';"
-sqlite3 "$FXSTATE" "INSERT INTO state_meta VALUES('loop:local-abc.pause_origin', json('{\"actor\": \"auto\", \"cause\": \"controller-pause\", \"timestamp\": 1.0, \"lifecycle_at_pause\": \"executing\"}'));"
+printf '{"loop_row": "loop:local-abc", "actor": "auto", "cause": "controller-pause", "timestamp": 1.0, "lifecycle_at_pause": "executing"}\n' > "$S/pause_origin.json"
 LOG="$ROOT/aro-recon3"; rm -f "$LOG"
 FK_NODE_LOG="$LOG" FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
   FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
@@ -2996,23 +3004,26 @@ INSTR=$(instr_for reconmiss)
 new_fixture "" ""
 seed_state_lifecycle planning
 sqlite3 "$FXSTATE" "INSERT INTO state_meta VALUES('loop:local-abc', json('{\"prompt\": \"p\", \"status\": \"paused\", \"mode\": \"interval\", \"interval_seconds\": 60.0, \"paused_reason\": \"window-paused\"}'));"
-sqlite3 "$FXSTATE" "INSERT INTO state_meta VALUES('loop:local-abc.pause_origin', json('{\"actor\": \"auto\", \"cause\": \"controller-pause\", \"timestamp\": 1.0, \"lifecycle_at_pause\": \"executing\"}'));"
+printf '{"loop_row": "loop:local-abc", "actor": "auto", "cause": "controller-pause", "timestamp": 1.0, "lifecycle_at_pause": "executing"}\n' > "$S/pause_origin.json"
 LOG="$ROOT/aro-recon5"; rm -f "$LOG"
 recon_env FK_NODE_LOG="$LOG" "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/aro-recon5.out" 2>&1; RC=$?
 assert "aro_recon_disagree_refuse_rc" 3 "$RC" "$(cat "$ROOT/aro-recon5.out")"
 assert_contains "aro_recon_disagree_refuse" "REFUSE: pause origin auto but STATE lifecycle" "$(cat "$ROOT/aro-recon5.out")"
 assert "aro_recon_disagree_no_send" 1 "$(send_logged "$LOG")"
 
-# (6) budget paused + STATE unknown (no STATE file) -> REFUSE class (fail-closed: lifecycle unknown)
+# (6) budget paused + STATE lifecycle PLANNING (disagrees with the auto marker's executing
+# origin) -> REFUSE class, exit 3, no send. The served pause_origin.json carrier is seeded
+# (loop_decision reads the served file — M1), STATE says planning: fail-closed refusal.
 INSTR=$(instr_for reconunk)
 new_fixture "" ""
-printf '{"schema_version": 2, "revision": 1, "lifecycle": "executing"}' > "$ROOT/aro-state-unknown-$$.json"
-printf "CAMPAIGN_STATE_PATH='%s'\nCAMPAIGN_HERMES_BIN='%s'\n" "$ROOT/aro-state-unknown-$$.json" "$BIN/fake-hermes" >> "$S/campaign-chat.env"
+printf '{"schema_version": 2, "revision": 1, "lifecycle": "executing"}' > "$ROOT/aro-state-planning-$$.json"
+printf "CAMPAIGN_STATE_PATH='%s'\nCAMPAIGN_HERMES_BIN='%s'\n" "$ROOT/aro-state-planning-$$.json" "$BIN/fake-hermes" >> "$S/campaign-chat.env"
 "$CC" "$S" hash-pin >/dev/null 2>&1
 # lifecycle in the STATE file disagrees with the auto marker's executing origin: REFUSE (dir 3/8)
-sed -i '' 's/"lifecycle": "executing"/"lifecycle": "planning"/' "$ROOT/aro-state-unknown-$$.json"
+sed -i '' 's/"lifecycle": "executing"/"lifecycle": "planning"/' "$ROOT/aro-state-planning-$$.json"
 sqlite3 "$FXSTATE" "INSERT INTO state_meta VALUES('loop:local-abc', json('{\"prompt\": \"p\", \"status\": \"paused\", \"mode\": \"interval\", \"interval_seconds\": 60.0, \"paused_reason\": \"tick budget exhausted (3/3)\"}'));"
-sqlite3 "$FXSTATE" "INSERT INTO state_meta VALUES('loop:local-abc.pause_origin', json('{\"actor\": \"auto\", \"cause\": \"auto-stop\", \"timestamp\": 1.0, \"lifecycle_at_pause\": \"executing\"}'));"
+# M1: the pause-origin carrier is the SERVED FILE — seed it (loop_decision reads this, not state_meta)
+printf '{"loop_row": "loop:local-abc", "actor": "auto", "cause": "auto-stop", "timestamp": 1.0, "lifecycle_at_pause": "executing"}\n' > "$S/pause_origin.json"
 LOG="$ROOT/aro-recon6"; rm -f "$LOG"
 recon_env FK_NODE_LOG="$LOG" "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/aro-recon6.out" 2>&1; RC=$?
 assert "aro_recon_state_unknown_refuse_rc" 3 "$RC" "$(cat "$ROOT/aro-recon6.out")"
@@ -3048,6 +3059,21 @@ assert_contains "aro_recon_cleared_rearm_line" "cleared — re-arm ONCE" "$(cat 
 # second reconcile: row is now active-correct -> no-op (the carrier matters on the NEXT cleared)
 recon_env FK_NODE_LOG="$ROOT/aro-recon8b" "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/aro-recon8b.out" 2>&1; RC=$?
 assert "aro_recon_cleared_second_noop_rc" 0 "$RC"
+assert_contains "aro_recon_cleared_second_noop_verdict" "no-op: own loop active and correct" "$(cat "$ROOT/aro-recon8b.out")"
+assert_contains "aro_recon_cleared_second_verdict_reconciled" "VERDICT: reconciled" "$(cat "$ROOT/aro-recon8b.out")"
+
+# (8b) M7 (ocr r1): SECOND cleared re-arm -> REFUSE (exit 3, no send) — the exactly-once carrier
+# gate. New fixture re-seeds cleared with the carrier marker already present.
+INSTR=$(instr_for reconclr2)
+new_fixture "" ""
+seed_state_lifecycle executing
+sqlite3 "$FXSTATE" "INSERT INTO state_meta VALUES('loop:local-abc', json('{\"prompt\": \"p\", \"status\": \"cleared\", \"mode\": \"interval\", \"interval_seconds\": 60.0}'));"
+: > "$S/.cleared_rearm_used"
+LOG="$ROOT/aro-recon8c"; rm -f "$LOG"
+recon_env FK_NODE_LOG="$LOG" "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/aro-recon8c.out" 2>&1; RC=$?
+assert "aro_recon_cleared_second_arm_refuse_rc" 3 "$RC" "$(cat "$ROOT/aro-recon8c.out")"
+assert_contains "aro_recon_cleared_second_arm_refuse_line" "REFUSE: cleared already re-armed once" "$(cat "$ROOT/aro-recon8c.out")"
+assert "aro_recon_cleared_second_arm_no_send" 1 "$(send_logged "$LOG")"
 
 # (9) own-done + STATE executing -> restore once (R-C3/R-C4 regression class)
 INSTR=$(instr_for recondone)
@@ -3171,7 +3197,7 @@ FK_NODE_LOG="$LOG" FK_DB="$FXSTATE" FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PR
   SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 recon_env "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/aro-recon16b.out" 2>&1 &
 P2=$!
 wait "$P1" 2>/dev/null; RC1=$?; wait "$P2" 2>/dev/null; RC2=$?
-SENDS=$(grep -c 'Run the ACD watch-shift' "$LOG" 2>/dev/null || echo 0)
+SENDS=$(grep -c 'Run the ACD watch-shift' "$LOG" 2>/dev/null); SENDS=${SENDS:-0}
 RACE_OK=0
 { [ "$RC1" = 0 ] && [ "$RC2" = 0 ]; } || { [ "$RC1$RC2" = "02" ] || [ "$RC1$RC2" = "20" ]; } && RACE_OK=1
 assert "aro_recon_race_one_won" 1 "$RACE_OK" "rc1=$RC1 rc2=$RC2 — one restore + one no-op/lock-refusal"
@@ -3211,7 +3237,7 @@ new_fixture "" ""
 seed_state_lifecycle executing
 LOG="$ROOT/aro-recon18"; rm -f "$LOG"
 FK_NODE_LOG="$LOG" FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
-  FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 \
+  FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
   SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 recon_env "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/aro-recon18.out" 2>&1; RC=$?
 assert "aro_recon_ledger_rc" 0 "$RC" "$(cat "$ROOT/aro-recon18.out")"
 LEDGER_LINES=$(wc -l < "$S/send_ledger.jsonl" 2>/dev/null | tr -d ' ')
@@ -3232,7 +3258,9 @@ OUTP=$(SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 FK_READ_TEXT='⏸ Loop pause
 assert "aro_pause_origin_pause_rc" 0 "$RC_P" "$OUTP"
 [ -f "$S/pause_origin.json" ] && assert "aro_pause_origin_file" 0 0 || assert "aro_pause_origin_file" 0 1 "controller pause must write the pause-origin marker"
 PO=$(python3 -c 'import json;print(json.load(open("'"$S"'/pause_origin.json")).get("actor",""))' 2>/dev/null)
-assert "aro_pause_origin_actor" "auto" "$PO"
+# H2 (ocr r1): the operator-facing `pause` subcommand records actor=manual — an auto-resume of a
+# manual pause is the R6-1 operator-intent-loss class and must never happen.
+assert "aro_pause_origin_actor" "manual" "$PO"
 
 # (20) reconcile cron: INSTALL_TEST_MODE writes the served marker, no live hermes call
 INSTR=$(instr_for recontestcron)
