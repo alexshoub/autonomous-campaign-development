@@ -24,7 +24,7 @@ POLL_N="${SET_CONFIRM_POLL_N:-12}"; POLL_SECS="${SET_CONFIRM_POLL_SECS:-5}"; MIN
 command -v sqlite3 >/dev/null 2>&1 || { echo "FATAL: sqlite3 CLI not found"; exit 2; }; command -v python3 >/dev/null 2>&1 || { echo "FATAL: python3 CLI not found"; exit 2; }
 # every required pin checked EXPLICITLY (exit 2), never a set -u abort (exit 1); ambient env IRRELEVANT (a leaked pin must not satisfy a deleted pin): unset BEFORE sourcing, re-check after.
 ENV_FILE="$SERVED/campaign-chat.env"
-[ -f "$ENV_FILE" ] || { echo "FATAL: campaign-chat.env missing: $ENV_FILE"; exit 2; }; unset CAMPAIGN_CHAT_ID ORCA_ASAR_DIR CHAT_SEND_JS ORCA_USER_DATA_PATH ORCA_CLI_PATH ORCA_RUNTIME_ID HERMES_STATE_DB HERMES_CHAT_ID 2>/dev/null || true
+[ -f "$ENV_FILE" ] || { echo "FATAL: campaign-chat.env missing: $ENV_FILE"; exit 2; }; unset CAMPAIGN_CHAT_ID ORCA_ASAR_DIR CHAT_SEND_JS ORCA_USER_DATA_PATH ORCA_CLI_PATH ORCA_RUNTIME_ID HERMES_STATE_DB HERMES_CHAT_ID CAMPAIGN_AUTO_PAUSE_TOKEN 2>/dev/null || true
 . "$ENV_FILE" || { echo "FATAL: cannot source $ENV_FILE (missing/malformed/bad quoting — ENVIRONMENT, not a fall-through to empty pins)"; exit 2; }
 for pin in CAMPAIGN_CHAT_ID ORCA_ASAR_DIR CHAT_SEND_JS ORCA_USER_DATA_PATH ORCA_CLI_PATH ORCA_RUNTIME_ID HERMES_STATE_DB; do [ -n "${!pin:-}" ] || { echo "FATAL: required pin $pin is unset/empty"; exit 2; }; done
 [ -f "$HERMES_STATE_DB" ] || { echo "FATAL: HERMES_STATE_DB not pinned or missing"; exit 2; }
@@ -73,7 +73,12 @@ os.environ["CONTROLLER_LOCK_FD"] = "42"
 # child class that a8m2 guards. Fix at the ONE reset-capable point in the chain: this python
 # (its signal() call overrides an inherited ignore); SIG_DFL survives the execv, so the pass-2
 # bash — and every subsequent send child — is TERM-able again.
-signal.signal(signal.SIGTERM, signal.SIG_DFL)
+# M1 (ocr r3): job-control-less async children get SIGINT AND SIGQUIT set to SIG_IGN too —
+# without the same reset the H1 `trap '...' INT` is a silent no-op on exactly the scheduler
+# path (ignores inherited on shell entry cannot be trapped or reset). HUP is NOT set to _IGN
+# by async bash (default TERM-able), so it needs no reset.
+for s in (signal.SIGTERM, signal.SIGINT, signal.SIGQUIT):
+    signal.signal(s, signal.SIG_DFL)
 os.execv(argv[0], argv)' "$SERVED/controller.lock" "$0" "$@"
 fi
 trap 'rm -f "$SERVED/controller.lock.claim" 2>/dev/null' EXIT  # holder cleanup (stale side-car after SIGKILL: pid-liveness check handles it)
@@ -383,6 +388,13 @@ write_pause_origin() {  # write_pause_origin <sid> <cause> <actor> — controlle
   # by reconcile (F3), so the writer MUST receive the true actor from the caller.
   local sid="$1" cause="$2" actor="$3" lifecycle now
   case "$actor" in manual|auto) ;; *) echo "FATAL: write_pause_origin actor must be manual|auto, got '$actor'" >&2; exit 2;; esac
+  # M3 (ocr r3) F3: a MANUAL marker must never be rewritten (contract: never rewritten/removed
+  # for a manual pause) — an auto write arriving after an operator pause must NOT downgrade it.
+  # The write is refused (kept manual); the CALLER decides whether to send at all.
+  if [ "$actor" = "auto" ] && [ -f "$SERVED/pause_origin.json" ]; then
+    EXISTING_ACTOR=$(json_field "$(cat "$SERVED/pause_origin.json" 2>/dev/null)" actor 2>/dev/null) || EXISTING_ACTOR=""
+    [ "$EXISTING_ACTOR" = "manual" ] && { echo "PAUSE-ORIGIN: kept (manual marker stands — auto pause must not overwrite a manual pause)"; return 0; }
+  fi
   lifecycle=$(STATE_LIFECYCLE)
   now=$(python3 -c 'import time;print("%.6f" % time.time())')
   python3 - "$SERVED/pause_origin.json" "$sid" "$cause" "$actor" "$lifecycle" "$now" <<'PY'
@@ -482,8 +494,10 @@ for j in jobs:
 ' "$CRON_NAME_PREFIX"
 }
 cron_arm_confirm() {  # cron_arm_confirm <expected-name> -> 0 iff a cron list parse finds it
+  # ocr r3 low: EXACT name-field match — a substring match would let a sibling job whose name
+  # embeds the token (…-return-1101-2 / …-return-1101-late) satisfy presence/confirmation.
   local want="$1" found
-  found=$(own_cron_jobs | grep -F " $want" | head -1)
+  found=$(own_cron_jobs | awk -v w="$want" '$2 == w { print; exit }')
   [ -n "$found" ]
 }
 # M3 (ocr r1): portable SHA-256 — shasum is macOS/Perl-only; Linux ships sha256sum. Pick by
@@ -614,7 +628,21 @@ cmd_reconcile() {
     exit 2
   fi
   case "$decision" in
-    HOLD:*|REFUSE:*|FATAL:*) echo "ROW: $decision"; exit "$([ "${decision%%:*}" = REFUSE ] && echo 3 || echo 0)";;
+    HOLD:*|REFUSE:*|FATAL:*)
+      # ocr r3 low: run the cron leg BEFORE a hold/refuse exit too (dir 19 promises the 11:01
+      # return one-shot armed/verified at EVERY lifecycle seam — a held/manual-paused campaign
+      # is exactly when the operator-return one-shot matters; the leg is fail-soft by contract),
+      # and end with a machine-readable VERDICT line (consumers key on it; exit code still
+      # distinguishes REFUSE=3 / HOLD=0).
+      if [ "${ARO_RECONCILE_SKIP_CRON:-0}" != "1" ]; then
+        reconcile_cron_state
+      fi
+      echo "ROW: $decision"
+      case "$decision" in
+        HOLD:*) echo "VERDICT: held"; exit 0;;
+        REFUSE:*) echo "VERDICT: refused"; exit 3;;
+        *) exit 2;;   # FATAL:* cannot appear here (captured above) — defensive
+      esac;;
   esac
   action="${decision##*|}"   # decision format: "<one-line report>|<send action>"; no "|" = no send
   echo "ROW: ${decision%%|*}"
@@ -692,7 +720,7 @@ reconcile_cron_state() {  # verify/arm the 11:01 return one-shot (dir 19: armed 
   # outcome prints its one-line verdict and returns 0.
   local want11="$CRON_NAME_PREFIX""return-1101" found when
   set +e
-  found=$(own_cron_jobs 2>/dev/null | grep -F " $want11" | head -1)
+  found=$(own_cron_jobs 2>/dev/null | awk -v w="$want11" '$2 == w { print; exit }')   # ocr r3 low: exact name-field match
   if [ -n "$found" ]; then
     echo "CRON: 11:01 return one-shot present ($found)"; set -e; return 0
   fi
@@ -779,7 +807,16 @@ case "$CMD" in
     [ "$SECS" != "BAD" ] || { echo "REFUSED: unusable interval '$INTERVAL'"; exit 3; }
     [ "$SECS" -ge "$MIN_INTERVAL_SECS" ] || { echo "REFUSED: interval ${SECS}s below loops.min_interval_seconds ($MIN_INTERVAL_SECS); set would silently raise it (loops.py:455) and interval==requested verification would be impossible"; exit 3; }
     TEXT="/loop $INTERVAL Run the ACD watch-shift: read $INSTR and follow it exactly (ESTOP check, STATE read first, watcher arm/check, auto-stop) --later --forever";;
-  status) TEXT="/loop status";; pause) TEXT="/loop pause";; resume) TEXT="/loop resume";; stop) TEXT="/loop stop";;
+  status) TEXT="/loop status";; resume) TEXT="/loop resume";; stop) TEXT="/loop stop";;
+  pause)
+    # M3 (ocr r3): gate EARLY (BEFORE any send machinery) — `--auto` is controller-internal,
+    # gated by the served CAMPAIGN_AUTO_PAUSE_TOKEN pin; ungated CLI invocation REFUSES exit 3.
+    if [ "${3:-}" = "--auto" ]; then
+      case "${CAMPAIGN_AUTO_PAUSE_TOKEN:-}" in
+        ""|"0"|"false") echo "REFUSED: pause --auto is controller-internal (window/auto-stop paths); set CAMPAIGN_AUTO_PAUSE_TOKEN in the served campaign-chat.env to enable it"; exit 3;;
+      esac
+    fi
+    TEXT="/loop pause";;
   reconcile)
     # usage: campaign_controller.sh <served> reconcile [session|cron|detached] <instruction-path> [interval]
     # RECONCILE_SURFACE env overrides; a literal surface word as arg 3 selects the surface,
@@ -803,6 +840,14 @@ case "$CMD" in
       case "$ARO_RESTORE_ACTION" in
         set) INTERVAL="$([ "${RESTORE_REPLACE_CONFIG:-0}" = "1" ] && echo "$RINTERVAL" || printf '%ss' "${ROW_INTERVAL_SECS%.*}")";;
       esac
+    fi
+    # M2 (ocr r3): a /loop <interval> restore send is due — enforce the SAME
+    # MIN_INTERVAL_SECS bound plain `set` enforces (the gateway silently RAISES sub-minimum
+    # intervals, loops.py:455, so a below-minimum re-arm could never confirm: silent durable
+    # config drift + a misleading no-confirmation after the full poll budget).
+    if [ "$ARO_RESTORE_ACTION" = "set" ]; then
+      RSECS=$(parse_interval_secs "$INTERVAL") || RSECS="BAD"
+      { [ "$RSECS" != "BAD" ] && [ "$RSECS" -ge "$MIN_INTERVAL_SECS" ]; } || { echo "REFUSED: restore/replace interval '$INTERVAL' unusable or below loops.min_interval_seconds ($MIN_INTERVAL_SECS) — gateway would silently raise it (loops.py:455); no send"; exit 3; }
     fi
     case "$ARO_RESTORE_ACTION" in
       set)    TEXT="/loop $INTERVAL Run the ACD watch-shift: read $INSTR and follow it exactly (ESTOP check, STATE read first, watcher arm/check, auto-stop) --later --forever";;
@@ -957,15 +1002,30 @@ LEDGER_TS=$(python3 -c 'import time;print("%.6f" % time.time())')
 # ocr r1 low: build the record via python json.dumps (NOT raw printf interpolation) — a quote or
 # backslash inside CAMPAIGN_CHAT_ID (a served env pin) must not yield malformed JSON that would
 # break patch_ledger's json.loads.
-# ocr r2 low: the ledger carries target chat ids — create it 0600 like every sibling served
-# carrier (pause_origin.json, runtime_shas.json, install intent), not umask-wide.
+# ocr r2+r3 low: the ledger carries target chat ids — create it 0600 ATOMICALLY via
+# os.open(O_CREAT|O_APPEND, 0o600) (no umask-wide >> window, no post-hoc chmod), and cap the
+# file at the last 200 records (bounded audit trail under the single-flight lock).
 CMD="$CMD" TARGET_CHAT="$CAMPAIGN_CHAT_ID" LEDGER_TS="$LEDGER_TS" python3 -c '
-import json, os
+import json, os, sys
+path = sys.argv[1]
 rec = {"ts": float(os.environ["LEDGER_TS"]), "cmd": os.environ["CMD"],
        "target": os.environ["TARGET_CHAT"], "verdict": "attempted"}
-print(json.dumps(rec))
-' >> "$LEDGER" 2>/dev/null || { echo "FATAL: cannot append send ledger" >&2; exit 2; }
-chmod 600 "$LEDGER" 2>/dev/null || true
+fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+try:
+    os.write(fd, (json.dumps(rec) + "\n").encode())
+finally:
+    os.close(fd)
+try:  # bounded audit: keep the newest 200 records when the file grows past 400 lines
+    lines = open(path).read().splitlines()
+    if len(lines) > 400:
+        tmp = path + ".tmp.%d" % os.getpid()
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try: os.write(fd, ("\n".join(lines[-200:]) + "\n").encode())
+        finally: os.close(fd)
+        os.replace(tmp, path)
+except OSError:
+    pass
+' "$LEDGER" || { echo "FATAL: cannot append send ledger" >&2; exit 2; }
 patch_ledger() {  # patch_ledger <verdict> — rewrite the ATTEMPTED line's verdict (last line)
   local v="$1"
   python3 - "$LEDGER" "$v" <<'PY'
@@ -1009,20 +1069,22 @@ if [ "$CMD" = "reconcile" ] && [ -n "${ARO_RESTORE_ACTION:-}" ]; then
     exit 0
   fi
 fi
-# bounded send (SEND_TIMEOUT_SECS, default 60s); node stdio DETACHED: an orphaned child inheriting stdout/stderr would hold the caller's capture pipe open forever — judged by EXIT STATUS only. r6 R6-2 TWO-STAGE watchdog: SIGTERM at budget, SIGKILL after SEND_KILL_GRACE_SECS — a TERM-immune child must never wedge `wait`; the FATAL timeout verdict ALWAYS lands. r7 M2/r8 L206: knobs validated BEFORE the send, PURE-BASH on the RAW string (NO awk -v: BSD awk processes escapes, '5\60' validates as "50" while sleep sees the raw and dies -> watchdog disarmed). M6 (ocr r2): decimals are validated then CEILED into whole 1s watchdog steps (SEND_TIMEOUT_STEPS/SEND_KILL_GRACE_STEPS) — the loop keeps integer arithmetic, a fractional value can no longer skip the loop and fire TERM at t≈0.
+# bounded send (SEND_TIMEOUT_SECS, default 60s); node stdio DETACHED: an orphaned child inheriting stdout/stderr would hold the caller's capture pipe open forever — judged by EXIT STATUS only. r6 R6-2 TWO-STAGE watchdog: SIGTERM at budget, SIGKILL after SEND_KILL_GRACE_SECS — a TERM-immune child must never wedge `wait`; the FATAL timeout verdict ALWAYS lands. r7 M2/r8 L206: knobs validated BEFORE the send, PURE-BASH on the RAW string (NO awk -v: BSD awk processes escapes, '5\60' validates as "50" while sleep sees the raw and dies -> watchdog disarmed). M6 (ocr r2)/M4 (ocr r3): decimals stay legal and the watchdog keeps EXACT-knob TERM timing; only the KILL-grace stage is ceil-stepped (see below).
 SEND_TIMEOUT_SECS="${SEND_TIMEOUT_SECS:-60}"; SEND_KILL_GRACE_SECS="${SEND_KILL_GRACE_SECS:-2}"
-# M6 (ocr r2): the knob validator accepts bare positive DECIMALS (lig contract: 0.5s timeouts are
-# exercised and must fire — r7m2/r8l206), but the sliced 1s-step watchdog loop does integer [ -lt ]
-# arithmetic: '60s'/backslashes/signs/zero stay FATAL, and each accepted value is CEILED to whole
-# 1s steps for the loop counters (0.5 -> 1 step) so the loop can never skip and TERM at t≈0. The
-# FATAL timeout verdict reports the ORIGINAL knob value.
+# M6 (ocr r2)/M4 (ocr r3): the validator keeps the bare-positive-decimal contract ('60s',
+# backslashes, signs, zero stay FATAL — the RAW string is what sleep sees); the watchdog keeps
+# EXACT-knob TERM timing (single `sleep "$SEND_TIMEOUT_SECS"`, decimals legal on GNU+BSD) and
+# the FATAL verdict reports the ORIGINAL knob value. Only the grace stage is ceil-stepped.
 for KNOB in SEND_TIMEOUT_SECS SEND_KILL_GRACE_SECS; do
   V="${!KNOB}"; BAD=0
   case "$V" in ""|*[!0-9.]*|*.*.*|.*|*.) BAD=1;; esac                          # empty/backslash/sign/suffix/>1 dot/dangling dot
   case "$V" in *[1-9]*) ;; *) BAD=1;; esac                                     # zero never disables the timeout
   [ "$BAD" = 0 ] || { echo "FATAL: $KNOB must be a bare positive decimal, got '$V'" >&2; exit 2; }
 done
-SEND_TIMEOUT_STEPS=$(python3 -c 'import math,sys; print(math.ceil(float(sys.argv[1])))' "$SEND_TIMEOUT_SECS")
+# M6 (ocr r2)/M4 (ocr r3): decimals stay contract-legal (r7m2/r8l206), and the watchdog keeps
+# EXACT-knob timing: the whole budget sleeps in ONE `sleep "$SEND_TIMEOUT_SECS"` (sleep accepts
+# decimals on GNU+BSD — TERM fires AT the knob, not ceil(knob)); only the LIVENESS POLLING is
+# sliced into 1s steps (controller-death exit), and the grace stage uses ceil steps.
 SEND_KILL_GRACE_STEPS=$(python3 -c 'import math,sys; print(math.ceil(float(sys.argv[1])))' "$SEND_KILL_GRACE_SECS")
 SEND_T0=$(python3 -c 'import time;print(time.time())')  # structural-rule (b): the opener must be timestamped AFTER THIS SEND, not process start (A5/OCR fix 1)
 CAMPAIGN_CHAT_ID="$CAMPAIGN_CHAT_ID" ORCA_ASAR_DIR="$ORCA_ASAR_DIR" ORCA_USER_DATA_PATH="$ORCA_USER_DATA_PATH" \
@@ -1038,7 +1100,7 @@ SEND_PID=$!
 # Worst-case orphan lifetime: ~1s. Two-stage semantics unchanged.
 CTRL_PID=$$
 ( exec 42>&-; \
-  T=0; while [ "$T" -lt "$SEND_TIMEOUT_STEPS" ]; do sleep 1 2>/dev/null; T=$((T+1)); kill -0 "$CTRL_PID" 2>/dev/null || exit 0; done; \
+  sleep "$SEND_TIMEOUT_SECS" 2>/dev/null; kill -0 "$CTRL_PID" 2>/dev/null || exit 0; \
   kill -TERM "$SEND_PID" 2>/dev/null; \
   G=0; while [ "$G" -lt "$SEND_KILL_GRACE_STEPS" ]; do sleep 1 2>/dev/null; G=$((G+1)); kill -0 "$CTRL_PID" 2>/dev/null || exit 0; done; \
   kill -KILL "$SEND_PID" 2>/dev/null ) </dev/null >/dev/null 2>&1 &
@@ -1160,7 +1222,9 @@ case "$CMD" in
     # the auto-resume arm in loop_decision is reachable in production, not only via hand-seeded
     # fixtures). Plain `pause` stays actor=manual (operator intent, NEVER auto-resumed).
     PAUSE_ACTOR="manual"; PAUSE_CAUSE="operator-pause"
-    if [ "${3:-}" = "--auto" ]; then PAUSE_ACTOR="auto"; PAUSE_CAUSE="window-auto-stop"; fi   # SERVED=$1 CMD=$2 → the flag rides $3
+    # M3 (ocr r3): the --auto GATE lives in the first dispatch (pre-send). Here: actor selection
+    # only. F3: write_pause_origin refuses to overwrite an existing manual marker.
+    if [ "${3:-}" = "--auto" ]; then PAUSE_ACTOR="auto"; PAUSE_CAUSE="window-auto-stop"; fi
     WANT=$([ "$CMD" = "pause" ] && echo paused || echo active); MARK=$([ "$CMD" = "pause" ] && echo '⏸ Loop paused' || echo '▶ Loop resumed')
     confirm "$MARK" : && { echo "$CMD ok: durable $TIEBREAK_PREFIX:<$SESSION_ID> status=$WANT";
       # dir 8: every controller-performed pause records its ORIGIN (actor, cause, ts, lifecycle)

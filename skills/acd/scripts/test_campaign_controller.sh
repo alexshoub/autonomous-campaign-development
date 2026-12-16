@@ -182,11 +182,14 @@ if [ -n "${FK_MUTATE_DB:-}" ] && [ -n "${FK_DB:-}" ]; then
     # M1/M3 (ocr r2): the write carries the ACTUAL wire interval (the first token of the
     # remainder IS the interval; convert m/h/s forms to seconds like parse_interval_secs) —
     # fixtures asserting durable-interval re-arms must see the real value, not a hardcoded 60.
+    # ocr r3 low: validate the token — unhandled forms (compound/fractional/plain-seconds/
+    # unknown unit) fail the fixture LOUDLY instead of asserting a wrong interval_seconds.
     WINT="${W%% *}"; case "$WINT" in
+      *[!0-9hms]*|[hms]) echo "FATAL: fixture WINT '$WINT' not a plain <num><h|m|s> token" >&2; exit 2;;
       *h) WSECS=$(( ${WINT%h} * 3600 ));;
       *m) WSECS=$(( ${WINT%m} * 60 ));;
       *s) WSECS=$(( ${WINT%s} ));;
-      *)  WSECS=60;;
+      *)  echo "FATAL: fixture WINT '$WINT' missing unit" >&2; exit 2;;
     esac
     # aro t1: FK_WIRE_STATUS emulates the gateway writing the row FRESH at send time — a restore
     # re-arm REPLACES the old row wholesale (M1, ocr r2: the old ON CONFLICT json_set merge kept
@@ -197,20 +200,23 @@ if [ -n "${FK_MUTATE_DB:-}" ] && [ -n "${FK_DB:-}" ]; then
     # sqlite3's stderr surfaces with a rc check.
     if [ -n "${FK_WIRE_STATUS:-}" ]; then
       case "$FK_WIRE_STATUS" in active|paused|cleared|done) ;; *) echo "FATAL: bad FK_WIRE_STATUS '$FK_WIRE_STATUS'" >&2; exit 2;; esac
-      printf -v MSQL "INSERT INTO state_meta VALUES(%s, json_object('prompt', %s, 'status', '%s', 'mode', 'interval', 'interval_seconds', %s, 'ticks_fired', 0, 'max_ticks', 0)) ON CONFLICT(key) DO UPDATE SET value = excluded.value;" "'$MKEY'" "'$WESC'" "$FK_WIRE_STATUS" "${WSECS}.0"
+      MKEYESC="${MKEY//\'/\'\'}"   # ocr r3 low: quote-double key like WESC
+      printf -v MSQL "INSERT INTO state_meta VALUES(%s, json_object('prompt', %s, 'status', '%s', 'mode', 'interval', 'interval_seconds', %s, 'ticks_fired', 0, 'max_ticks', 0)) ON CONFLICT(key) DO UPDATE SET value = excluded.value;" "'$MKEYESC'" "'$WESC'" "$FK_WIRE_STATUS" "${WSECS}.0"
       sqlite3 "$FK_DB" "$MSQL" || { echo "FATAL: fixture wire write failed (sqlite3 rc $?) — see SQL above" >&2; exit 2; }
     else
-      printf -v MSQL "INSERT INTO state_meta VALUES(%s, json_object('prompt', %s, 'status', 'active', 'mode', 'interval', 'interval_seconds', %s)) ON CONFLICT(key) DO UPDATE SET value = excluded.value;" "'$MKEY'" "'$WESC'" "${WSECS}.0"
+      MKEYESC="${MKEY//\'/\'\'}"
+      printf -v MSQL "INSERT INTO state_meta VALUES(%s, json_object('prompt', %s, 'status', 'active', 'mode', 'interval', 'interval_seconds', %s)) ON CONFLICT(key) DO UPDATE SET value = excluded.value;" "'$MKEYESC'" "'$WESC'" "${WSECS}.0"
       sqlite3 "$FK_DB" "$MSQL" || { echo "FATAL: fixture wire write failed (sqlite3 rc $?) — see SQL above" >&2; exit 2; }
     fi
   elif [ -n "${FK_DB:-}" ] && [ "${FK_NODE_MUTATE:-0}" = "1" ]; then
     # aro t1 A5: generic send-time mutation (gateway emulation for resume/stop shapes) — the row
     # must stay UNCHANGED through the controller's pre-send revalidation, then flip here.
     NKEY="${FK_MUTATE_DB%%|*}"; NREST="${FK_MUTATE_DB#*|}"; NFIELD="${NREST%%|*}"; NVAL="${NREST#*|}"
+    NKEYESC="${NKEY//\'/\'\'}"; NVALESC="${NVAL//\'/\'\'}"   # ocr r3 low: quote-double like WESC
     if [ "$NFIELD" = "status" ]; then
-      printf -v NSQL "UPDATE state_meta SET value = json_set(value, '\$.%s', json_quote('%s')) WHERE key = '%s';" "$NFIELD" "$NVAL" "$NKEY"
+      printf -v NSQL "UPDATE state_meta SET value = json_set(value, '\$.%s', json_quote('%s')) WHERE key = %s;" "$NFIELD" "$NVALESC" "'$NKEYESC'"
     else
-      printf -v NSQL "INSERT INTO state_meta VALUES('%s', json('{\"prompt\": \"\", \"status\": \"active\", \"mode\": \"interval\", \"interval_seconds\": 60.0}')) ON CONFLICT(key) DO UPDATE SET value = json_set(value, '\$.%s', json_quote('%s'));" "$NKEY" "$NFIELD" "$NVAL"
+      printf -v NSQL "INSERT INTO state_meta VALUES('%s', json('{\"prompt\": \"\", \"status\": \"active\", \"mode\": \"interval\", \"interval_seconds\": 60.0}')) ON CONFLICT(key) DO UPDATE SET value = json_set(value, '\$.%s', json_quote('%s'));" "$NKEYESC" "$NFIELD" "$NVALESC"
     fi
     sqlite3 "$FK_DB" "$NSQL" || { echo "FATAL: fixture node mutation failed (sqlite3 rc $?)" >&2; exit 2; }
   fi
@@ -3025,6 +3031,7 @@ LOG="$ROOT/aro-recon4"; rm -f "$LOG"
 recon_env FK_NODE_LOG="$LOG" "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/aro-recon4.out" 2>&1; RC=$?
 assert "aro_recon_unmarked_hold_rc" 0 "$RC" "$(cat "$ROOT/aro-recon4.out")"
 assert_contains "aro_recon_unmarked_hold" "HOLD: paused unmarked (manual/user pause)" "$(cat "$ROOT/aro-recon4.out")"
+assert_contains "aro_recon_unmarked_verdict" "VERDICT: held" "$(cat "$ROOT/aro-recon4.out")"
 assert "aro_recon_unmarked_no_send" 1 "$(send_logged "$LOG")"
 assert "aro_recon_unmarked_still_paused" "paused" "$(sqlite3 "$FXSTATE" "SELECT json_extract(value,'\$.status') FROM state_meta WHERE key='loop:local-abc';")"
 
@@ -3053,6 +3060,9 @@ printf '{"loop_row": "loop:local-abc", "actor": "auto", "cause": "auto-stop", "t
 LOG="$ROOT/aro-recon6"; rm -f "$LOG"
 recon_env FK_NODE_LOG="$LOG" "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/aro-recon6.out" 2>&1; RC=$?
 assert "aro_recon_state_unknown_refuse_rc" 3 "$RC" "$(cat "$ROOT/aro-recon6.out")"
+# ocr r3 low: pin the refusal WORDING (a wrong refusal branch reaching exit 3 must fail this cell)
+assert_contains "aro_recon_state_unknown_refuse_wording" "REFUSE: pause origin auto but STATE lifecycle 'planning' disagrees — operator notify (never a PASS)" "$(cat "$ROOT/aro-recon6.out")"
+assert_contains "aro_recon_state_unknown_verdict" "VERDICT: refused" "$(cat "$ROOT/aro-recon6.out")"
 assert "aro_recon_state_unknown_no_send" 1 "$(send_logged "$LOG")"
 
 # (7) absent -> arm once (restore set)
@@ -3299,11 +3309,16 @@ FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
 assert "aro_recon_testcron_marker_rc" 0 "$RC" "$(cat "$ROOT/aro-recon20.out")"
 [ -f "$S/.cron_1101_armed" ] && assert "aro_recon_testcron_marker" 0 0 || assert "aro_recon_testcron_marker" 0 1 "test-mode arm must leave the served marker"
 
-# (21) ocr r2 M5: `pause --auto` records actor=auto (window/auto-stop seam) — the auto-resume
-# arm becomes reachable in production; plain `pause` stays manual (fixture 19).
+# (21) ocr r2 M5 + ocr r3 M3: `pause --auto` records actor=auto (window/auto-stop seam) —
+# gated by the served CAMPAIGN_AUTO_PAUSE_TOKEN pin (controller-internal): ungated CLI call
+# REFUSES exit 3; with the pin the auto marker is written; plain `pause` stays manual (19).
 INSTR=$(instr_for reconpauseauto)
 new_fixture "" "$HB_ACTIVE_60"
 seed_state_lifecycle executing
+OUTGATED=$(SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 recon_env "$CC" "$S" pause --auto 2>&1); RC_GATED=$?
+assert "aro_pause_auto_ungated_refuse_rc" 3 "$RC_GATED" "$OUTGATED"
+assert_contains "aro_pause_auto_ungated_refuse_line" "controller-internal" "$OUTGATED"
+printf "CAMPAIGN_AUTO_PAUSE_TOKEN='%s'\n" "window-auto-stop-token" >> "$S/campaign-chat.env"
 OUTP=$(SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 FK_READ_TEXT='⏸ Loop paused: recon' FK_DB="$FXSTATE" FK_MUTATE_DB="heartbeat:local-abc|status|paused" recon_env "$CC" "$S" pause --auto 2>&1); RC_P=$?
 assert "aro_pause_auto_rc" 0 "$RC_P" "$OUTP"
 PO2=$(python3 -c 'import json;print(json.load(open("'"$S"'/pause_origin.json")).get("actor",""))' 2>/dev/null)
@@ -3348,12 +3363,116 @@ seed_state_lifecycle executing
 sqlite3 "$FXSTATE" "INSERT INTO state_meta VALUES('loop:local-abc', json('{\"prompt\": \"p\", \"status\": \"active\", \"mode\": \"interval\", \"interval_seconds\": 1800.0, \"ticks_fired\": 0, \"max_ticks\": 0}'));"
 # re-prompt the row to the EXACT wire prompt (the no-op class keys prompt equality too)
 WP2="Run the ACD watch-shift: read $INSTR and follow it exactly (ESTOP check, STATE read first, watcher arm/check, auto-stop)"
-sqlite3 "$FXSTATE" "UPDATE state_meta SET value = json_set(value, '\$.prompt', '$WP2') WHERE key='loop:local-abc';"
+WP2ESC="${WP2//\'/\'\'}"   # ocr r3 low: quote-double like WESC
+sqlite3 "$FXSTATE" "UPDATE state_meta SET value = json_set(value, '\$.prompt', json_quote('$WP2ESC')) WHERE key='loop:local-abc';"
 LOG="$ROOT/aro-recon24"; rm -f "$LOG"
 recon_env FK_NODE_LOG="$LOG" "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/aro-recon24.out" 2>&1; RC=$?
 assert "aro_recon_durable_interval_noop_rc" 0 "$RC" "$(cat "$ROOT/aro-recon24.out")"
 assert_contains "aro_recon_durable_interval_noop" "no-op: own loop active and correct" "$(cat "$ROOT/aro-recon24.out")"
 assert "aro_recon_durable_interval_no_send" 1 "$(send_logged "$LOG")"
+
+# (25) ocr r3 M2: below-minimum restore/replace interval -> REFUSE exit 3 BEFORE any send
+# (an explicit `reconcile ... 10s` on a stale-prompt row must hit the same MIN_INTERVAL_SECS
+# bound plain `set` enforces — gateway silently raises sub-minimum intervals, so no send).
+INSTR=$(instr_for reconminint)
+new_fixture "$(printf '%s' "$LOOP_ACTIVE_1800" | sed 's/INSTR_PLACEHOLDER/INSTRRECONMIN/')" ""
+seed_state_lifecycle executing
+LOG="$ROOT/aro-recon25"; rm -f "$LOG"
+recon_env FK_NODE_LOG="$LOG" "$CC" "$S" reconcile session "$INSTR" 10s > "$ROOT/aro-recon25.out" 2>&1; RC=$?
+assert "aro_recon_min_interval_refuse_rc" 3 "$RC" "$(cat "$ROOT/aro-recon25.out")"
+assert_contains "aro_recon_min_interval_refuse_line" "below loops.min_interval_seconds" "$(cat "$ROOT/aro-recon25.out")"
+assert "aro_recon_min_interval_no_send" 1 "$(send_logged "$LOG")"
+
+# (26) ocr r3 M5a: pre-send revalidation, concurrent-apply path — the fake gateway mutates the
+# row to active at its FIRST baseline read (fake-orca FK_MUTATE_DB, no FK_NODE_MUTATE), so by
+# the time the controller revalidates (paused -> active) the restore is already effective:
+# send withheld, ledger 'skipped-concurrent', VERDICT: reconciled.
+INSTR=$(instr_for reconconc)
+new_fixture "" ""
+seed_state_lifecycle executing
+sqlite3 "$FXSTATE" "INSERT INTO state_meta VALUES('loop:local-abc', json('{\"prompt\": \"p\", \"status\": \"paused\", \"mode\": \"interval\", \"interval_seconds\": 60.0, \"ticks_fired\": 3, \"max_ticks\": 0, \"paused_reason\": \"window-paused\"}'));"
+printf '{"loop_row": "loop:local-abc", "actor": "auto", "cause": "window-auto-stop", "timestamp": 1.0, "lifecycle_at_pause": "executing"}\n' > "$S/pause_origin.json"
+LOG="$ROOT/aro-recon26"; rm -f "$LOG"
+recon_env FK_NODE_LOG="$LOG" FK_READ_TEXT='▶ Loop resumed: recon' FK_DB="$FXSTATE" FK_MUTATE_DB="loop:local-abc|status|active" \
+  SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 \
+  "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/aro-recon26.out" 2>&1; RC=$?
+assert "aro_recon_concurrent_withhold_rc" 0 "$RC" "$(cat "$ROOT/aro-recon26.out")"
+assert_contains "aro_recon_concurrent_withhold_line" "send withheld" "$(cat "$ROOT/aro-recon26.out")"
+assert_contains "aro_recon_concurrent_withhold_verdict" "VERDICT: reconciled" "$(cat "$ROOT/aro-recon26.out")"
+python3 - "$S/send_ledger.jsonl" <<'PY'
+import json, sys, os
+try:
+    rec = json.loads(open(sys.argv[1]).read().splitlines()[-1])
+    os._exit(0 if rec.get("verdict") == "skipped-concurrent" else 1)
+except Exception:
+    os._exit(1)
+PY
+assert "aro_recon_concurrent_ledger" 0 $? "last ledger verdict must be skipped-concurrent"
+
+# (27) ocr r3 M5a: stale-classification path — the row moves to CLEARED between classification
+# and send (fake-orca mutates status|cleared at baseline): fail-closed FATAL exit 2, no send,
+# ledger 'stale-classification'.
+INSTR=$(instr_for reconcstale)
+new_fixture "" ""
+seed_state_lifecycle executing
+sqlite3 "$FXSTATE" "INSERT INTO state_meta VALUES('loop:local-abc', json('{\"prompt\": \"p\", \"status\": \"paused\", \"mode\": \"interval\", \"interval_seconds\": 60.0, \"ticks_fired\": 3, \"max_ticks\": 0, \"paused_reason\": \"window-paused\"}'));"
+printf '{"loop_row": "loop:local-abc", "actor": "auto", "cause": "window-auto-stop", "timestamp": 1.0, "lifecycle_at_pause": "executing"}\n' > "$S/pause_origin.json"
+LOG="$ROOT/aro-recon27"; rm -f "$LOG"
+recon_env FK_NODE_LOG="$LOG" FK_READ_TEXT='baseline tick' FK_DB="$FXSTATE" FK_MUTATE_DB="loop:local-abc|status|cleared" \
+  SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 \
+  "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/aro-recon27.out" 2>&1; RC=$?
+assert "aro_recon_stale_refuse_rc" 2 "$RC" "$(cat "$ROOT/aro-recon27.out")"
+assert_contains "aro_recon_stale_refuse_line" "loop row changed under reconcile" "$(cat "$ROOT/aro-recon27.out")"
+assert "aro_recon_stale_no_send" 1 "$(send_logged "$LOG")"
+python3 - "$S/send_ledger.jsonl" <<'PY'
+import json, sys, os
+try:
+    rec = json.loads(open(sys.argv[1]).read().splitlines()[-1])
+    os._exit(0 if rec.get("verdict") == "stale-classification" else 1)
+except Exception:
+    os._exit(1)
+PY
+assert "aro_recon_stale_ledger" 0 $? "last ledger verdict must be stale-classification"
+
+# (28) ocr r3 M5a: send-failed ledger verdict — the node exits 1 with a VERDICT-less fault
+# (FK_EXIT1_NOTOKEN), controller reports FATAL send failed, ledger patched to send-failed.
+INSTR=$(instr_for reconsendfail)
+new_fixture "$(printf '%s' "$LOOP_ACTIVE_1800" | sed 's/INSTR_PLACEHOLDER/INSTRRECONSF/')" ""
+seed_state_lifecycle executing
+LOG="$ROOT/aro-recon28"; rm -f "$LOG"
+FK_EXIT1_NOTOKEN=1 FK_NODE_LOG="$LOG" FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+  FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+  SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 recon_env "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/aro-recon28.out" 2>&1; RC=$?
+assert "aro_recon_send_failed_rc" 1 "$RC" "$(cat "$ROOT/aro-recon28.out")"
+assert_contains "aro_recon_send_failed_line" "send failed (exit 1)" "$(cat "$ROOT/aro-recon28.out")"
+python3 - "$S/send_ledger.jsonl" <<'PY'
+import json, sys, os
+try:
+    rec = json.loads(open(sys.argv[1]).read().splitlines()[-1])
+    os._exit(0 if rec.get("verdict") == "send-failed" else 1)
+except Exception:
+    os._exit(1)
+PY
+assert "aro_recon_send_failed_ledger" 0 $? "last ledger verdict must be send-failed"
+
+# (29) ocr r3 M5b: INT trap terminates the controller with exit 130 (and the child cleanup runs).
+# Drive a LONG confirm poll (stop with FK knobs that never confirm); the controller runs via
+# exec so $! IS the controller pid; SIGINT it once the send has landed (LOG has the send line),
+# while it sits in the never-confirming poll.
+INSTR=$(instr_for reconint)
+new_fixture "$(printf '%s' "$LOOP_ACTIVE_60" | sed 's/INSTR_PLACEHOLDER/INSTRRECONINT/')" ""
+seed_state_lifecycle executing
+LOG="$ROOT/aro-recon29"; rm -f "$LOG"
+env FK_NODE_LOG="$LOG" FK_READ_TEXT='poll tick (no stop marker)' FK_DEL_LOOP_AFTER="" \
+  SET_CONFIRM_POLL_N=30 SET_CONFIRM_POLL_SECS=1 PATH="$BIN:$PATH" \
+  bash -c 'exec "$0" "$1" "$2" "$3" "$4" "$5" "$6"' "$CC" "$S" stop > "$ROOT/aro-recon29.out" 2>&1 &
+INT_PID=$!
+INT_T0=$SECONDS
+until [ "$(grep -c '/loop stop' "$LOG" 2>/dev/null)" -ge 1 ] || [ $((SECONDS - INT_T0)) -ge 20 ]; do sleep 0.1; done
+sleep 0.5   # let it enter the confirm poll (past the send)
+kill -INT "$INT_PID" 2>/dev/null
+wait "$INT_PID" 2>/dev/null; RC_INT=$?
+assert "aro_recon_int_exit_130" 130 "$RC_INT" "INT must terminate the controller with 128+2"
 
 echo
 echo "SUMMARY: PASS=$PASS FAIL=$FAIL SKIP=$SKIP"
