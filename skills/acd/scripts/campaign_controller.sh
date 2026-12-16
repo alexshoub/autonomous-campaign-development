@@ -40,7 +40,7 @@ sqlite3 "file:${HERMES_STATE_DB}?mode=ro" "SELECT count(*) FROM sqlite_master;" 
 # on a DIFFERENT inode means the old holder still flocks a replaced file -> FATAL exit 2. WHY: two overlapping stops could both see loop=active and
 # both send — the loser falls through to the heartbeat handler and CLEARS a paused legacy heartbeat (R6-1 loss). BEFORE any state read.
 if [ -z "${CONTROLLER_LOCK_FD:-}" ]; then
-  exec python3 -c 'import fcntl, os, sys
+  exec python3 -c 'import fcntl, os, signal, sys
 lp, argv = sys.argv[1], sys.argv[2:]
 try:
     fd = os.open(lp, os.O_RDWR | os.O_CREAT, 0o600); os.set_inheritable(fd, True)
@@ -64,7 +64,17 @@ os.truncate(fd, 0); os.write(fd, str(os.getpid()).encode())  # claim for the nex
 with __import__("contextlib").suppress(FileNotFoundError): os.unlink(lp + ".claim")
 os.link(lp, lp + ".claim")  # side-car: the claim survives a mid-run delete+recreate of the lockfile
 os.dup2(fd, 42); os.close(fd)  # FIXED fd 42: the send child + watchdog get it CLOSED (fd 42 must not hold the lock past the run)
-os.environ["CONTROLLER_LOCK_FD"] = "42"; os.execv(argv[0], argv)' "$SERVED/controller.lock" "$0" "$@"
+os.environ["CONTROLLER_LOCK_FD"] = "42"
+# aro t1 (a8m2 orphan class): the scheduler launches the gated child through an async-subshell
+# exec chain, so the payload INHERITS SIG_IGN for SIGTERM (bash sets TERM to ignore in
+# job-control-less async subshells; execv preserves it; POSIX forbids a non-interactive shell
+# from resetting an inherited ignore). Result: a kill -TERM CHILD from the scheduler is a
+# permanent no-op against the gated controller and its descendants — the orphaned in-flight
+# child class that a8m2 guards. Fix at the ONE reset-capable point in the chain: this python
+# (its signal() call overrides an inherited ignore); SIG_DFL survives the execv, so the pass-2
+# bash — and every subsequent send child — is TERM-able again.
+signal.signal(signal.SIGTERM, signal.SIG_DFL)
+os.execv(argv[0], argv)' "$SERVED/controller.lock" "$0" "$@"
 fi
 trap 'rm -f "$SERVED/controller.lock.claim" 2>/dev/null' EXIT  # holder cleanup (stale side-car after SIGKILL: pid-liveness check handles it)
 # inner pass: the ambient fd must prove it IS this run's held lock (r9 RH1)
@@ -878,7 +888,18 @@ SEND_T0=$(python3 -c 'import time;print(time.time())')  # structural-rule (b): t
 CAMPAIGN_CHAT_ID="$CAMPAIGN_CHAT_ID" ORCA_ASAR_DIR="$ORCA_ASAR_DIR" ORCA_USER_DATA_PATH="$ORCA_USER_DATA_PATH" \
   42>&- "$NODE" "$CHAT_SEND_JS" "$CAMPAIGN_CHAT_ID" "$TEXT" </dev/null >/dev/null 2>&1 &
 SEND_PID=$!
-( exec 42>&-; sleep "$SEND_TIMEOUT_SECS"; kill -TERM "$SEND_PID" 2>/dev/null; sleep "$SEND_KILL_GRACE_SECS"; kill -KILL "$SEND_PID" 2>/dev/null ) </dev/null >/dev/null 2>&1 &
+# aro t1 (a8m2 orphan class): the watchdog must NOT outlive the controller. The scheduler's TERM
+# handler TERMs the controller FIRST-ish (child dies inside the 1s grace loop → its children
+# RE-PARENT immediately) so the handler's follow-up `pkill -KILL -P CHILD_PID` can MISS the
+# watchdog (nothing matches the dead pid anymore). Pure-sleep watchdogs then linger with the
+# controller's argv for the full budget (60s+) and a parent-process auditor sees an orphan.
+# FIX: slice the waits into 1s steps and EXIT as soon as the controller (=$PPID of this subshell)
+# is gone — worst-case orphan lifetime drops to ~1s. Two-stage semantics unchanged.
+( exec 42>&-; \
+  T=0; while [ "$T" -lt "$SEND_TIMEOUT_SECS" ]; do sleep 1 2>/dev/null; T=$((T+1)); kill -0 "$PPID" 2>/dev/null || exit 0; done; \
+  kill -TERM "$SEND_PID" 2>/dev/null; \
+  G=0; while [ "$G" -lt "$SEND_KILL_GRACE_SECS" ]; do sleep 1 2>/dev/null; G=$((G+1)); kill -0 "$PPID" 2>/dev/null || exit 0; done; \
+  kill -KILL "$SEND_PID" 2>/dev/null ) </dev/null >/dev/null 2>&1 &
 WATCHDOG_PID=$!
 set +e
 wait "$SEND_PID" 2>/dev/null; SEND_RC=$?
