@@ -100,6 +100,18 @@ outside the served pin is a stale-copy trap and a forbidden send surface.
 
 Run `$CAMPAIGN_CONTROLLER_BIN <served> reconcile` and relay its verdict.
 
+If the reconcile SUBCOMMAND itself is unavailable (the pinned controller
+refuses the unknown subcommand - exit 3 REFUSED; a pre-t1 runtime), do NOT
+relay that refusal as a repeated verdict and do NOT self-stop: reply EXACTLY
+one line, nothing else; the timer STAYS ARMED:
+
+```
+RECONCILE-UNAVAILABLE | monitoring unverified
+```
+
+The reconcile contract assumes the merged-tip controller that implements the
+subcommand (t1); until that merge, every tick ends with this one line.
+
 Reconcile contract (enforced by the controller; the tick never reimplements it):
 
 - the watcher and the backup loop are checked INDEPENDENTLY, across row states
@@ -135,8 +147,13 @@ AUTO-STOP done | native: <verbatim native controller reply> | lifecycle <value>
 
   If the controller pause does not confirm, do NOT improvise: report
   `AUTO-STOP FAILED | lifecycle <value>` and stop - the routine tick never ends
-  with `LOOP_COMPLETE`. `needs_operator` is the operator-wait state: it keeps
-  the loop armed and is never a self-stop.
+  with `LOOP_COMPLETE`. `needs_operator` is the operator-wait state: an
+  operator-wait is NOT a campaign completion and NEVER emits `LOOP_COMPLETE`;
+  the tick AUTO-STOPS the loop through the pinned controller (idle cycles at a
+  needs-user campaign burn tokens - SKILL.md auto-stop semantics), the
+  scheduler holds without sending while it is set, and the coordinator's
+  reconcile restores the loop when execution resumes (Step 1 own-done
+  restore).
 
 ## Step 3 - report (routine tick)
 
@@ -156,7 +173,9 @@ RECONCILE ok | watcher ok (pid <pid>) | loop <loop row state> | lifecycle execut
   and its own `done` loop is restored by reconcile (Step 1). Round boundary is
   not campaign end.
 - An operator wait is not a campaign end: STATE `needs_operator` is the
-  operator-wait state and the loop STAYS ARMED - never the self-stop marker.
+  operator-wait state - the tick AUTO-STOPS the loop (Step 2) and the
+  coordinator's reconcile restores it when execution resumes; it NEVER emits
+  `LOOP_COMPLETE`.
 - A window pause or schedule pause is not a campaign end: window ticks reply
   `WINDOW-PAUSED` and stay armed.
 
@@ -171,5 +190,8 @@ RECONCILE ok | watcher ok (pid <pid>) | loop <loop row state> | lifecycle execut
   wakes.
 - The tick does NOT dispatch work, review code, merge, or remediate beyond the
   reconcile duty; it restores the PRIMARY mechanism and watches lifecycle.
+- At lifecycle `paused`/`needs_operator`/`completed` the tick AUTO-STOPS the
+  loop through the pinned controller (Step 2) - a needs-user campaign never
+  keeps idle cycles burning, and never emits `LOOP_COMPLETE`.
 - Every path the tick prints or acts on is `$HOME`-absolute from the served
   pins: never `~`, never a bare controller or scheduler name.

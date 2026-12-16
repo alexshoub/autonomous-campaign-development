@@ -105,6 +105,7 @@ record any explicit override here; default applies when null}}
       `/…/orca-chat/app-out` shape - the ASAR app-out directory, never a
       guess), `CHAT_SEND_JS`, `ORCA_USER_DATA_PATH`, `ORCA_CLI_PATH`,
       `ORCA_RUNTIME_ID`, `HERMES_STATE_DB` (read-only use only),
+      `CAMPAIGN_ID` (the campaign id pin - the cron-surface identity anchor),
       `CAMPAIGN_STATE_PATH` (campaign STATE json - MANDATORY in production;
       creation is part of the normal START flow, no manual environment prep; a
       missing/unreadable pin ⇒ scheduler hold without send; skip ONLY via the
@@ -210,10 +211,11 @@ record any explicit override here; default applies when null}}
 - [ ] **Auto-stop invariant acknowledged**: the routine tick never ends with
       `LOOP_COMPLETE` - that string is reserved EXCLUSIVELY for genuine
       campaign completion (STATE `completed`, terminal cleanup verified); a
-      completed ROUND, an operator wait (STATE `needs_operator` keeps the
-      loop armed) or a window pause is NEVER a `LOOP_COMPLETE`; at
-      paused/needs_operator/completed lifecycle the tick runs
-      `$CAMPAIGN_CONTROLLER_BIN <served-dir> pause` and replies
+      completed ROUND, an operator wait (STATE `needs_operator` ⇒ the tick
+      AUTO-STOPS the loop and the coordinator's reconcile restores it on
+      resume - never a `LOOP_COMPLETE`) or a window pause is NEVER a
+      `LOOP_COMPLETE`; at paused/needs_operator/completed lifecycle the tick
+      runs `$CAMPAIGN_CONTROLLER_BIN <served-dir> pause` and replies
       `AUTO-STOP done | …`.
 - [ ] **Stop control proven**: `/loop stop` through the pinned controller on
       the same verified path answers `✓ Loop stopped.` (or
