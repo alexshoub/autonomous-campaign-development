@@ -189,10 +189,11 @@ record any explicit override here; default applies when null}}
       --after-idle` → ARMED (receipt `install_receipt.json`; ARMED ≠
       installed). (2) the scheduler launch mints THE `attempt_id` into
       `install_intent.json` — WAIT for it BOUNDED (poll ≤ the arming budget +
-      margin) for the attempt_id OF THIS ARM. (3) if the matching terminal
-      receipt (same `attempt_id`, status `installed`) has ALREADY appeared —
-      handle it directly (the loop-installation verification path); NO
-      waiter. (4) otherwise arm EXACTLY ONE tracked waiter
+      margin) for the attempt_id OF THIS ARM. (3) if a TERMINAL receipt for
+      THIS attempt_id has ALREADY appeared — handle it per its status
+      (`installed` → the loop-installation verification path; any other
+      terminal status → the corresponding handling above); NO waiter. (4)
+      otherwise arm EXACTLY ONE tracked waiter
       (`"$(dirname "$CAMPAIGN_CONTROLLER_BIN")/receipt_waiter.sh"
       <served-dir> <attempt-id>` — the SIBLING of the pinned controller;
       `background=true` + `notify_on_complete=true`) BEFORE the current turn
@@ -202,9 +203,26 @@ record any explicit override here; default applies when null}}
       and apply the recovery mechanism (re-arm with backoff, max 2, then
       `DEGRADED-OPERATOR` operator ping per the standing contract). (6)
       repeat this whole sequence on every new arm; the W2 tick duty STAYS:
-      re-arm while in-flight per Fence F6 — a present matching receipt, or
+      re-arm while in-flight per Fence F6 — a matching TERMINAL receipt, or
       an intent without an `attempt_id`, means NOTHING to wait for and NO
-      waiter is armed.
+      waiter is armed. TERMINAL RECEIPT (canonical): ANY
+      `install_receipt.json` whose `attempt_id` matches THE attempt AND
+      whose `status` is one of `installed` | `budget-exhausted` |
+      `interrupted` | `refused-agent-running` | `env-error` = the attempt is
+      FINISHED, NO waiter is armed for a finished attempt. ONLY
+      `installed` + the durable `loop:<sid>` row re-verified all-field =
+      SUCCESSFUL installation; no other status substitutes. Every other
+      terminal status = its named handling: `budget-exhausted` → re-arm the
+      scheduler with backoff (max 2), then operator ping; `interrupted` →
+      attempt finished, recovery per contract (bounded re-arm of the
+      scheduler while the setup is still owed; Fence F6 respected);
+      `refused-agent-running` → re-arm the scheduler with backoff (max 2),
+      then operator ping; `env-error` → record the fault in
+      `{{prefix}}_EVENTS.jsonl` + STATE and escalate `DEGRADED-OPERATOR`
+      (the environment is not self-healing). The waiter itself still returns
+      `RECEIPT-FOUND <attempt-id> <status>` rc 0 for ANY terminal status —
+      that is the WAKE, not the verdict on success; success vs failure is
+      decided by the coordinator on the status.
 - [ ] **Install receipt durable and re-verified**: the receipt
       `<served-dir>/install_receipt.json` exists with `status: installed`
       (atomic write, `session_id` + `prompt_sha256` recorded) and the
