@@ -508,9 +508,23 @@ for j in jobs:
 cron_arm_confirm() {  # cron_arm_confirm <expected-name> -> 0 iff a cron list parse finds it
   # ocr r3 low: EXACT name-field match — a substring match would let a sibling job whose name
   # embeds the token (…-return-1101-2 / …-return-1101-late) satisfy presence/confirmation.
+  # r4 M8 (dir 19): a FIRED one-shot (its schedule is already in the past, hermes retains
+  # completed one-shots) counts as ABSENT — exact-name presence alone never re-arms the daily
+  # operator return. The date check is best-effort: an unparsable schedule keeps the job
+  # "present" (fail-safe; leg stays fail-soft).
   local want="$1" found
   found=$(own_cron_jobs | awk -v w="$want" '$2 == w { print; exit }')
-  [ -n "$found" ]
+  [ -n "$found" ] || return 1
+  printf '%s\n' "$found" | awk '{print $3}' | python3 -c '
+import sys, datetime
+try:
+    sched = sys.stdin.read().strip()
+    dt = datetime.datetime.fromisoformat(sched.replace(" ", "T") if "T" not in sched else sched)
+    now = datetime.datetime.now(dt.tzinfo or datetime.timezone.utc)
+    raise SystemExit(0 if dt > now else 3)
+except SystemExit: raise
+except Exception: raise SystemExit(0)' && return 0
+  return 3   # schedule in the past = fired/expired = ABSENT (caller re-arms)
 }
 # M3 (ocr r1): portable SHA-256 — shasum is macOS/Perl-only; Linux ships sha256sum. Pick by
 # availability, fail-closed when NEITHER exists (never a silent skip of the hash gate).
@@ -951,9 +965,14 @@ for PREF in loop heartbeat; do
   PRAW=$(meta_value "$PREF:$SESSION_ID") || exit 2
   [ -n "$PRAW" ] || continue
   PST=$(json_field "$PRAW" status) || { echo "FATAL: malformed durable row for $PREF:$SESSION_ID (json unparsable)" >&2; exit 2; }
-  # aro t1: reconcile already classified the RAW row (done/cleared are restore classes for it);
-  # the legacy send-path validation must not abort a reconcile restore on those statuses.
-  case "$PST" in active|paused|cleared) ;; *) [ "$CMD" = "reconcile" ] || { echo "FATAL: malformed durable row for $PREF:$SESSION_ID (status not active|paused)" >&2; exit 2; } ;; esac
+  # aro t1: reconcile already classified the RAW LOOP row (done/cleared are restore classes for
+  # it); the legacy send-path validation must not abort a reconcile restore on those statuses.
+  # r4 low: the exemption is scoped to the LOOP PREFIX ONLY — a malformed heartbeat row (any
+  # out-of-contract status) still fail-closes exit 2 even under reconcile (r6 R6-4 pre-send
+  # invariant: nothing classified the heartbeat row, so it must never pass).
+  case "$PST" in active|paused|cleared) ;;
+    *) [ "$CMD" = "reconcile" ] && [ "$PREF" = "loop" ] || { echo "FATAL: malformed durable row for $PREF:$SESSION_ID (status not active|paused)" >&2; exit 2; } ;;
+  esac
 done
 
 # --- set step 0: durable pre-check BEFORE any send ------------------------------
@@ -1052,6 +1071,13 @@ PY
       # A5/OCR fix 5: SCHED_TZ is a TEST-MODE-ONLY seam — exported only when the arm itself
       # runs in the explicitly designated isolated test mode; production never forwards it.
       if [ "${INSTALL_TEST_MODE:-0}" = "1" ] && [ -n "${SCHED_TZ:-}" ]; then export SCHED_TZ; fi; \
+      # r4 M4 follow-through: INSTALL_TEST_MODE is a served-env-file designation — the ambient
+      # channel is unset before sourcing (header hygiene), and sourcing does NOT export, so the
+      # detached scheduler (which needs the SAME designation to skip its pin gate, receipt
+      # records it) would silently drop into production mode. Forward the SOURCED value on the
+      # same seam as SCHED_TZ: exported only when the served file pinned it; production env
+      # files never set it, so production arms never forward it (ambient stays irrelevant).
+      if [ "${INSTALL_TEST_MODE:-0}" = "1" ]; then export INSTALL_TEST_MODE; fi; \
       exec "$SCHED" "$SERVED" ) &
   DISOWN_PID=$!
   disown "$DISOWN_PID" 2>/dev/null || true
@@ -1149,6 +1175,12 @@ if [ "$CMD" = "reconcile" ] && [ -n "${ARO_RESTORE_ACTION:-}" ]; then
     echo "VERDICT: reconciled"
     exit 0
   fi
+  # M7 (ocr r4): the cleared exactly-once carrier is created at ATTEMPT time — BEFORE the
+  # restore send, after the stale-classification revalidation above — so a crashed or
+  # timed-out controller still consumes THIS cleared event's one-shot budget. It is removed
+  # only when the re-arm is CONFIRMED installed (the confirm block below), making the
+  # re-armable budget per-cleared-event rather than once-ever.
+  if [ "$ROW_ST" = "cleared" ]; then : > "$SERVED/.cleared_rearm_used" 2>/dev/null; fi
 fi
 # bounded send (SEND_TIMEOUT_SECS, default 60s); node stdio DETACHED: an orphaned child inheriting stdout/stderr would hold the caller's capture pipe open forever — judged by EXIT STATUS only. r6 R6-2 TWO-STAGE watchdog: SIGTERM at budget, SIGKILL after SEND_KILL_GRACE_SECS — a TERM-immune child must never wedge `wait`; the FATAL timeout verdict ALWAYS lands. r7 M2/r8 L206: knobs validated BEFORE the send, PURE-BASH on the RAW string (NO awk -v: BSD awk processes escapes, '5\60' validates as "50" while sleep sees the raw and dies -> watchdog disarmed). M6 (ocr r2)/M4 (ocr r3): decimals stay legal and the watchdog keeps EXACT-knob TERM timing; only the KILL-grace stage is ceil-stepped (see below).
 SEND_TIMEOUT_SECS="${SEND_TIMEOUT_SECS:-60}"; SEND_KILL_GRACE_SECS="${SEND_KILL_GRACE_SECS:-2}"
