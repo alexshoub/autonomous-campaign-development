@@ -123,6 +123,27 @@ record any explicit override here; default applies when null}}
       `receipt_waiter.sh` when present) BEFORE arming any cron or loop; ANY
       mismatch ⇒ REFUSE to start and report (a stale-copies trap is the
       exact failure class this closes).
+- [ ] **Install-waiter arming duty (W2) - RE-ARM WHILE IN FLIGHT**: while
+      `<served-dir>/install_intent.json` carries an `attempt_id` and the
+      matching `install_receipt.json` (same `attempt_id`, status `installed`)
+      is ABSENT, arm the bounded waiter as a TRACKED background process pinned
+      to THE attempt id (`receipt_waiter.sh <served-dir> <attempt-id>`,
+      `background=true` + `notify_on_complete=true`); exactly one waiter per
+      in-flight attempt; the completion notification is consumed on the NEXT
+      START tick. Fence F6: re-arm ONLY while the attempt is in flight — a
+      present matching receipt, or an intent without an `attempt_id`, means
+      NOTHING to wait for and NO waiter is armed.
+- [ ] **The FOUR stages are NOT interchangeable** — each is its own boundary,
+      proven by DIFFERENT evidence, and an earlier stage never substitutes for
+      a later one: (i) the file SHA-verified copy lands in the served runtime
+      record = SOFTWARE INSTALLATION (drift gate only, no autonomy claim);
+      (ii) the confirmed start-watchdog cron registration = boundary **#0b**
+      (the recovery boundary — deaths BEFORE it are a documented residual);
+      (iii) the receipt reads `installed` AND the durable `loop:<sid>` row is
+      re-verified all-field = LOOP INSTALLATION (the arm itself is NOT
+      installed — ARMED ≠ installed); (iv) the live autonomous wakeup (a real
+      tick firing through the installed loop) = WAKE-MECHANISM PROOF (the
+      campaign is autonomous only after THIS, never after any earlier stage).
 - [ ] **Action #0b - start-watchdog one-shot cron (the recovery boundary)**:
       armed as the very first arming action, `grace_minutes` EXPLICIT = the
       setup budget + margin (the one-shot default grace silently drops the
@@ -183,10 +204,15 @@ record any explicit override here; default applies when null}}
       chat id (`HERMES_SESSION_CHAT_ID`/`HERMES_CHAT_ID`) ↔ served
       `CAMPAIGN_CHAT_ID` ↔ ownership stamp ↔ STATE campaign identity ↔
       target chat; cron surface - campaign id baked into the job prompt ↔
-      served `CAMPAIGN_ID`/ownership stamp (cron wakes carry no session env
-      by design); detached path - verified inheritance or explicit
-      invoker-identity snapshot. ANY mismatch or missing mandatory identity
-      ⇒ refusal with a verdict line, NO send.
+      the canonical campaign id (the served `CAMPAIGN_ID` pin when present
+      and non-empty, else the served `CAMPAIGN_CHAT_ID` pin) ↔ ownership
+      stamp (cron wakes carry no session env by design; a stamp carrying
+      the legacy pre-canon literal `aro` is accepted ONLY when the served
+      dir has NO `CAMPAIGN_ID` pin — the M-3 migration rule for in-place
+      upgrades; a `CAMPAIGN_ID`-bearing dir never gets that tolerance);
+      detached path - verified inheritance or explicit invoker-identity
+      snapshot. ANY mismatch or missing mandatory identity ⇒ refusal with a
+      verdict line, NO send.
 - [ ] **`status` capture BEFORE autonomy is declared**:
       `$CAMPAIGN_CONTROLLER_BIN <served-dir> status` run and its
       `ROWS: loop=… legacy=…` recorded; a foreign timer means

@@ -28,12 +28,22 @@ ENV_FILE="$SERVED/campaign-chat.env"
 # INSTALL_TEST_MODE / ARO_RECONCILE_SKIP_CRON / SCHED_TZ must also be unset BEFORE sourcing —
 # ambient values must never satisfy or steer a pin (the header invariant); only the served
 # env file may set them.
-[ -f "$ENV_FILE" ] || { echo "FATAL: campaign-chat.env missing: $ENV_FILE" >&2; exit 2; }; unset CAMPAIGN_CHAT_ID ORCA_ASAR_DIR CHAT_SEND_JS ORCA_USER_DATA_PATH ORCA_CLI_PATH ORCA_RUNTIME_ID HERMES_STATE_DB HERMES_CHAT_ID CAMPAIGN_AUTO_PAUSE_TOKEN CAMPAIGN_HERMES_BIN CAMPAIGN_STATE_PATH INSTALL_TEST_MODE ARO_RECONCILE_SKIP_CRON SCHED_TZ ARO_CAMPAIGN_ID 2>/dev/null || true   # A8 M3 (ocr r5): ARO_CAMPAIGN_ID steers campaign_env/CRON_NAME_PREFIX/cron-create — ambient must never steer identity either
+[ -f "$ENV_FILE" ] || { echo "FATAL: campaign-chat.env missing: $ENV_FILE" >&2; exit 2; }; unset CAMPAIGN_CHAT_ID ORCA_ASAR_DIR CHAT_SEND_JS ORCA_USER_DATA_PATH ORCA_CLI_PATH ORCA_RUNTIME_ID HERMES_STATE_DB HERMES_CHAT_ID CAMPAIGN_AUTO_PAUSE_TOKEN CAMPAIGN_HERMES_BIN CAMPAIGN_STATE_PATH INSTALL_TEST_MODE ARO_RECONCILE_SKIP_CRON SCHED_TZ ARO_CAMPAIGN_ID 2>/dev/null || true   # canon-fix: ARO_CAMPAIGN_ID is no longer read anywhere — ambient must never steer the canonical id (campaign_env/CRON_NAME_PREFIX/cron-create resolve from the SERVED CAMPAIGN_ID pin, else CAMPAIGN_CHAT_ID)
 # M4 (ocr r4): HERMES_BIN is the sibling ambient leak of CAMPAIGN_HERMES_BIN (the resolution
 # below falls back to it) — unset so a stale ambient binary can never be executed.
 unset HERMES_BIN 2>/dev/null || true
 . "$ENV_FILE" || { echo "FATAL: cannot source $ENV_FILE (missing/malformed/bad quoting — ENVIRONMENT, not a fall-through to empty pins)"; exit 2; }
 for pin in CAMPAIGN_CHAT_ID ORCA_ASAR_DIR CHAT_SEND_JS ORCA_USER_DATA_PATH ORCA_CLI_PATH ORCA_RUNTIME_ID HERMES_STATE_DB; do [ -n "${!pin:-}" ] || { echo "FATAL: required pin $pin is unset/empty"; exit 2; }; done
+# canon-fix: ONE canonical campaign id, resolved ONCE here, consumed EVERYWHERE (identity gate,
+# CRON_NAME_PREFIX, cron prompt text, ownership-stamp comparison, cron cleanup): 1) the served
+# CAMPAIGN_ID pin (the templates' canonical case) when present and non-empty; 2) else the served
+# CAMPAIGN_CHAT_ID pin (stable, unique, itself mandatory). NO literal 'aro' fallback: a literal
+# made EVERY non-aro campaign refuse on reconcile, share the `aro-aro-` cron prefix (create/
+# delete collisions across campaigns) and carry a cron prompt id that the tick's cron-surface
+# identity check identity-refuses (dead cron wake). ARO_CAMPAIGN_ID is NOT read at all (it is
+# unset with the other ambient trust anchors above and never consumed).
+case "${CAMPAIGN_ID:-}" in "") CANON_ID="$CAMPAIGN_CHAT_ID";; *) CANON_ID="$CAMPAIGN_ID";; esac
+case "$CANON_ID" in *[!A-Za-z0-9_-]*) echo "REFUSED: canonical campaign id outside [A-Za-z0-9_-]+: $CANON_ID"; exit 3;; esac
 [ -f "$HERMES_STATE_DB" ] || { echo "FATAL: HERMES_STATE_DB not pinned or missing"; exit 2; }
 sqlite3 "file:${HERMES_STATE_DB}?mode=ro" "SELECT count(*) FROM sqlite_master;" >/dev/null 2>&1 || { echo "FATAL: HERMES_STATE_DB is not an openable sqlite database"; exit 2; }
 
@@ -468,7 +478,7 @@ except Exception: print("unknown")' "$sp" 2>/dev/null
 identity_gate() {
   local surface="$1" env_chat="" env_id="" state_id="" campaign_env=""
   local stamp_campaign="" cron_cid="" snap="" STAMP_OK=""   # ocr r2 low: these were leaking as globals; r5 low: STAMP_OK joins the list
-  campaign_env="${ARO_CAMPAIGN_ID:-aro}"
+  campaign_env="$CANON_ID"   # canon-fix: the canonical id (CAMPAIGN_ID pin, else CAMPAIGN_CHAT_ID) — never the ambient ARO_CAMPAIGN_ID, never a literal
   case "$surface" in
     session)
       env_chat="${HERMES_SESSION_CHAT_ID:-}"; env_id="${HERMES_SESSION_ID:-}"
@@ -495,7 +505,16 @@ except Exception:
     print("bad")' "$SERVED/ownership_stamp.json" 2>/dev/null) || STAMP_OK="bad"
       [ "$STAMP_OK" = "ok" ] || { echo "REFUSED: cron surface: ownership stamp malformed — no send, no write"; exit 2; }
       stamp_campaign=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("campaign_id",""))' "$SERVED/ownership_stamp.json" 2>/dev/null || echo "")
-      [ "$stamp_campaign" = "$campaign_env" ] || { echo "REFUSED: cron stamp campaign id $stamp_campaign != $campaign_env — no send, no write"; exit 2; }
+      # canon-fix M-3 (r2): LEGACY STAMP rule — an in-place upgrade carries a stamp written
+      # under the old regime. Accept `campaign_id: "aro"` EXACTLY when this served dir has NO
+      # CAMPAIGN_ID pin (the old fallback regime: "aro" was the ambient id for it too) — the
+      # same legacy rule that scopes the cron-prefix migration. CAMPAIGN_ID-bearing dirs are
+      # new-regime: NO legacy tolerance, any "aro" stamp is a foreign identity (REFUSED).
+      if [ "$stamp_campaign" = "aro" ] && [ -z "${CAMPAIGN_ID:-}" ] && [ "$campaign_env" != "aro" ]; then
+        echo "IDENTITY: legacy stamp 'aro' accepted (no CAMPAIGN_ID pin — pre-canon regime, M-3 migration)"
+      else
+        [ "$stamp_campaign" = "$campaign_env" ] || { echo "REFUSED: cron stamp campaign id $stamp_campaign != $campaign_env — no send, no write"; exit 2; }
+      fi
       # the cron job identity also rides the SERVED CRON_IDENTITY marker (written at arm time);
       # its campaign id must match STATE's (when STATE carries one).
       state_id=$(STATE_CAMPAIGN_ID)
@@ -526,8 +545,11 @@ try: print(json.load(open(sys.argv[1])).get("campaign",{}).get("name") or "")
 except Exception: print("")' "$sp" 2>/dev/null
 }
 # hermes cron helpers (F4: operate ONLY on own jobs — name prefix `aro-<campaign>-`; foreign
-# jobs are read-only facts, never listed for mutation).
-CRON_NAME_PREFIX="aro-${ARO_CAMPAIGN_ID:-aro}-"
+# jobs are read-only facts, never listed for mutation). M-3 (canon-fix r2): a NO-CAMPAIGN_ID
+# dir additionally recognises the old ambient-fallback name `aro-aro-return-1101` as its own
+# LEGACY one-shot (fired/expired removal + one-time MIGRATION note; see reconcile_cron_state
+# and the cron-surface stamp rule) — CAMPAIGN_ID-bearing dirs get no such tolerance.
+CRON_NAME_PREFIX="aro-${CANON_ID}-"
 cron_list_raw() { "$HERMES_BIN" cron list --json 2>/dev/null; }
 own_cron_jobs() {  # own_cron_jobs -> lines "<id> <name> <schedule>" for OWN jobs only (A8 H1, ocr r5: the $3 schedule token feeds cron_arm_confirm/reconcile_cron_state fired-one-shot classification; names never contain spaces)
   cron_list_raw | python3 -c '
@@ -824,6 +846,64 @@ reconcile_cron_state() {  # verify/arm the 11:01 return one-shot (dir 19: armed 
   local want11="$CRON_NAME_PREFIX""return-1101" found when JOB_ID
   set +e
   found=$(own_cron_jobs 2>/dev/null | awk -v w="$want11" '$2 == w { print; exit }')   # ocr r3 low: exact name-field match
+  # canon-fix M-3 (r2): LEGACY-PREFIX MIGRATION for in-place upgrades. Installs written under
+  # the old regime resolved the canonical id through the AMBIENT FALLBACK "aro": this no-pin
+  # dir's own one-shots were created as `aro-aro-return-1101` — outside the new
+  # `aro-${CANON_ID}-` filter, so reconcile would never list them for mutation and a FIRED
+  # legacy one-shot would keep waking forever. Recognise a legacy one-shot as THIS campaign's
+  # own ONLY when ALL of: (a) the served dir has NO CAMPAIGN_ID pin (the old fallback regime;
+  # CAMPAIGN_ID-bearing dirs are new-regime and get NO legacy tolerance), (b) the job's
+  # campaign-id token is "aro" — the old fallback that applied to this dir too (an
+  # `aro-alpha-*` job belongs to the alpha campaign: FOREIGN, never touched), (c) the exact
+  # `-return-1101` one-shot shape (anchored regex — no superstring names). Recognised jobs
+  # feed the NORMAL fired/expired classifier below (no silent foreign deletion: a FUTURE
+  # legacy one-shot stands untouched), and the recognised names are logged once per served
+  # dir as a MIGRATION note (marker file, fail-soft).
+  LEGACY_TOKEN=""
+  if [ -z "${CAMPAIGN_ID:-}" ]; then
+    # canon-fix r3 H-1: the emission carries the FULL three-field row "<id> <name> <schedule>"
+    # (same layout own_cron_jobs produces) — the FIRED/EXPIRED classifier below strips only
+    # id+name, so a two-field legacy row fed it an EMPTY schedule, fromisoformat('') raised,
+    # IS_PAST fell back to 'future' and a FIRED legacy one-shot stayed 'present' forever
+    # (dead-wake regression). The note loop/marker builder keep consuming id+name only.
+    LEGACY_TOKEN=$(cron_list_raw 2>/dev/null | python3 -c '
+import sys, json, re
+try: d = json.load(sys.stdin)
+except Exception: raise SystemExit(0)
+jobs = d.get("result", {}).get("jobs") if isinstance(d.get("result"), dict) else d.get("jobs")
+if jobs is None: raise SystemExit(0)
+out = []
+for j in jobs:
+    m = re.match(r"^aro-(aro)-return-1101$", j.get("name") or "")
+    if m and m.group(1):
+        out.append("%s %s %s" % (j.get("id", ""), j.get("name", ""), j.get("schedule", "")))
+print("\n".join(out))' 2>/dev/null)
+    if [ -n "$LEGACY_TOKEN" ]; then
+      local lg_id lg_name
+      # canon-fix r3 M-1: the WHOLE note emission (echo loop + marker write) is gated on the
+      # marker — the old code echoed unconditionally, so while any legacy one-shot remains
+      # listed (a FUTURE legacy job stands untouched by design) the note re-printed on every
+      # reconcile pass, and a failed marker write (|| true) kept MIG_FLAG at 'commit' and
+      # retried forever. Fail-soft is kept: a marker-write failure leaves the note LIVE for
+      # the next pass, it only never prints twice within one pass.
+      if [ ! -f "$SERVED/.cron_legacy_migration_noted" ]; then
+        printf '%s\n' "$LEGACY_TOKEN" | while IFS=' ' read -r lg_id lg_name; do
+          [ -n "$lg_id" ] || continue
+          echo "CRON: MIGRATION: legacy-prefix one-shot recognised as this campaign's own (old ambient regime): $lg_name (id $lg_id)"
+        done
+        # r3 H-1: rows are three-field now — drop id AND name before quoting (the note loop
+        # above keeps consuming id+name only; the marker's `recognised` list stays name-only).
+        printf '{"legacy_prefix": "aro-aro-", "canonical_id": "%s", "recognised": [%s], "noted_at": "%s"}\n' \
+          "$CANON_ID" \
+          "$(printf '%s\n' "$LEGACY_TOKEN" | sed 's/^[^ ]* [^ ]* */"/;s/$/"/' | paste -sd, -)" \
+          "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$SERVED/.cron_legacy_migration_noted" 2>/dev/null || true
+      fi
+      lg_id=$(printf '%s\n' "$LEGACY_TOKEN" | head -1 | awk '{print $1}')
+      if [ -n "$lg_id" ] && [ -z "$found" ]; then
+        found=$(printf '%s\n' "$LEGACY_TOKEN" | head -1)   # feed the FIRED/EXPIRED classifier below (it owns removal+re-arm)
+      fi
+    fi
+  fi
   # M8 (ocr r4, directive 19): a FIRED/EXPIRED one-shot (its whole-ISO schedule is already in
   # the past) counts as ABSENT — hermes retains completed one-shots in cron list, so exact-name
   # presence alone armed the operator return ONCE ever, never again. Remove the stale job and
@@ -859,7 +939,10 @@ except Exception:
   echo "CRON: 11:01 return one-shot NOT present in cron list (list parse: $(own_cron_jobs >/dev/null 2>&1 && echo ok || echo FAULT — foreign jobs untouched, verdict below))"   # A8 H1: the $3 schedule token is consumed by classification only, never echoed (it may embed spaces)
   if [ "${INSTALL_TEST_MODE:-0}" = "1" ]; then
     echo "CRON: test mode: arm recorded in served marker only (no live cron)"
-    : > "$SERVED/.cron_1101_armed" 2>/dev/null
+    # canon-fix r3 H-2: the marker RECORDS the canonical one-shot name it stands for (the
+    # test-mode stand-in for the live `cron create --name "$want11"` below, which the tests
+    # assert on via the served file) — the old bare truncate (`: >`) left the marker empty.
+    printf '%s' "$want11" > "$SERVED/.cron_1101_armed" 2>/dev/null
     set -e; return 0
   fi
   # M8 (ocr r4): an unparsable clock is an operator WARNING and an arm SKIP — never a garbage
@@ -867,7 +950,7 @@ except Exception:
   when=$(window_next_applicable_workday) || { echo "CRON: next-workday clock unparsable — arm SKIPPED (operator warning, dir 19)"; set -e; return 0; }
   "$HERMES_BIN" cron create --name "$want11" \
     --timezone Europe/Warsaw --grace-minutes 5 --deliver "platform:$OWN_CHAT_ID" \
-    "$when" "aro ${ARO_CAMPAIGN_ID:-aro} reconcile tick: campaign id ${ARO_CAMPAIGN_ID:-aro}" >/dev/null 2>&1
+    "$when" "aro ${CANON_ID} reconcile tick: campaign id ${CANON_ID}" >/dev/null 2>&1
   if [ $? -eq 0 ] && cron_arm_confirm "$want11"; then
     echo "CRON: 11:01 return one-shot ARMED + installation confirmed for $when"
   else

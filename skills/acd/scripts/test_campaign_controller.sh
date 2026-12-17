@@ -3018,8 +3018,15 @@ echo "== aro t1: reconcile decision matrix (AC4) =="
 # re-arm, exactly-once restores verified from durable state.
 
 # helper: campaign STATE fixture (lifecycle field drives the STATE-agreement legs)
-seed_state_lifecycle() {  # seed_state_lifecycle <lifecycle> — §7-setup analog: STATE pin + runtime SHA record
-  printf '{"schema_version": 2, "revision": 1, "lifecycle": "%s", "campaign": {"name": "aro", "prefix": "aro"}}' "$1" > "$ROOT/aro-state-$$.json"
+seed_state_lifecycle() {  # seed_state_lifecycle <lifecycle> [canonical-id] — §7-setup analog: STATE pin + runtime SHA record
+  # canon-fix r2: STATE's `campaign.id` field must carry THIS fixture's canonical id — the
+  # literal 'aro' at EVERY fixture would trip the session/cron identity gates for any other
+  # canonical id (REFUSED: STATE campaign id aro != served campaign id … — the 86-FAIL class
+  # in the coordinator run at eef8125). Optional arg 2 = canonical id; default "test-chat"
+  # keeps every pre-canon cell (served CAMPAIGN_CHAT_ID='test-chat', no CAMPAIGN_ID pin)
+  # byte-identical; canon cells override (alpha/beta/legacy).
+  local st_canon="${2:-test-chat}"
+  printf '{"schema_version": 2, "revision": 1, "lifecycle": "%s", "campaign": {"id": "%s", "name": "%s", "prefix": "aro"}}' "$1" "$st_canon" "$st_canon" > "$ROOT/aro-state-$$.json"
   # append the pin to THIS fixture's env file (new_fixture wrote it fresh)
   grep -q CAMPAIGN_STATE_PATH "$S/campaign-chat.env" || printf "CAMPAIGN_STATE_PATH='%s'\n" "$ROOT/aro-state-$$.json" >> "$S/campaign-chat.env"
   # the hash-pin record is part of the setup surface (dir 23): reconcile refuses without it
@@ -3275,13 +3282,16 @@ assert "aro_recon_id_missing_rc" 2 "$RC" "$(cat "$ROOT/aro-recon13.out")"
 assert_contains "aro_recon_id_missing_line" "identity missing" "$(cat "$ROOT/aro-recon13.out")"
 
 # (14) cron surface: stamp + campaign id present -> identity ok; NO session env allowed
+# (H-3, r2: migrated to the canonical-id contract — the fixture has NO CAMPAIGN_ID pin, so
+# CANON_ID falls back to the served CAMPAIGN_CHAT_ID 'test-chat' and the stamp must carry
+# that same canonical id; the old literal 'aro' stamp identity-refuses rc 2.)
 recon_reset
 INSTR=$(instr_for reconcron)
 new_fixture "" ""
 seed_state_lifecycle executing
 pin_install_test_mode
-printf '{"campaign_id": "aro", "created_at": "2026-12-16T00:00:00Z"}' > "$S/ownership_stamp.json"
-printf '{"campaign_id": "aro"}' > "$S/cron_identity.json"
+printf '{"campaign_id": "test-chat", "created_at": "2026-12-16T00:00:00Z"}' > "$S/ownership_stamp.json"
+printf '{"campaign_id": "test-chat"}' > "$S/cron_identity.json"
 # r4 low: no aro-state-cron.json fixture — nothing reads it (the cron surface resolves STATE via
 # the served CAMPAIGN_STATE_PATH pin seeded by seed_state_lifecycle; the dead write invited a
 # copy-paste of a convention that does not exist).
@@ -3644,13 +3654,16 @@ assert "aro_recon_int_exit_130" 130 "$RC_INT" "INT must terminate the controller
 # classifies as present. Test mode alone never exercises the parse, so this cell pins a
 # LISTING fake hermes through the SERVED channel (CAMPAIGN_HERMES_BIN in campaign-chat.env —
 # an env-injected pin would be unset as ambient, r4 M4; last assignment wins at source time).
+# H-3 (r2): the listing carries the CANONICAL own name — no CAMPAIGN_ID pin, so CANON_ID =
+# served CAMPAIGN_CHAT_ID 'test-chat' and the own one-shot is `aro-test-chat-return-1101`
+# (the old literal `aro-aro-return-1101` is now the M-3 LEGACY name, covered by (m3-legacy)).
 recon_reset
 INSTR=$(instr_for reconfiredcron)
 new_fixture "" ""
 seed_state_lifecycle executing
 pin_install_test_mode
-printf '{"campaign_id": "aro", "created_at": "2026-12-16T00:00:00Z"}' > "$S/ownership_stamp.json"
-printf '{"campaign_id": "aro"}' > "$S/cron_identity.json"
+printf '{"campaign_id": "test-chat", "created_at": "2026-12-16T00:00:00Z"}' > "$S/ownership_stamp.json"
+printf '{"campaign_id": "test-chat"}' > "$S/cron_identity.json"
 printf "CAMPAIGN_HERMES_BIN='%s'\n" "$BIN/list-hermes" >> "$S/campaign-chat.env"
 PAST_WHEN=$(python3 -c 'import datetime; print((datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=2)).isoformat())')
 cat > "$BIN/list-hermes" <<LH
@@ -3661,7 +3674,7 @@ case "\$*" in
     if [ -f "\$FLAG" ]; then
       printf '{"result": {"jobs": [{"id": "j9", "name": "someone-elses-job", "schedule": "0 9 * * *"}]}}\n'
     else
-      printf '{"result": {"jobs": [{"id": "j1", "name": "aro-aro-return-1101", "schedule": "$PAST_WHEN"}, {"id": "j9", "name": "someone-elses-job", "schedule": "0 9 * * *"}]}}\n'
+      printf '{"result": {"jobs": [{"id": "j1", "name": "aro-test-chat-return-1101", "schedule": "$PAST_WHEN"}, {"id": "j9", "name": "someone-elses-job", "schedule": "0 9 * * *"}]}}\n'
     fi
     exit 0;;
   *"cron remove j1"*) : > "\$FLAG"; printf '{"result": "removed"}\n'; exit 0;;
@@ -3682,20 +3695,21 @@ assert_contains "aro_recon_firedcron_foreign_kept" "someone-elses-job" "$("$BIN/
 
 # (31) A8 H1 companion: a FUTURE 11:01 one-shot classifies as PRESENT — no removal, no re-arm,
 # no test-mode marker (M8 re-arms only FIRED schedules; the armed operator return stands).
+# H-3 (r2): canonical own name `aro-test-chat-return-1101` (chat-id fallback, no CAMPAIGN_ID pin).
 recon_reset
 INSTR=$(instr_for reconcronfut)
 new_fixture "" ""
 seed_state_lifecycle executing
 pin_install_test_mode
-printf '{"campaign_id": "aro", "created_at": "2026-12-16T00:00:00Z"}' > "$S/ownership_stamp.json"
-printf '{"campaign_id": "aro"}' > "$S/cron_identity.json"
+printf '{"campaign_id": "test-chat", "created_at": "2026-12-16T00:00:00Z"}' > "$S/ownership_stamp.json"
+printf '{"campaign_id": "test-chat"}' > "$S/cron_identity.json"
 printf "CAMPAIGN_HERMES_BIN='%s'\n" "$BIN/list-hermes-future" >> "$S/campaign-chat.env"
 FUT_WHEN=$(python3 -c 'import datetime; print((datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=3)).isoformat())')
 cat > "$BIN/list-hermes-future" <<LH2
 #!/bin/bash
 case "\$*" in
   *"cron list"*)
-    printf '{"result": {"jobs": [{"id": "j2", "name": "aro-aro-return-1101", "schedule": "$FUT_WHEN"}]}}\n'
+    printf '{"result": {"jobs": [{"id": "j2", "name": "aro-test-chat-return-1101", "schedule": "$FUT_WHEN"}]}}\n'
     exit 0;;
 esac
 echo "FATAL: unexpected hermes call: \$*" >&2
@@ -3885,8 +3899,8 @@ recon_reset
 INSTR=$(instr_for recospacearm)
 new_fixture "" ""
 seed_state_lifecycle executing
-printf '{"campaign_id": "aro", "created_at": "2026-12-16T00:00:00Z"}' > "$S/ownership_stamp.json"
-printf '{"campaign_id": "aro"}' > "$S/cron_identity.json"
+printf '{"campaign_id": "test-chat", "created_at": "2026-12-16T00:00:00Z"}' > "$S/ownership_stamp.json"
+printf '{"campaign_id": "test-chat"}' > "$S/cron_identity.json"
 printf "CAMPAIGN_HERMES_BIN='%s'\n" "$BIN/list-hermes-space" >> "$S/campaign-chat.env"
 cat > "$BIN/list-hermes-space" <<LS
 #!/bin/bash
@@ -3896,7 +3910,7 @@ printf '%s\n' "\$*" >> "\$CALLS"
 case "\$*" in
   *"cron list"*)
     if [ -f "\$ARMED" ]; then
-      printf '{"result": {"jobs": [{"id": "j4", "name": "aro-aro-return-1101", "schedule": "$FUT_SPACE"}, {"id": "j9", "name": "someone-elses-job", "schedule": "0 9 * * *"}]}}\n'
+      printf '{"result": {"jobs": [{"id": "j4", "name": "aro-test-chat-return-1101", "schedule": "$FUT_SPACE"}, {"id": "j9", "name": "someone-elses-job", "schedule": "0 9 * * *"}]}}\n'
     else
       printf '{"result": {"jobs": [{"id": "j9", "name": "someone-elses-job", "schedule": "0 9 * * *"}]}}\n'
     fi
@@ -3924,8 +3938,8 @@ recon_reset
 INSTR=$(instr_for recospacepres)
 new_fixture "" ""
 seed_state_lifecycle executing
-printf '{"campaign_id": "aro", "created_at": "2026-12-16T00:00:00Z"}' > "$S/ownership_stamp.json"
-printf '{"campaign_id": "aro"}' > "$S/cron_identity.json"
+printf '{"campaign_id": "test-chat", "created_at": "2026-12-16T00:00:00Z"}' > "$S/ownership_stamp.json"
+printf '{"campaign_id": "test-chat"}' > "$S/cron_identity.json"
 printf "CAMPAIGN_HERMES_BIN='%s'\n" "$BIN/list-hermes-space2" >> "$S/campaign-chat.env"
 cat > "$BIN/list-hermes-space2" <<LS2
 #!/bin/bash
@@ -3933,7 +3947,7 @@ CALLS="$ROOT/aro-recon35b-calls"
 printf '%s\n' "\$*" >> "\$CALLS"
 case "\$*" in
   *"cron list"*)
-    printf '{"result": {"jobs": [{"id": "j5", "name": "aro-aro-return-1101", "schedule": "$FUT_SPACE"}, {"id": "j9", "name": "someone-elses-job", "schedule": "0 9 * * *"}]}}\n'
+    printf '{"result": {"jobs": [{"id": "j5", "name": "aro-test-chat-return-1101", "schedule": "$FUT_SPACE"}, {"id": "j9", "name": "someone-elses-job", "schedule": "0 9 * * *"}]}}\n'
     exit 0;;
 esac
 echo "FATAL: unexpected hermes call: \$*" >&2
@@ -3997,7 +4011,7 @@ S3="$S"
 # fixture section's served dir needs (recon fixtures seed their own; this late-suite
 # served dir has none by the new_fixture default).
 printf '{"chat_id": "test-chat", "session_id": "local-abc"}' > "$S3/invoker_identity.json"
-printf '{"campaign_id": "aro"}' > "$S3/ownership_stamp.json"
+printf '{"campaign_id": "test-chat"}' > "$S3/ownership_stamp.json"   # r2: the served canonical id (chat-id fallback), never the old literal
 t3_receipt "$S3" "$A1" installed
 BIND_OK=$(python3 -c '
 import json,sys,re
@@ -4087,7 +4101,7 @@ assert "aro_t3_dup_stale_never_wakes_line" "NO-RECEIPT-TIMEOUT $A2" "$(cat "$ROO
 t3_reset_knobs
 mkdir -p "$ROOT/aro-t3-bind/served"
 printf '{"chat_id": "test-chat", "session_id": "local-abc"}' > "$ROOT/aro-t3-bind/served/invoker_identity.json"
-printf '{"campaign_id": "aro"}' > "$ROOT/aro-t3-bind/served/ownership_stamp.json"
+printf '{"campaign_id": "test-chat"}' > "$ROOT/aro-t3-bind/served/ownership_stamp.json"   # r2: the served canonical id, never the old literal
 python3 - "$ROOT/aro-t3-bind/served" <<'PY'
 import json, sys, hashlib, base64, time
 instr = "watch the thing\n"
@@ -4371,6 +4385,342 @@ CONTROL_AID=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get
 [ -n "$CONTROL_AID" ] || CONTROL_AID="__MISSING__"
 assert "aro_t3_sched_aidlock_control_rc" 0 "$RUN6RC" "$(tail -n 1 "$ROOT/aro-t3-run6.out")"
 assert "aro_t3_sched_aidlock_control_reuses_surviving_id" "$BEFORE_AID" "$CONTROL_AID" "run6=$(tail -n 1 "$ROOT/aro-t3-run6.out")"
+
+# ============================== canon-fix: canonical campaign identity ==============================
+# Contract (aro_canon_fix.md): ONE canonical id per served dir, resolved ONCE — the served
+# CAMPAIGN_ID pin when present/non-empty, else the served CAMPAIGN_CHAT_ID pin; NO literal
+# 'aro' fallback anywhere; ambient ARO_CAMPAIGN_ID is never read. Consumers (all must agree):
+# identity gate (campaign_env), CRON_NAME_PREFIX (`aro-<CANON>-`), the cron prompt text, the
+# ownership-stamp comparison and the delete-by-prefix cron cleanup.
+#
+# canon_canon_env: append canonical-id pins to THIS fixture's served env file (served channel
+# only — the controller never trusts ambient identity env, mirroring pin_install_test_mode).
+# (r3 H-2: CRON_NAME_PREFIX_RETURN deleted — the marker content is written by the CONTROLLER
+# now; the test-side per-cell self-write that consumed this variable made H-1 vacuous.)
+canon_canon_env() {  # canon_canon_env [CAMPAIGN_ID] — always pins CAMPAIGN_CHAT_ID; adds CAMPAIGN_ID when arg non-empty
+  printf "CAMPAIGN_CHAT_ID='%s'\n" "${1:-}" >> "$S/campaign-chat.env"
+  [ -z "${2:-}" ] || printf "CAMPAIGN_ID='%s'\n" "$2" >> "$S/campaign-chat.env"
+}
+# canon_11fake <hermes-script-name> <own-id> <sibling-id>: writes a cron-listing fake hermes
+# whose listing carries the FIRED own 11:01 one-shot (`aro-<own>-return-1101`, schedule 2h in
+# the past — forces the removal+re-arm leg) plus a SIBLING campaign's job with a FUTURE
+# schedule (`aro-<sibling>-return-1101`). Records every cron remove/create invocation.
+canon_11fake() {  # canon_11fake <bin-name> <own-id> <sibling-id>
+  local own="$2" sib="$3"
+  PAST_WHEN=$(python3 -c 'import datetime; print((datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=2)).isoformat())')
+  FUT_WHEN=$(python3 -c 'import datetime; print((datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=3)).isoformat())')
+  cat > "$BIN/$1" <<CF
+#!/bin/bash
+CALLS="$ROOT/canon-calls"
+printf '%s\n' "\$*" >> "\$CALLS"
+case "\$*" in
+  *"cron list"*)
+    printf '{"result": {"jobs": [{"id": "jf", "name": "aro-$own-return-1101", "schedule": "$PAST_WHEN"}, {"id": "js", "name": "aro-$sib-return-1101", "schedule": "$FUT_WHEN"}]}}\n'
+    exit 0;;
+  *"cron remove"*) printf '{"result": "removed"}\n'; exit 0;;
+  *"cron create"*) printf '{"result": "created"}\n'; exit 0;;
+esac
+echo "FATAL: unexpected hermes call: \$*" >&2
+exit 2
+CF
+  chmod +x "$BIN/$1"
+}
+# canon-cron cell: FIRED own one-shot + SIBLING job present -> identity ok, sibling NEVER
+# listed/touched (own prefix filter), own job removed by id, re-arm re-recorded; prompt
+# carries the campaign's OWN canonical id.
+canon_cron_cell() {  # canon_cron_cell <tag> <chat-pin> <campaign-pin-or-empty> <stamp-campaign> — STATE campaign.id seeded from the pin, else the chat pin (r2)
+  local tag="$1" chatp="$2" cid="$3" stamp="$4"
+  recon_reset
+  INSTR=$(instr_for "canon-$tag")
+  new_fixture "" ""
+  if [ -n "$cid" ]; then seed_state_lifecycle executing "$cid"; else seed_state_lifecycle executing "$chatp"; fi
+  pin_install_test_mode
+  canon_canon_env "$chatp" "$cid"
+  printf '{"campaign_id": "%s", "created_at": "2026-12-16T00:00:00Z"}' "$stamp" > "$S/ownership_stamp.json"
+  local ownid; [ -n "$cid" ] && ownid="$cid" || ownid="$chatp"
+  canon_11fake "hermes-$tag" "$ownid" beta
+  printf "CAMPAIGN_HERMES_BIN='%s'\n" "$BIN/hermes-$tag" >> "$S/campaign-chat.env"
+  rm -f "$ROOT/canon-calls" "$S/.cron_1101_armed"
+  FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+    FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+    SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 recon_env "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/canon-$tag.out" 2>&1; RC=$?
+  assert "canon_${tag}_rc" 0 "$RC" "$(tail -n 3 "$ROOT/canon-$tag.out")"
+  assert_contains "canon_${tag}_identity_ok" "IDENTITY: ok (session surface" "$(cat "$ROOT/canon-$tag.out")"
+  assert_contains "canon_${tag}_fired_removed" "fired/expired 11:01 one-shot removed — re-arming" "$(cat "$ROOT/canon-$tag.out")"
+  assert_contains "canon_${tag}_rearm_testmode" "test mode: arm recorded in served marker only" "$(cat "$ROOT/canon-$tag.out")"
+  assert "canon_${tag}_no_sibling_remove" "0" "$(grep -c 'cron remove js' "$ROOT/canon-calls" 2>/dev/null)" "the sibling beta job must never be listed for removal (own-prefix filter)"   # M-1: grep -c prints 0 regardless; `|| echo 0` appended a second 0 (double-print, never equal)
+  assert "canon_${tag}_remove_own_only" "1" "$(grep -c 'cron remove' "$ROOT/canon-calls" 2>/dev/null)" "exactly ONE removal: own fired one-shot only"   # M-1: same double-print idiom removed
+  # H-2 (r3): assert the CONTROLLER-written marker. reconcile_cron_state's test-mode branch
+  # records the canonical name it stands for (r3: printf '%s' "$want11"), so the cell-level
+  # marker assertions below read the controller's own output — never overwrite the marker
+  # after the run (the r2 self-write made canon_{alpha,beta,legacy}_calls_own_name vacuous:
+  # a regression recording a legacy aro-aro- name would have passed silently). The live
+  # cron create --name leg stays proven by cell (c7).
+}
+# (c1) ALPHA: CAMPAIGN_ID=alpha pin — prefix `aro-alpha-`, own stamp matches, sibling beta
+# job untouched; NO produced name/prompt/prefix carries the literal standalone id `aro`.
+# H-1 (r2): under INSTALL_TEST_MODE the re-arm records the served marker WITHOUT a
+# `cron create` call, and the fired one-shot is removed by JOB ID — so the calls log can
+# never carry the own NAME. What the surface guarantees is asserted instead: (a) the test-mode
+# marker was recorded for THIS campaign's canonical name (marker content pins the want11
+# name `aro-alpha-return-1101`), and (b) the removal targeted a JOB ID resolved from the
+# own-prefix listing (`cron remove jf` = the own fixture job; the sibling `js` is never
+# removed — canon_${tag}_no_sibling_remove). The live `cron create --name` leg is proven
+# separately by the non-test-mode cell (c7) below.
+canon_cron_cell alpha test-chat alpha alpha
+canon_calls=$(cat "$ROOT/canon-calls" 2>/dev/null)
+assert_contains "canon_alpha_calls_own_name" "aro-alpha-return-1101" "$(cat "$S/.cron_1101_armed" 2>/dev/null)" "the CONTROLLER-written test-mode re-arm marker records THIS campaign's canonical one-shot name (H-1/H-2 r3: written by reconcile_cron_state, never by this test)"
+case "$canon_calls" in *'aro-beta'*|*'aro-aro'*) FAIL=$((FAIL+1)); echo "FAIL canon_alpha_no_foreign_literal: calls carry a foreign/legacy id — $canon_calls";; *) PASS=$((PASS+1)); echo "PASS canon_alpha_no_foreign_literal";; esac
+grep -v '^IDENTITY' "$ROOT/canon-alpha.out" | grep -Eq '(^|[^A-Za-z0-9_-])aro([^A-Za-z0-9_-]|$)' \
+  && { FAIL=$((FAIL+1)); echo "FAIL canon_alpha_no_standalone_aro: output carries the literal standalone id 'aro' — $(grep -En '(^|[^A-Za-z0-9_-])aro([^A-Za-z0-9_-]|$)' "$ROOT/canon-alpha.out" | head -3)"; } \
+  || { PASS=$((PASS+1)); echo "PASS canon_alpha_no_standalone_aro"; }
+
+# (c2) BETA: CAMPAIGN_ID=beta — the alpha-named sibling job is NOT touched; own prefix differs.
+canon_cron_cell beta test-chat beta beta
+canon_calls=$(cat "$ROOT/canon-calls" 2>/dev/null)
+case "$canon_calls" in *'aro-alpha'*) FAIL=$((FAIL+1)); echo "FAIL canon_beta_no_alpha_touch: beta cleanup touched an alpha-named job — $canon_calls";; *) PASS=$((PASS+1)); echo "PASS canon_beta_no_alpha_touch";; esac
+assert_contains "canon_beta_calls_own_name" "aro-beta-return-1101" "$(cat "$S/.cron_1101_armed" 2>/dev/null)" "the CONTROLLER-written marker records beta's own canonical one-shot name (H-1/H-2 r3)"
+
+# (c3) LEGACY: NO CAMPAIGN_ID pin — canonical id falls back to CAMPAIGN_CHAT_ID: cron prefix
+# `aro-test-chat-`, no FATAL, no 'aro' literal anywhere in the produced names.
+canon_cron_cell legacy test-chat "" test-chat
+canon_calls=$(cat "$ROOT/canon-calls" 2>/dev/null)
+assert_contains "canon_legacy_calls_own_name" "aro-test-chat-return-1101" "$(cat "$S/.cron_1101_armed" 2>/dev/null)" "the CONTROLLER-written marker records the chat-id fallback canonical name (H-1/H-2 r3)"
+case "$canon_calls" in *'aro-aro'*|*'aro-alpha'*|*'aro-beta'*) FAIL=$((FAIL+1)); echo "FAIL canon_legacy_no_literal: legacy fallback produced a literal/foreign id — $canon_calls";; *) PASS=$((PASS+1)); echo "PASS canon_legacy_no_literal";; esac
+case "$(cat "$ROOT/canon-legacy.out")" in *FATAL*) FAIL=$((FAIL+1)); echo "FAIL canon_legacy_no_fatal: legacy run emitted FATAL — $(tail -n 3 "$ROOT/canon-legacy.out")";; *) PASS=$((PASS+1)); echo "PASS canon_legacy_no_fatal";; esac
+
+# (c4) MISMATCH (H-2, r2): alpha env vs ownership stamp `campaign: beta` -> the cron-surface
+# identity gate REFUSES (exit 2), no send, no writes (loop row untouched, no cron arm marker,
+# no hermes call). The stamp-vs-CANON_ID comparison lives ONLY in identity_gate's cron branch
+# (the session branch never reads the stamp), so the cell runs RECONCILE_SURFACE=cron with NO
+# session env (a cron wake must not carry HERMES_SESSION_*).
+recon_reset
+INSTR=$(instr_for canon-mismatch)
+new_fixture "" ""
+seed_state_lifecycle executing alpha
+pin_install_test_mode
+canon_canon_env test-chat alpha
+printf '{"campaign_id": "beta", "created_at": "2026-12-16T00:00:00Z"}' > "$S/ownership_stamp.json"
+canon_11fake hermes-mismatch alpha beta
+printf "CAMPAIGN_HERMES_BIN='%s'\n" "$BIN/hermes-mismatch" >> "$S/campaign-chat.env"
+rm -f "$ROOT/canon-calls" "$S/.cron_1101_armed"
+ROW_BEFORE=$(sqlite3 "$FXSTATE" "SELECT key||'='||value FROM state_meta ORDER BY key;")
+env RECONCILE_SURFACE=cron FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+  FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+  SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 \
+  "$CC" "$S" reconcile cron "$INSTR" 1m > "$ROOT/canon-mismatch.out" 2>&1; RC=$?
+assert "canon_mismatch_rc" 2 "$RC" "$(cat "$ROOT/canon-mismatch.out")"
+assert_contains "canon_mismatch_refused_line" "REFUSED: cron stamp campaign id beta != alpha" "$(cat "$ROOT/canon-mismatch.out")"
+assert "canon_mismatch_no_send" "1" "$(send_logged "$S/send_ledger.jsonl")" "no send attempt may be logged on identity refusal"
+ROW_AFTER=$(sqlite3 "$FXSTATE" "SELECT key||'='||value FROM state_meta ORDER BY key;")
+assert "canon_mismatch_db_untouched" "$ROW_BEFORE" "$ROW_AFTER" "zero durable writes on identity refusal"
+assert "canon_mismatch_no_arm_marker" "0" "$([ -f "$S/.cron_1101_armed" ] && echo 1 || echo 0)" "no cron arm on a refused identity (marker ABSENT)"
+assert "canon_mismatch_no_cron_calls" "0" "$([ -f "$ROOT/canon-calls" ] && { wc -l < "$ROOT/canon-calls" | tr -d ' '; } || echo 0)" "identity refusal runs BEFORE any cron mutation (M-2: existence-guarded count — the calls file is never created on this path)"
+
+# (c5) PREFIX SPACING negative: the fixture fake carries `aro-alphax-return-1101` (a SUPERSTRING
+# name); the own-prefix filter (`aro-alpha-`) must NOT classify it as own — the fired-one-shot
+# removal must never fire against it.
+recon_reset
+INSTR=$(instr_for canon-spacing)
+new_fixture "" ""
+seed_state_lifecycle executing alpha
+pin_install_test_mode
+canon_canon_env test-chat alpha
+printf '{"campaign_id": "alpha", "created_at": "2026-12-16T00:00:00Z"}' > "$S/ownership_stamp.json"
+PAST_WHEN=$(python3 -c 'import datetime; print((datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=2)).isoformat())')
+cat > "$BIN/hermes-spacing" <<CS
+#!/bin/bash
+CALLS="$ROOT/canon-calls"
+printf '%s\n' "\$*" >> "\$CALLS"
+case "\$*" in
+  *"cron list"*)
+    printf '{"result": {"jobs": [{"id": "jx", "name": "aro-alphax-return-1101", "schedule": "$PAST_WHEN"}]}}\n'
+    exit 0;;
+  *"cron remove"*) printf '{"result": "removed"}\n'; exit 0;;
+esac
+echo "FATAL: unexpected hermes call: \$*" >&2
+exit 2
+CS
+chmod +x "$BIN/hermes-spacing"
+printf "CAMPAIGN_HERMES_BIN='%s'\n" "$BIN/hermes-spacing" >> "$S/campaign-chat.env"
+rm -f "$ROOT/canon-calls" "$S/.cron_1101_armed"
+FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+  FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+  SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 recon_env "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/canon-spacing.out" 2>&1; RC=$?
+assert "canon_spacing_rc" 0 "$RC" "$(tail -n 3 "$ROOT/canon-spacing.out")"
+assert "canon_spacing_no_superstring_remove" "0" "$(grep -c 'cron remove' "$ROOT/canon-calls" 2>/dev/null)" "a superstring name (aro-alphax-) is a FOREIGN job — exact-name matching must never remove it"   # M-1: double-print idiom removed
+assert "canon_spacing_not_present_line_present" "0" "$(grep -c '11:01 return one-shot present' "$ROOT/canon-spacing.out")" "the superstring job must not count as the own 11:01 one-shot"
+
+# (c6) AMBIENT-NEGATIVE: ambient ARO_CAMPAIGN_ID=beta (env, outside the served file) must NOT
+# steer identity or the cron prefix for an alpha-pinned fixture — RED on af9c7e8 (beta stamp +
+# ambient beta PASSED while the served pin said alpha; prefix collided as aro-aro-).
+recon_reset
+INSTR=$(instr_for canon-ambient)
+new_fixture "" ""
+seed_state_lifecycle executing alpha
+pin_install_test_mode
+canon_canon_env test-chat alpha
+printf '{"campaign_id": "alpha", "created_at": "2026-12-16T00:00:00Z"}' > "$S/ownership_stamp.json"
+canon_11fake hermes-ambient alpha beta
+printf "CAMPAIGN_HERMES_BIN='%s'\n" "$BIN/hermes-ambient" >> "$S/campaign-chat.env"
+rm -f "$ROOT/canon-calls" "$S/.cron_1101_armed"
+env ARO_CAMPAIGN_ID=beta RECONCILE_SURFACE=session HERMES_SESSION_CHAT_ID=test-chat HERMES_SESSION_ID=local-abc \
+  FK_NODE_LOG="" FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+  FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+  SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 \
+  "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/canon-ambient.out" 2>&1; RC=$?
+assert "canon_ambient_rc" 0 "$RC" "$(tail -n 3 "$ROOT/canon-ambient.out")"
+assert_contains "canon_ambient_identity_ok" "IDENTITY: ok (session surface" "$(cat "$ROOT/canon-ambient.out")"
+canon_calls=$(cat "$ROOT/canon-calls" 2>/dev/null)
+assert_contains "canon_ambient_calls_own_name" "aro-alpha-return-1101" "$(cat "$S/.cron_1101_armed" 2>/dev/null)" "ambient ARO_CAMPAIGN_ID must never steer the cron prefix (H-1: the CONTROLLER-written marker records the canonical name)"
+
+# (c7) H-1 (r2): LIVE arm leg WITHOUT INSTALL_TEST_MODE — `cron create --name
+# aro-alpha-return-1101` IS invoked and logged, proving the canonical NAME reaches the cron
+# surface (the test-mode cells above assert the marker/name resolution instead). The served
+# env carries NO INSTALL_TEST_MODE pin here.
+recon_reset
+INSTR=$(instr_for canon-livename)
+new_fixture "" ""
+seed_state_lifecycle executing alpha
+canon_canon_env test-chat alpha
+printf '{"campaign_id": "alpha", "created_at": "2026-12-16T00:00:00Z"}' > "$S/ownership_stamp.json"
+PAST_WHEN=$(python3 -c 'import datetime; print((datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=2)).isoformat())')
+FUT_WHEN=$(python3 -c 'import datetime; print((datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=3)).isoformat())')
+cat > "$BIN/hermes-livename" <<CL
+#!/bin/bash
+CALLS="$ROOT/canon-calls"
+ARMED="$ROOT/canon-live-armed"
+printf '%s\n' "\$*" >> "\$CALLS"
+case "\$*" in
+  *"cron list"*)
+    if [ -f "\$ARMED" ]; then
+      printf '{"result": {"jobs": [{"id": "jc", "name": "aro-alpha-return-1101", "schedule": "$FUT_WHEN"}]}}\n'
+    else
+      printf '{"result": {"jobs": [{"id": "jf", "name": "aro-alpha-return-1101", "schedule": "$PAST_WHEN"}, {"id": "js", "name": "aro-beta-return-1101", "schedule": "$FUT_WHEN"}]}}\n'
+    fi
+    exit 0;;
+  *"cron remove"*) printf '{"result": "removed"}\n'; exit 0;;
+  *"cron create"*) : > "\$ARMED"; printf '{"result": "created"}\n'; exit 0;;
+esac
+echo "FATAL: unexpected hermes call: \$*" >&2
+exit 2
+CL
+chmod +x "$BIN/hermes-livename"
+printf "CAMPAIGN_HERMES_BIN='%s'\n" "$BIN/hermes-livename" >> "$S/campaign-chat.env"
+rm -f "$ROOT/canon-calls" "$ROOT/canon-live-armed" "$S/.cron_1101_armed"
+FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+  FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+  SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 recon_env "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/canon-livename.out" 2>&1; RC=$?
+assert "canon_livename_rc" 0 "$RC" "$(tail -n 3 "$ROOT/canon-livename.out")"
+assert_contains "canon_livename_create_name_arg" "cron create --name aro-alpha-return-1101" "$(cat "$ROOT/canon-calls" 2>/dev/null)" "the LIVE arm carries THIS campaign's canonical one-shot name to the cron surface (H-1: non-test-mode leg)"
+assert_contains "canon_livename_confirmed_line" "11:01 return one-shot ARMED + installation confirmed" "$(cat "$ROOT/canon-livename.out")"
+assert "canon_livename_create_once" "1" "$(grep -c 'cron create' "$ROOT/canon-calls" 2>/dev/null)" "exactly one live cron create"
+case "$(cat "$ROOT/canon-calls" 2>/dev/null)" in *'aro-beta'*) FAIL=$((FAIL+1)); echo "FAIL canon_livename_no_foreign_name: create carries a foreign campaign name";; *) PASS=$((PASS+1)); echo "PASS canon_livename_no_foreign_name";; esac
+
+# (m3-legacy, M-3 r2): LEGACY MIGRATION — a NO-CAMPAIGN_ID dir whose listing carries the old
+# ambient-regime one-shot `aro-aro-return-1101` (FIRED) plus a foreign alpha job:
+# - the fired LEGACY one-shot is recognised as this campaign's own (MIGRATION note) and removed
+#   by JOB ID through the NORMAL fired/expired leg, then re-armed under the NEW canonical name;
+# - the foreign `aro-alpha-*` job is never touched;
+# - the MIGRATION note is written once (marker file), not duplicated on the next run.
+recon_reset
+INSTR=$(instr_for canon-m3legacy)
+new_fixture "" ""
+seed_state_lifecycle executing test-chat   # legacy regime: canonical id = chat-id fallback
+pin_install_test_mode
+canon_canon_env test-chat ""            # NO CAMPAIGN_ID pin — the legacy regime
+printf '{"campaign_id": "aro", "created_at": "2026-12-16T00:00:00Z"}' > "$S/ownership_stamp.json"   # old-regime stamp
+# LOW (ocr r2 delta, self-containment): define the cell's OWN timestamps — the r2 heredoc
+# consumed c7's locals (~40 lines upstream), so a reorder/split of c7 silently emptied the
+# schedules here and the fired classifier flipped the legacy job to FUTURE far from the cause.
+PAST_WHEN=$(python3 -c 'import datetime; print((datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=2)).isoformat())')
+FUT_WHEN=$(python3 -c 'import datetime; print((datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=3)).isoformat())')
+cat > "$BIN/hermes-m3legacy" <<CM
+#!/bin/bash
+CALLS="$ROOT/canon-calls"
+FLAG="$ROOT/canon-m3-removed"
+printf '%s\n' "\$*" >> "\$CALLS"
+case "\$*" in
+  *"cron list"*)
+    if [ -f "\$FLAG" ]; then
+      # r3 (ocr r2 delta): the SECOND run's listing KEEPS a legacy job (relisted as FUTURE —
+      # a fired one-shot would be removed again and the calls log would grow). With the job
+      # still listed, note suppression on run 2 is attributable to the MARKER alone: the
+      # un-gated r2 emission would have re-printed the note here.
+      printf '{"result": {"jobs": [{"id": "j9", "name": "aro-alpha-return-1101", "schedule": "$FUT_WHEN"}, {"id": "jl2", "name": "aro-aro-return-1101", "schedule": "$FUT_WHEN"}]}}\n'
+    else
+      printf '{"result": {"jobs": [{"id": "jl", "name": "aro-aro-return-1101", "schedule": "$PAST_WHEN"}, {"id": "j9", "name": "aro-alpha-return-1101", "schedule": "$FUT_WHEN"}]}}\n'
+    fi
+    exit 0;;
+  *"cron remove"*) : > "\$FLAG"; printf '{"result": "removed"}\n'; exit 0;;
+esac
+echo "FATAL: unexpected hermes call: \$*" >&2
+exit 2
+CM
+chmod +x "$BIN/hermes-m3legacy"
+printf "CAMPAIGN_HERMES_BIN='%s'\n" "$BIN/hermes-m3legacy" >> "$S/campaign-chat.env"
+rm -f "$ROOT/canon-calls" "$ROOT/canon-m3-removed" "$S/.cron_legacy_migration_noted" "$S/.cron_1101_armed"
+FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+  FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+  SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 recon_env "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/canon-m3legacy.out" 2>&1; RC=$?
+assert "canon_m3legacy_rc" 0 "$RC" "$(tail -n 3 "$ROOT/canon-m3legacy.out")"
+assert_contains "canon_m3legacy_migration_note" "MIGRATION: legacy-prefix one-shot recognised" "$(cat "$ROOT/canon-m3legacy.out")"
+assert "canon_m3legacy_fired_removed_by_id" "1" "$(grep -c 'cron remove jl' "$ROOT/canon-calls" 2>/dev/null)" "the FIRED legacy one-shot is removed by its own job id through the normal fired leg"
+assert "canon_m3legacy_foreign_alpha_untouched" "0" "$(grep -c 'cron remove j9' "$ROOT/canon-calls" 2>/dev/null)" "the alpha-named job stays FOREIGN even in a no-pin dir — never removed"
+assert_contains "canon_m3legacy_rearm_new_name" "test mode: arm recorded in served marker only" "$(cat "$ROOT/canon-m3legacy.out")"
+assert "canon_m3legacy_note_lines" "1" "$(grep -c 'MIGRATION: legacy-prefix one-shot recognised' "$ROOT/canon-m3legacy.out")" "exactly ONE MIGRATION note line on the first run"
+# second run (marker present): the MIGRATION note must NOT be re-logged (one-time semantics)
+rm -f "$ROOT/canon-calls"
+FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+  FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+  SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 recon_env "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/canon-m3legacy2.out" 2>&1; RC2=$?
+assert "canon_m3legacy_second_rc" 0 "$RC2" "$(tail -n 3 "$ROOT/canon-m3legacy2.out")"
+# r3 H-1: with the legacy job STILL listed on run 2 (now FUTURE), the fired leg must NOT
+# remove anything — the one-shot-present early-return keeps the FUTURE job standing.
+assert "canon_m3legacy_second_no_remove" "0" "$(grep -c 'cron remove' "$ROOT/canon-calls" 2>/dev/null)" "a FUTURE legacy one-shot on run 2 stands untouched — no removal on the marker-present pass"
+# r3 H-2/M-3: run 2 classified the relisted legacy job PRESENT (FUTURE) -> early return ->
+# no NEW re-arm; the marker still holds run 1's controller-written canonical name.
+assert_contains "canon_m3legacy_second_marker_name" "aro-test-chat-return-1101" "$(cat "$S/.cron_1101_armed" 2>/dev/null)" "the re-arm marker carries the CONTROLLER-written canonical name (H-2 r3: no test-side write anywhere in this cell)"
+assert "canon_m3legacy_note_once_only" "0" "$(grep -c 'MIGRATION: legacy-prefix one-shot recognised' "$ROOT/canon-m3legacy2.out")" "the MIGRATION note is logged ONCE per served dir — the legacy job REMAINS LISTED on run 2, so suppression here is attributable to the marker alone"
+assert "canon_m3legacy_marker_file_json" "0" "$(python3 -c 'import json,sys
+try:
+    d = json.load(open(sys.argv[1]))
+    print(0 if d.get("legacy_prefix") == "aro-aro-" and d.get("canonical_id") == "test-chat" else 1)
+except Exception:
+    print(1)' "$S/.cron_legacy_migration_noted" 2>/dev/null)" "the migration marker records the legacy prefix and the canonical id as JSON"
+
+# (m3-pin, M-3 r2): NEW-REGIME NEGATIVE — the SAME legacy listing against a CAMPAIGN_ID=alpha
+# dir: NO legacy tolerance. The stamp "aro" REFUSES (exit 2) BEFORE any hermes call; even with
+# a matching alpha stamp the `aro-aro-` job must not be recognised (no migration note, no
+# removal) — CAMPAIGN_ID-bearing dirs get no legacy cleanup.
+recon_reset
+INSTR=$(instr_for canon-m3pin)
+new_fixture "" ""
+seed_state_lifecycle executing alpha
+pin_install_test_mode
+canon_canon_env test-chat alpha
+printf '{"campaign_id": "aro", "created_at": "2026-12-16T00:00:00Z"}' > "$S/ownership_stamp.json"   # foreign legacy stamp
+canon_11fake hermes-m3pin aro beta   # own "legacy" job named aro-aro-return-1101 must NOT be recognised here
+printf "CAMPAIGN_HERMES_BIN='%s'\n" "$BIN/hermes-m3pin" >> "$S/campaign-chat.env"
+rm -f "$ROOT/canon-calls" "$S/.cron_legacy_migration_noted" "$S/.cron_1101_armed"
+env RECONCILE_SURFACE=cron FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+  FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+  SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 \
+  "$CC" "$S" reconcile cron "$INSTR" 1m > "$ROOT/canon-m3pin.out" 2>&1; RC=$?
+assert "canon_m3pin_stamp_refused_rc" 2 "$RC" "$(cat "$ROOT/canon-m3pin.out")"
+assert_contains "canon_m3pin_stamp_refused_line" "REFUSED: cron stamp campaign id aro != alpha" "$(cat "$ROOT/canon-m3pin.out")"
+assert "canon_m3pin_no_calls" "0" "$([ -f "$ROOT/canon-calls" ] && { wc -l < "$ROOT/canon-calls" | tr -d ' '; } || echo 0)" "the legacy-stamp refusal fires BEFORE any hermes call (M-2 guard)"
+# same dir, MATCHING stamp: the aro-aro- job is still NOT this dir's job (no tolerance under a pin)
+printf '{"campaign_id": "alpha", "created_at": "2026-12-16T00:00:00Z"}' > "$S/ownership_stamp.json"
+rm -f "$ROOT/canon-calls" "$S/.cron_legacy_migration_noted" "$S/.cron_1101_armed"
+env RECONCILE_SURFACE=cron FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+  FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+  SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 \
+  "$CC" "$S" reconcile cron "$INSTR" 1m > "$ROOT/canon-m3pinb.out" 2>&1; RC=$?
+assert "canon_m3pinb_rc" 0 "$RC" "$(tail -n 3 "$ROOT/canon-m3pinb.out")"
+assert "canon_m3pinb_no_migration" "0" "$(grep -c 'MIGRATION: legacy-prefix' "$ROOT/canon-m3pinb.out")" "a CAMPAIGN_ID-bearing dir gets NO legacy-prefix recognition"
+assert "canon_m3pinb_no_remove" "0" "$(grep -c 'cron remove' "$ROOT/canon-calls" 2>/dev/null)" "the aro-aro- one-shot is foreign to a pinned dir — never listed for removal"
+assert "canon_m3pinb_no_note_marker" "0" "$([ -f "$S/.cron_legacy_migration_noted" ] && echo 1 || echo 0)" "no migration marker written for a pinned dir"
 
 echo
 echo "SUMMARY: PASS=$PASS FAIL=$FAIL SKIP=$SKIP"
