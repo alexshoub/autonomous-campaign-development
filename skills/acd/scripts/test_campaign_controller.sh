@@ -3811,10 +3811,15 @@ recon_reset
 INSTR=$(instr_for recokenv2)
 new_fixture "" ""
 seed_state_lifecycle executing
-FK_SHOW_NORIDENV=1 recon_env "$CC" "$S" reconcile session "$INSTR" > "$ROOT/aro-recon34.out" 2>&1; RC=$?
+FK_SHOW_NORIDENV=1 recon_env "$CC" "$S" reconcile session "$INSTR" > "$ROOT/aro-recon34.out" 2> "$ROOT/aro-recon34.err"; RC=$?
 assert "aro_show_okfalse_norid_rc" 3 "$RC" "$(cat "$ROOT/aro-recon34.out")"
 assert_contains "aro_show_okfalse_unreadable" "UNREADABLE" "$(cat "$ROOT/aro-recon34.out")"
 assert "aro_show_okfalse_not_vacuous" 0 "$(grep -c 'runtimeId () !=' "$ROOT/aro-recon34.out")" "the vacuous empty-runtimeId verdict must never reappear (count 0 = absent)"
+# t1-fix r3 MED: the documented DIAG behavior is TESTED — the ok:false envelope's own error
+# (agent_provider_id + hint) is surfaced on STDERR as a non-gating line; stdout stays clean
+# (command-substitution channel).
+assert_contains "aro_show_okfalse_diag_stderr" "DIAG (non-gating) envelope error: agent_provider_id" "$(cat "$ROOT/aro-recon34.err")"
+assert "aro_show_okfalse_diag_not_on_stdout" 0 "$(grep -c 'DIAG (non-gating)' "$ROOT/aro-recon34.out")" "DIAG must stay off stdout"
 # t1-fix cell (34n): rc=1 + JSON + runtimeId NULL -> REFUSED (fail-closed).
 recon_reset
 INSTR=$(instr_for recoknnul)

@@ -163,7 +163,7 @@ case "$SHOW" in
 import sys, json
 try: d = json.load(sys.stdin)
 except Exception: sys.exit(0)           # unparsable/empty: nothing more to say
-err = d.get("error") or {}
+err = d.get("error") if isinstance(d.get("error"), dict) else {}
 code, msg = err.get("code"), err.get("message")
 if code or msg: print("DIAG (non-gating) envelope error: %s %s" % (code, msg))' >&2 || true
     echo "REFUSED: chat $CAMPAIGN_CHAT_ID identity UNREADABLE (orca agent show gave no parsable runtimeId)"; exit 3;;
