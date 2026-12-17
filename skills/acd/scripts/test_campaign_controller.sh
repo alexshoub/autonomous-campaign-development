@@ -186,9 +186,9 @@ if [ -n "${FK_MUTATE_DB:-}" ] && [ -n "${FK_DB:-}" ]; then
     # unknown unit) fail the fixture LOUDLY instead of asserting a wrong interval_seconds.
     WINT="${W%% *}"; case "$WINT" in
       [0-9]*[hms]) case "$WINT" in
-        *[!0-9hms]*|*[hms][0-9hms]*) echo "FATAL: fixture WINT '$WINT' not a plain <num><h|m|s> token" >&2; exit 2;;
+        *[!0-9hms]*|*[hms][0-9hms]*|0[hms]|0[0-9]*) echo "FATAL: fixture WINT '$WINT' not a plain nonzero <num><h|m|s> token (A8 low: 0s/0m writes a meaningless 0.0 row; a leading zero hits bash octal arithmetic)" >&2; exit 2;;
       esac;;
-      *) echo "FATAL: fixture WINT '$WINT' not a plain <num><h|m|s> token" >&2; exit 2;;
+      *) echo "FATAL: fixture WINT '$WINT' not a plain nonzero <num><h|m|s> token" >&2; exit 2;;
     esac
     case "$WINT" in
       *h) WSECS=$(( ${WINT%h} * 3600 ));;
@@ -201,17 +201,13 @@ if [ -n "${FK_MUTATE_DB:-}" ] && [ -n "${FK_DB:-}" ]; then
     # that forgot to reset the tick budget was untestable — the fixture itself preserved it).
     # The gateway's re-arm write carries max_ticks=0 (`set --forever`) — modeled here exactly.
     # ocr r2 low: FK_WIRE_STATUS validated (a typo must fail the fixture loudly, not no-op) and
-    # sqlite3's stderr surfaces with a rc check.
-    if [ -n "${FK_WIRE_STATUS:-}" ]; then
-      case "$FK_WIRE_STATUS" in active|paused|cleared|done) ;; *) echo "FATAL: bad FK_WIRE_STATUS '$FK_WIRE_STATUS'" >&2; exit 2;; esac
-      MKEYESC="${MKEY//\'/\'\'}"   # ocr r3 low: quote-double key like WESC
-      printf -v MSQL "INSERT INTO state_meta VALUES(%s, json_object('prompt', %s, 'status', '%s', 'mode', 'interval', 'interval_seconds', %s, 'ticks_fired', 0, 'max_ticks', 0)) ON CONFLICT(key) DO UPDATE SET value = excluded.value;" "'$MKEYESC'" "'$WESC'" "$FK_WIRE_STATUS" "${WSECS}.0"
-      sqlite3 "$FK_DB" "$MSQL" || { echo "FATAL: fixture wire write failed (sqlite3 rc $?) — SQL was: $MSQL" >&2; exit 2; }
-    else
-      MKEYESC="${MKEY//\'/\'\'}"
-      printf -v MSQL "INSERT INTO state_meta VALUES(%s, json_object('prompt', %s, 'status', 'active', 'mode', 'interval', 'interval_seconds', %s)) ON CONFLICT(key) DO UPDATE SET value = excluded.value;" "'$MKEYESC'" "'$WESC'" "${WSECS}.0"
-      sqlite3 "$FK_DB" "$MSQL" || { echo "FATAL: fixture wire write failed (sqlite3 rc $?) — SQL was: $MSQL" >&2; exit 2; }
-    fi
+    # sqlite3's stderr surfaces with a rc check. A8 low (ocr r5): ONE printf seam — the tick
+    # fields differ per branch, the SQL construction/rc-check are shared (no copy-paste drift).
+    case "${FK_WIRE_STATUS:-}" in active|paused|cleared|done|"") ;; *) echo "FATAL: bad FK_WIRE_STATUS '$FK_WIRE_STATUS'" >&2; exit 2;; esac
+    MKEYESC="${MKEY//\'/\'\'}"   # ocr r3 low: quote-double key like WESC
+    EXTRA=""; [ -n "${FK_WIRE_STATUS:-}" ] && EXTRA=", 'ticks_fired', 0, 'max_ticks', 0"
+    printf -v MSQL "INSERT INTO state_meta VALUES(%s, json_object('prompt', %s, 'status', '%s', 'mode', 'interval', 'interval_seconds', %s%s)) ON CONFLICT(key) DO UPDATE SET value = excluded.value;" "'$MKEYESC'" "'$WESC'" "${FK_WIRE_STATUS:-active}" "${WSECS}.0" "$EXTRA"
+    sqlite3 "$FK_DB" "$MSQL" || { echo "FATAL: fixture wire write failed (sqlite3 rc $?) — SQL was: $MSQL" >&2; exit 2; }
   elif [ -n "${FK_DB:-}" ] && [ "${FK_NODE_MUTATE:-0}" = "1" ]; then
     # aro t1 A5: generic send-time mutation (gateway emulation for resume/stop shapes) — the row
     # must stay UNCHANGED through the controller's pre-send revalidation, then flip here.
@@ -277,6 +273,18 @@ if [ -z "$REAL_NODE" ]; then
 fi
 export PATH="$BIN:$PATH"
 
+# A8 M2 (ocr r5): the controller FAILS CLOSED on an unpinned hermes binary now (the ambient
+# PATH fallback is gone), so EVERY fixture must carry the pin through the SERVED channel.
+# This loud-fatal fake is the default pin, written once here and appended to campaign-chat.env
+# by new_fixture; cron-arm fixtures that need a LISTING fake override the pin AFTER new_fixture
+# (a sourced env file applies assignments in order — last one wins).
+cat > "$BIN/fake-hermes" <<'FH'
+#!/bin/bash
+echo "FATAL: live hermes call in test mode" >&2
+exit 2
+FH
+chmod +x "$BIN/fake-hermes"
+
 OUT=""; RC=""; FXSTATE=""; S=""; FKSTATE_SNAPSHOT=""
 
 run_cc() {  # run_cc <served> <args...> -> sets globals RC (exit code) and OUT (output).
@@ -329,6 +337,7 @@ ORCA_USER_DATA_PATH='$FXDIR/profile'
 ORCA_CLI_PATH='$FAKE_ORCA'
 ORCA_RUNTIME_ID='rid-test'
 HERMES_STATE_DB='$FXDIR/state.db'
+CAMPAIGN_HERMES_BIN='$BIN/fake-hermes'
 ENV
   S="$FXDIR/served"
   FXSTATE="$FXDIR/state.db"
@@ -342,6 +351,9 @@ pin_install_test_mode() {  # append INSTALL_TEST_MODE='1' to THIS fixture's serv
   # unsets ambient INSTALL_TEST_MODE before sourcing campaign-chat.env, and it exports the
   # SOURCED value only to the detached scheduler. A fresh new_fixture writes a clean env file,
   # so every test-mode fixture re-pins at its start (same seam as a8_pin_sched_tz).
+  # A8 low (ocr r5): EVERY controller-arming call site must use this helper — an ambient
+  # INSTALL_TEST_MODE=1 prefix on a direct "$CC" call is inert (the lig-atomlog cell was the
+  # last one doing that and now pins like every other converted fixture).
   printf "INSTALL_TEST_MODE='1'\n" >> "$S/campaign-chat.env"
 }
 
@@ -2550,7 +2562,8 @@ new_fixture "" ""
 seed_lease 600
 set_idle_fixture
 LOG="$ROOT/lig-atomlog"; rm -f "$LOG"
-FK_NODE_LOG="$LOG" INSTALL_TEST_MODE=1 INSTALL_ATTEMPTS=1 INSTALL_POLL_SECS=0.2 INSTALL_BUDGET_SECS=3 \
+pin_install_test_mode   # A8 low (ocr r5): served pin — an ambient INSTALL_TEST_MODE prefix is inert on "$CC" calls (r4 M4 unset-before-source)
+FK_NODE_LOG="$LOG" INSTALL_ATTEMPTS=1 INSTALL_POLL_SECS=0.2 INSTALL_BUDGET_SECS=3 \
   "$CC" "$S" set --after-idle 60 "$INSTR" 1m >/dev/null 2>&1 &
 ATOM_ARM=$!
 S_T0=$SECONDS
@@ -2986,13 +2999,8 @@ seed_state_lifecycle() {  # seed_state_lifecycle <lifecycle> — §7-setup analo
   grep -q CAMPAIGN_HERMES_BIN "$S/campaign-chat.env" || printf "CAMPAIGN_HERMES_BIN='%s'\n" "$BIN/fake-hermes" >> "$S/campaign-chat.env"
   "$CC" "$S" hash-pin >/dev/null 2>&1 || { echo "FATAL: fixture hash-pin failed" >&2; exit 2; }
 }
-# fake hermes for the cron-arm fixtures (test mode never calls it; a real call FAILS the fixture)
-cat > "$BIN/fake-hermes" <<'FH'
-#!/bin/bash
-echo "FATAL: live hermes call in test mode" >&2
-exit 2
-FH
-chmod +x "$BIN/fake-hermes"
+# (the loud-fatal fake hermes is created ONCE up top and pinned by new_fixture — A8 M2;
+# seed_state_lifecycle's grep-guarded append below is idempotent against it)
 recon_env() {  # reconcile session-surface env (identity chain must hold for its surface); runs "$@".
   # FK_* fixture knobs are forwarded EXPLICITLY: a function-call prefix assignment persists in the
   # shell but is NOT exported — run_cc evals them onto the command; recon_env must do the same or
@@ -3003,7 +3011,7 @@ recon_env() {  # reconcile session-surface env (identity chain must hold for its
   env RECONCILE_SURFACE=session HERMES_SESSION_CHAT_ID=test-chat HERMES_SESSION_ID=local-abc \
     FK_NODE_LOG="${FK_NODE_LOG:-}" FK_READ_TEXT="${FK_READ_TEXT:-}" FK_FIRST_TEXT="${FK_FIRST_TEXT:-}" \
     FK_MUTATE_DB="${FK_MUTATE_DB:-}" FK_DB="${FK_DB:-}" FK_WIRE_STATUS="${FK_WIRE_STATUS:-}" SET_CONFIRM_POLL_N="${SET_CONFIRM_POLL_N:-}" \
-    SET_CONFIRM_POLL_SECS="${SET_CONFIRM_POLL_SECS:-}" FK_NODE_MUTATE="${FK_NODE_MUTATE:-}" "$@"
+    SET_CONFIRM_POLL_SECS="${SET_CONFIRM_POLL_SECS:-}" FK_NODE_MUTATE="${FK_NODE_MUTATE:-}" FK_EXIT1_NOTOKEN="${FK_EXIT1_NOTOKEN:-}" "$@"   # A8 H3 (ocr r5): FK_EXIT1_NOTOKEN joins the explicit list — matrix cell (28) sets it as a non-exported function-prefix assignment
 }
 # M1 (ocr r4): reset every matrix knob at the START of EACH cell — recon_env/run_cc forward the
 # CURRENT shell value of every knob on every call, and function-call prefix assignments persist
@@ -3013,7 +3021,7 @@ recon_env() {  # reconcile session-surface env (identity chain must hold for its
 # at PRIOR fixtures' state.db). recon_reset is called at the top of every matrix cell.
 recon_reset() {
   FK_NODE_LOG=""; FK_READ_TEXT=""; FK_FIRST_TEXT=""; FK_MUTATE_DB=""; FK_DB=""; FK_WIRE_STATUS=""
-  FK_NODE_MUTATE=""; SET_CONFIRM_POLL_N=""; SET_CONFIRM_POLL_SECS=""; INSTALL_TEST_MODE=""
+  FK_NODE_MUTATE=""; SET_CONFIRM_POLL_N=""; SET_CONFIRM_POLL_SECS=""; INSTALL_TEST_MODE=""; FK_EXIT1_NOTOKEN=""   # A8 H3 (ocr r5): reset the forwarded knob too (M1: residue never leaks between cells)
 }
 recon_reset
 FK_SHOW_UNSETTLED=""; FK_SHOW_TURNLAST=""; FK_SHOW_PLACERID=""; FK_SHOW_NORID=""; FK_SHOW_REALSHAPE=""
@@ -3146,7 +3154,10 @@ FK_NODE_LOG="$LOG" FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shif
   SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 recon_env "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/aro-recon8.out" 2>&1; RC=$?
 assert "aro_recon_cleared_rearm_rc" 0 "$RC" "$(cat "$ROOT/aro-recon8.out")"
 assert_contains "aro_recon_cleared_rearm_line" "cleared — re-arm ONCE" "$(cat "$ROOT/aro-recon8.out")"
-[ -f "$S/.cleared_rearm_used" ] && assert "aro_recon_cleared_carrier_set" 0 0 || assert "aro_recon_cleared_carrier_set" 0 1 "carrier marker must exist after the re-arm"
+# A8 stale-at-tip fix: M7 (ocr r4) REMOVES the carrier when the re-arm is CONFIRMED installed
+# (self-healing per-event budget; the marker only guards the attempt window) — the old assert
+# still expected the pre-M7 once-ever marker.
+[ -f "$S/.cleared_rearm_used" ] && assert "aro_recon_cleared_carrier_released_on_confirm" 0 1 "carrier must be RELEASED after the confirmed re-arm (M7)" || assert "aro_recon_cleared_carrier_released_on_confirm" 0 0
 # second reconcile: row is now active-correct -> no-op (the carrier matters on the NEXT cleared)
 recon_env FK_NODE_LOG="$ROOT/aro-recon8b" "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/aro-recon8b.out" 2>&1; RC=$?
 assert "aro_recon_cleared_second_noop_rc" 0 "$RC"
@@ -3226,6 +3237,7 @@ AFTER_SERVED=$(ls "$S" | sort)
 assert "aro_recon_id_zero_served_writes" "$BEFORE_SERVED" "$AFTER_SERVED"
 
 # (13) missing mandatory identity (no HERMES_SESSION_CHAT_ID) -> exit 2, zero writes
+recon_reset   # A8 low (ocr r5): M1 invariant — every matrix cell resets
 env RECONCILE_SURFACE=session HERMES_SESSION_ID=local-abc \
   "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/aro-recon13.out" 2>&1; RC=$?
 assert "aro_recon_id_missing_rc" 2 "$RC" "$(cat "$ROOT/aro-recon13.out")"
@@ -3447,21 +3459,43 @@ assert_contains "aro_recon_budget_numeric_line" "budget-exhausted (ticks_fired >
 MT=$(sqlite3 "$FXSTATE" "SELECT json_extract(value,'\$.max_ticks') FROM state_meta WHERE key='loop:local-abc';")
 assert "aro_recon_budget_numeric_reset" "0" "$MT"
 
-# (24) ocr r2 M3: active row at a DIFFERENT interval than the caller arg -> NO-OP (durable
-# interval classifies; an automated tick without interval must not rewrite the operator config).
+# (24) r4 M2 contract (A8 stale-at-tip fix): an EXPLICIT interval arg is the REQUIRED interval —
+# active row, matching prompt, drifted durable interval (1800 vs caller 1m) classifies
+# wrong-instruction-or-interval -> replace ONCE, durable interval rewritten to the caller value.
+# (The old no-op expectation predated M2 and contradicted the committed classification.)
 recon_reset
 INSTR=$(instr_for reconintact)
 new_fixture "" ""
 seed_state_lifecycle executing
 sqlite3 "$FXSTATE" "INSERT INTO state_meta VALUES('loop:local-abc', json('{\"prompt\": \"p\", \"status\": \"active\", \"mode\": \"interval\", \"interval_seconds\": 1800.0, \"ticks_fired\": 0, \"max_ticks\": 0}'));"
-# re-prompt the row to the EXACT wire prompt (the no-op class keys prompt equality too)
 WP2="Run the ACD watch-shift: read $INSTR and follow it exactly (ESTOP check, STATE read first, watcher arm/check, auto-stop)"
 WP2ESC="${WP2//\'/\'\'}"   # ocr r3 low: quote-double like WESC
 sqlite3 "$FXSTATE" "UPDATE state_meta SET value = json_set(value, '\$.prompt', json_quote('$WP2ESC')) WHERE key='loop:local-abc';"
 LOG="$ROOT/aro-recon24"; rm -f "$LOG"
-recon_env FK_NODE_LOG="$LOG" "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/aro-recon24.out" 2>&1; RC=$?
-assert "aro_recon_durable_interval_noop_rc" 0 "$RC" "$(cat "$ROOT/aro-recon24.out")"
-assert_contains "aro_recon_durable_interval_noop" "no-op: own loop active and correct" "$(cat "$ROOT/aro-recon24.out")"
+FK_NODE_LOG="$LOG" FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+  FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+  SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 recon_env "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/aro-recon24.out" 2>&1; RC=$?
+assert "aro_recon_required_interval_replace_rc" 0 "$RC" "$(cat "$ROOT/aro-recon24.out")"
+assert_contains "aro_recon_required_interval_replace_line" "wrong-instruction-or-interval — replace ONCE" "$(cat "$ROOT/aro-recon24.out")"
+assert "aro_recon_required_interval_replace_sent" 0 "$(send_logged "$LOG")"
+I_NOW=$(sqlite3 "$FXSTATE" "SELECT json_extract(value,'\$.interval_seconds') FROM state_meta WHERE key='loop:local-abc';")
+assert "aro_recon_required_interval_updated" "60.0" "$I_NOW"
+
+# (24b) r4 M2 no-op half: NO explicit interval arg -> classification is PROMPT-ONLY (the
+# required interval falls back to the durable one) — a drifted durable interval must never
+# reclassify by itself, and an automated tick without an interval arg never rewrites config.
+recon_reset
+INSTR=$(instr_for reconintact2)
+new_fixture "" ""
+seed_state_lifecycle executing
+sqlite3 "$FXSTATE" "INSERT INTO state_meta VALUES('loop:local-abc', json('{\"prompt\": \"p\", \"status\": \"active\", \"mode\": \"interval\", \"interval_seconds\": 1800.0, \"ticks_fired\": 0, \"max_ticks\": 0}'));"
+WP2B="Run the ACD watch-shift: read $INSTR and follow it exactly (ESTOP check, STATE read first, watcher arm/check, auto-stop)"
+WP2BESC="${WP2B//\'/\'\'}"
+sqlite3 "$FXSTATE" "UPDATE state_meta SET value = json_set(value, '\$.prompt', json_quote('$WP2BESC')) WHERE key='loop:local-abc';"
+LOG="$ROOT/aro-recon24b"; rm -f "$LOG"
+recon_env FK_NODE_LOG="$LOG" "$CC" "$S" reconcile session "$INSTR" > "$ROOT/aro-recon24b.out" 2>&1; RC=$?
+assert "aro_recon_durable_interval_noop_rc" 0 "$RC" "$(cat "$ROOT/aro-recon24b.out")"
+assert_contains "aro_recon_durable_interval_noop" "no-op: own loop active and correct" "$(cat "$ROOT/aro-recon24b.out")"
 assert "aro_recon_durable_interval_no_send" 1 "$(send_logged "$LOG")"
 
 # (25) ocr r3 M2: below-minimum restore/replace interval -> REFUSE exit 3 BEFORE any send
@@ -3569,6 +3603,92 @@ sleep 0.5   # let it enter the confirm poll (past the send)
 kill -INT "$INT_PID" 2>/dev/null
 wait "$INT_PID" 2>/dev/null; RC_INT=$?
 assert "aro_recon_int_exit_130" 130 "$RC_INT" "INT must terminate the controller with 128+2"
+
+# (30) A8 H1 (ocr r5): own_cron_jobs emits the $3 schedule token — a FIRED/expired 11:01
+# one-shot (whole-ISO schedule in the past) classifies as ABSENT: the stale job is removed
+# (removal verified) and the arm re-recorded in test mode. A FUTURE schedule (cell 31)
+# classifies as present. Test mode alone never exercises the parse, so this cell pins a
+# LISTING fake hermes through the SERVED channel (CAMPAIGN_HERMES_BIN in campaign-chat.env —
+# an env-injected pin would be unset as ambient, r4 M4; last assignment wins at source time).
+recon_reset
+INSTR=$(instr_for reconfiredcron)
+new_fixture "" ""
+seed_state_lifecycle executing
+pin_install_test_mode
+printf '{"campaign_id": "aro", "created_at": "2026-12-16T00:00:00Z"}' > "$S/ownership_stamp.json"
+printf '{"campaign_id": "aro"}' > "$S/cron_identity.json"
+printf "CAMPAIGN_HERMES_BIN='%s'\n" "$BIN/list-hermes" >> "$S/campaign-chat.env"
+PAST_WHEN=$(python3 -c 'import datetime; print((datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=2)).isoformat())')
+cat > "$BIN/list-hermes" <<LH
+#!/bin/bash
+FLAG="$ROOT/aro-recon30-removed"
+case "\$*" in
+  *"cron list"*)
+    if [ -f "\$FLAG" ]; then
+      printf '{"result": {"jobs": [{"id": "j9", "name": "someone-elses-job", "schedule": "0 9 * * *"}]}}\n'
+    else
+      printf '{"result": {"jobs": [{"id": "j1", "name": "aro-aro-return-1101", "schedule": "$PAST_WHEN"}, {"id": "j9", "name": "someone-elses-job", "schedule": "0 9 * * *"}]}}\n'
+    fi
+    exit 0;;
+  *"cron remove j1"*) : > "\$FLAG"; printf '{"result": "removed"}\n'; exit 0;;
+esac
+echo "FATAL: unexpected hermes call: \$*" >&2
+exit 2
+LH
+chmod +x "$BIN/list-hermes"
+rm -f "$ROOT/aro-recon30-removed"
+FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+  FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+  SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 recon_env "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/aro-recon30.out" 2>&1; RC=$?
+assert "aro_recon_firedcron_rc" 0 "$RC" "$(cat "$ROOT/aro-recon30.out")"
+assert_contains "aro_recon_firedcron_removed_line" "fired/expired 11:01 one-shot removed — re-arming" "$(cat "$ROOT/aro-recon30.out")"
+assert_contains "aro_recon_firedcron_testmode_arm" "test mode: arm recorded in served marker only" "$(cat "$ROOT/aro-recon30.out")"
+assert "aro_recon_firedcron_arm_marker" 0 "$([ -f "$S/.cron_1101_armed" ] && echo 0 || echo 1)" "after the fired one-shot is removed, the test-mode arm must record the served marker"
+assert_contains "aro_recon_firedcron_foreign_kept" "someone-elses-job" "$("$BIN/list-hermes" cron list --json)" "post-removal listing still carries the foreign job (F4: never removed)"
+
+# (31) A8 H1 companion: a FUTURE 11:01 one-shot classifies as PRESENT — no removal, no re-arm,
+# no test-mode marker (M8 re-arms only FIRED schedules; the armed operator return stands).
+recon_reset
+INSTR=$(instr_for reconcronfut)
+new_fixture "" ""
+seed_state_lifecycle executing
+pin_install_test_mode
+printf '{"campaign_id": "aro", "created_at": "2026-12-16T00:00:00Z"}' > "$S/ownership_stamp.json"
+printf '{"campaign_id": "aro"}' > "$S/cron_identity.json"
+printf "CAMPAIGN_HERMES_BIN='%s'\n" "$BIN/list-hermes-future" >> "$S/campaign-chat.env"
+FUT_WHEN=$(python3 -c 'import datetime; print((datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=3)).isoformat())')
+cat > "$BIN/list-hermes-future" <<LH2
+#!/bin/bash
+case "\$*" in
+  *"cron list"*)
+    printf '{"result": {"jobs": [{"id": "j2", "name": "aro-aro-return-1101", "schedule": "$FUT_WHEN"}]}}\n'
+    exit 0;;
+esac
+echo "FATAL: unexpected hermes call: \$*" >&2
+exit 2
+LH2
+chmod +x "$BIN/list-hermes-future"
+FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+  FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+  SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 recon_env "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/aro-recon31.out" 2>&1; RC=$?
+assert "aro_recon_firedcron_future_rc" 0 "$RC" "$(cat "$ROOT/aro-recon31.out")"
+assert_contains "aro_recon_firedcron_future_present_line" "11:01 return one-shot present" "$(cat "$ROOT/aro-recon31.out")"
+assert "aro_recon_firedcron_future_no_rearm" 0 "$([ -f "$S/.cron_1101_armed" ] && echo 1 || echo 0)" "a FUTURE one-shot must NOT be removed or re-armed"
+
+# (21b) A8 H2 (ocr r5): pause --auto meeting an EXISTING MANUAL marker -> write_pause_origin
+# returns 3 = the KEPT path: rc 0 (never the refused 3, never an errexit abort), the kept
+# verdict line, the served marker UNTOUCHED (actor stays manual, F3).
+recon_reset
+INSTR=$(instr_for reconpausekept)
+new_fixture "" "$HB_ACTIVE_60"
+seed_state_lifecycle executing
+printf "CAMPAIGN_AUTO_PAUSE_TOKEN='%s'\n" "window-auto-stop-token" >> "$S/campaign-chat.env"
+printf '{"loop_row": "loop:local-abc", "actor": "manual", "cause": "operator", "timestamp": 1.0, "lifecycle_at_pause": "executing"}\n' > "$S/pause_origin.json"
+OUTK=$(SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 FK_READ_TEXT='⏸ Loop paused: recon' FK_DB="$FXSTATE" FK_MUTATE_DB="heartbeat:local-abc|status|paused" recon_env "$CC" "$S" pause --auto 2>&1); RC_K=$?
+assert "aro_pause_kept_rc" 0 "$RC_K" "$OUTK"
+assert_contains "aro_pause_kept_line" "PAUSE-ORIGIN: kept" "$OUTK"
+PA2=$(python3 -c 'import json;print(json.load(open("'"$S"'/pause_origin.json")).get("actor",""))' 2>/dev/null)
+assert "aro_pause_kept_marker_untouched" "manual" "$PA2"
 
 echo
 echo "SUMMARY: PASS=$PASS FAIL=$FAIL SKIP=$SKIP"

@@ -28,7 +28,7 @@ ENV_FILE="$SERVED/campaign-chat.env"
 # INSTALL_TEST_MODE / ARO_RECONCILE_SKIP_CRON / SCHED_TZ must also be unset BEFORE sourcing —
 # ambient values must never satisfy or steer a pin (the header invariant); only the served
 # env file may set them.
-[ -f "$ENV_FILE" ] || { echo "FATAL: campaign-chat.env missing: $ENV_FILE"; exit 2; }; unset CAMPAIGN_CHAT_ID ORCA_ASAR_DIR CHAT_SEND_JS ORCA_USER_DATA_PATH ORCA_CLI_PATH ORCA_RUNTIME_ID HERMES_STATE_DB HERMES_CHAT_ID CAMPAIGN_AUTO_PAUSE_TOKEN CAMPAIGN_HERMES_BIN CAMPAIGN_STATE_PATH INSTALL_TEST_MODE ARO_RECONCILE_SKIP_CRON SCHED_TZ 2>/dev/null || true
+[ -f "$ENV_FILE" ] || { echo "FATAL: campaign-chat.env missing: $ENV_FILE" >&2; exit 2; }; unset CAMPAIGN_CHAT_ID ORCA_ASAR_DIR CHAT_SEND_JS ORCA_USER_DATA_PATH ORCA_CLI_PATH ORCA_RUNTIME_ID HERMES_STATE_DB HERMES_CHAT_ID CAMPAIGN_AUTO_PAUSE_TOKEN CAMPAIGN_HERMES_BIN CAMPAIGN_STATE_PATH INSTALL_TEST_MODE ARO_RECONCILE_SKIP_CRON SCHED_TZ ARO_CAMPAIGN_ID 2>/dev/null || true   # A8 M3 (ocr r5): ARO_CAMPAIGN_ID steers campaign_env/CRON_NAME_PREFIX/cron-create — ambient must never steer identity either
 # M4 (ocr r4): HERMES_BIN is the sibling ambient leak of CAMPAIGN_HERMES_BIN (the resolution
 # below falls back to it) — unset so a stale ambient binary can never be executed.
 unset HERMES_BIN 2>/dev/null || true
@@ -102,9 +102,9 @@ trap 'rm -f "$SERVED/controller.lock.claim" 2>/dev/null' EXIT  # holder cleanup 
 # M5 (ocr r4): a signal mid-send must leave a TERMINAL ledger verdict, not a dangling
 # 'attempted' (dir 24 audit trail) — LEDGER is set only after the ledger-append point, hence
 # the -n guard; patch_ledger failures never mask the signal's own exit code.
-trap 'kill -TERM "${SEND_PID:-}" "${WATCHDOG_PID:-}" 2>/dev/null; [ -n "${LEDGER:-}" ] && patch_ledger "signal-terminated" 2>/dev/null; rm -f "$SERVED/controller.lock.claim" 2>/dev/null; exit 143' TERM
-trap 'kill -TERM "${SEND_PID:-}" "${WATCHDOG_PID:-}" 2>/dev/null; [ -n "${LEDGER:-}" ] && patch_ledger "signal-terminated" 2>/dev/null; rm -f "$SERVED/controller.lock.claim" 2>/dev/null; exit 130' INT
-trap 'kill -TERM "${SEND_PID:-}" "${WATCHDOG_PID:-}" 2>/dev/null; [ -n "${LEDGER:-}" ] && patch_ledger "signal-terminated" 2>/dev/null; rm -f "$SERVED/controller.lock.claim" 2>/dev/null; exit 129' HUP
+trap 'kill -TERM "${SEND_PID:-}" "${WATCHDOG_PID:-}" 2>/dev/null || true; [ -n "${LEDGER:-}" ] && patch_ledger "signal-terminated" 2>/dev/null || true; rm -f "$SERVED/controller.lock.claim" 2>/dev/null || true; exit 143' TERM
+trap 'kill -TERM "${SEND_PID:-}" "${WATCHDOG_PID:-}" 2>/dev/null || true; [ -n "${LEDGER:-}" ] && patch_ledger "signal-terminated" 2>/dev/null || true; rm -f "$SERVED/controller.lock.claim" 2>/dev/null || true; exit 130' INT
+trap 'kill -TERM "${SEND_PID:-}" "${WATCHDOG_PID:-}" 2>/dev/null || true; [ -n "${LEDGER:-}" ] && patch_ledger "signal-terminated" 2>/dev/null || true; rm -f "$SERVED/controller.lock.claim" 2>/dev/null || true; exit 129' HUP
 # inner pass: the ambient fd must prove it IS this run's held lock (r9 RH1)
 python3 -c 'import os, sys, fcntl
 lp, fdn, mypid = sys.argv[1], int(os.environ.get("CONTROLLER_LOCK_FD", "")), sys.argv[2]
@@ -419,6 +419,9 @@ fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 with os.fdopen(fd, "w") as f:
     json.dump(rec, f, indent=1); f.flush(); os.fsync(f.fileno())
 os.replace(tmp, path)
+dfd = os.open(os.path.dirname(path) or ".", os.O_RDONLY)
+try: os.fsync(dfd)
+finally: os.close(dfd)   # A8 low (ocr r5): the rename itself is only durable after a dir fsync
 PY
 }
 STATE_LIFECYCLE() {  # campaign STATE lifecycle read (STATE path pinned via campaign-chat.env)
@@ -431,7 +434,7 @@ except Exception: print("unknown")' "$sp" 2>/dev/null
 # identity gate: identity_gate <surface> -> 0 = verified (OWN_CHAT_ID set), else exit 2/3 with verdict; ZERO writes on any failure.
 identity_gate() {
   local surface="$1" env_chat="" env_id="" state_id="" campaign_env=""
-  local stamp_campaign="" cron_cid="" snap=""   # ocr r2 low: these were leaking as globals
+  local stamp_campaign="" cron_cid="" snap="" STAMP_OK=""   # ocr r2 low: these were leaking as globals; r5 low: STAMP_OK joins the list
   campaign_env="${ARO_CAMPAIGN_ID:-aro}"
   case "$surface" in
     session)
@@ -493,7 +496,7 @@ except Exception: print("")' "$sp" 2>/dev/null
 # jobs are read-only facts, never listed for mutation).
 CRON_NAME_PREFIX="aro-${ARO_CAMPAIGN_ID:-aro}-"
 cron_list_raw() { "$HERMES_BIN" cron list --json 2>/dev/null; }
-own_cron_jobs() {  # own_cron_jobs -> lines "<id> <name>" for OWN jobs only
+own_cron_jobs() {  # own_cron_jobs -> lines "<id> <name> <schedule>" for OWN jobs only (A8 H1, ocr r5: the $3 schedule token feeds cron_arm_confirm/reconcile_cron_state fired-one-shot classification; names never contain spaces)
   cron_list_raw | python3 -c '
 import sys, json
 try: d = json.load(sys.stdin)
@@ -502,7 +505,7 @@ jobs = d.get("result", {}).get("jobs") if isinstance(d.get("result"), dict) else
 if jobs is None: raise SystemExit(1)
 for j in jobs:
     name = j.get("name") or ""
-    if name.startswith(sys.argv[1]): print("%s %s" % (j.get("id", ""), name))
+    if name.startswith(sys.argv[1]): print("%s %s %s" % (j.get("id", ""), name, j.get("schedule", "")))
 ' "$CRON_NAME_PREFIX"
 }
 cron_arm_confirm() {  # cron_arm_confirm <expected-name> -> 0 iff a cron list parse finds it
@@ -578,9 +581,13 @@ if cand <= now or d.weekday() >= 5:
     while cand.weekday() >= 5: cand += datetime.timedelta(days=1)
 print(cand.isoformat())'
 }
-# hermes cron binary: the served pin (CAMPAIGN_CONTROLLER_BIN class, dir 23) wins; PATH `hermes`
-# is the fallback (fixtures pin a fake `hermes` inside the served env file for this).
-HERMES_BIN="${CAMPAIGN_HERMES_BIN:-${HERMES_BIN:-hermes}}"
+# hermes cron binary: the served pin ONLY (A8 M2, ocr r5 — dir 23/header invariant: ambient
+# values must never satisfy a pin; a PATH-resolved fallback would execute an ambient binary
+# with full campaign identity). HERMES_BIN is unset pre-source (M4) and stays unset unless the
+# served file pins it; no pin / pinned file missing => loud exit 2.
+HERMES_BIN="${CAMPAIGN_HERMES_BIN:-${HERMES_BIN:-}}"
+[ -n "$HERMES_BIN" ] || { echo "FATAL: hermes binary not pinned (set CAMPAIGN_HERMES_BIN in campaign-chat.env, dir 23)"; exit 2; }
+[ -f "$HERMES_BIN" ] || { echo "FATAL: pinned hermes binary missing: $HERMES_BIN"; exit 2; }
 # `reconcile` — the W3 executor. Order: identity gate -> watcher -> loop row table -> cron.
 # Restore actions run through the SAME bounded send+confirm machinery as the legacy commands
 # (one action per invocation per row class: exactly-once semantics per seam — a second
@@ -626,7 +633,7 @@ cmd_reconcile() {
     case "$WPID" in ""|*[!0-9]*) WPID="";; esac
     if [ -n "$WPID" ] && kill -0 "$WPID" 2>/dev/null; then
       walive=1
-      ETIMES=$(ps -p "$WPID" -o etimes= 2>/dev/null | tr -d ' ')
+      ETIMES=$(ps -p "$WPID" -o etimes= 2>/dev/null | tr -d ' ') || ETIMES=""   # A8 M4 (ocr r5): watcher may die between kill -0 and ps (TOCTOU) — non-zero rc = dead, not an errexit abort
       case "$ETIMES" in ''|*[!0-9]*) ETIMES="";; esac
       case "$WSTART" in ''|*[!0-9]*) WSTART="";; esac
       if [ -n "$ETIMES" ] && [ -n "$WSTART" ]; then
@@ -759,8 +766,8 @@ loop_decision() {  # loop_decision <raw-status> -> one-line decision; ACTION:<te
       esac;;
     absent) echo "absent — arm once|set";;
     cleared)
-      if [ -f "$SERVED/.cleared_rearm_used" ]; then echo "REFUSE: cleared already re-armed once (carrier marker present)"; return 0; fi
-      echo "cleared — re-arm ONCE (carrier: cleared_rearm_used marker)|set";;
+      if [ -f "$SERVED/.cleared_rearm_used" ]; then echo "REFUSE: cleared already re-armed once (carrier marker present) — self-healing: a failed prior attempt released this budget; this refuse is a genuine second cleared event — operator recovery: rm '$SERVED/.cleared_rearm_used'"; return 0; fi
+      echo "cleared — re-arm ONCE (carrier released on any unconfirmed attempt; re-armable per event)|set";;
     done)
       local lifecycle; lifecycle=$(STATE_LIFECYCLE)
       if [ "$lifecycle" = "executing" ]; then echo "own-done + STATE executing (permitted continuation, R-C3/R-C4 class) — restore ONCE|set"
@@ -804,7 +811,7 @@ except Exception:
       echo "CRON: 11:01 return one-shot present ($found)"; set -e; return 0
     fi
   fi
-  echo "CRON: 11:01 return one-shot NOT present in cron list (list parse: $(own_cron_jobs >/dev/null 2>&1 && echo ok || echo FAULT — foreign jobs untouched, verdict below))"
+  echo "CRON: 11:01 return one-shot NOT present in cron list (list parse: $(own_cron_jobs >/dev/null 2>&1 && echo ok || echo FAULT — foreign jobs untouched, verdict below))"   # A8 H1: the $3 schedule token is consumed by classification only, never echoed (it may embed spaces)
   if [ "${INSTALL_TEST_MODE:-0}" = "1" ]; then
     echo "CRON: test mode: arm recorded in served marker only (no live cron)"
     : > "$SERVED/.cron_1101_armed" 2>/dev/null
@@ -1175,11 +1182,13 @@ if [ "$CMD" = "reconcile" ] && [ -n "${ARO_RESTORE_ACTION:-}" ]; then
     echo "VERDICT: reconciled"
     exit 0
   fi
-  # M7 (ocr r4): the cleared exactly-once carrier is created at ATTEMPT time — BEFORE the
-  # restore send, after the stale-classification revalidation above — so a crashed or
-  # timed-out controller still consumes THIS cleared event's one-shot budget. It is removed
-  # only when the re-arm is CONFIRMED installed (the confirm block below), making the
-  # re-armable budget per-cleared-event rather than once-ever.
+  # M7 (ocr r4) + A8 low (ocr r5): the cleared exactly-once carrier is created at ATTEMPT
+  # time — BEFORE the restore send, after the stale-classification revalidation above — so a
+  # crashed or timed-out controller still consumes THIS cleared event's one-shot budget. It is
+  # removed when the re-arm is CONFIRMED installed (the confirm block below) AND on every
+  # unconfirmed verdict (no-confirmation / send-timeout / send-failed / stale-classification —
+  # the one-send restore seam cannot create a second event), so a transient gateway fault can
+  # never permanently disarm the campaign; the budget is per-cleared-EVENT, self-healing.
   if [ "$ROW_ST" = "cleared" ]; then : > "$SERVED/.cleared_rearm_used" 2>/dev/null; fi
 fi
 # bounded send (SEND_TIMEOUT_SECS, default 60s); node stdio DETACHED: an orphaned child inheriting stdout/stderr would hold the caller's capture pipe open forever — judged by EXIT STATUS only. r6 R6-2 TWO-STAGE watchdog: SIGTERM at budget, SIGKILL after SEND_KILL_GRACE_SECS — a TERM-immune child must never wedge `wait`; the FATAL timeout verdict ALWAYS lands. r7 M2/r8 L206: knobs validated BEFORE the send, PURE-BASH on the RAW string (NO awk -v: BSD awk processes escapes, '5\60' validates as "50" while sleep sees the raw and dies -> watchdog disarmed). M6 (ocr r2)/M4 (ocr r3): decimals stay legal and the watchdog keeps EXACT-knob TERM timing; only the KILL-grace stage is ceil-stepped (see below).
@@ -1232,6 +1241,10 @@ wait "$SEND_PID" 2>/dev/null; SEND_RC=$?
 kill "$WATCHDOG_PID" 2>/dev/null || true; wait "$WATCHDOG_PID" 2>/dev/null || true
 set -e
 if [ "$SEND_RC" -ne 0 ]; then  # verdict AFTER the bounded wait (r6 R6-2: the timeout must be OBSERVED, never raced)
+  # A8 low (ocr r5): a failed/timeout send must RELEASE the cleared exactly-once carrier —
+  # the budget is per-EVENT and self-healing (see the ATTEMPT-time creation above); the
+  # one-send restore seam cannot create a second cleared event inside this invocation.
+  if [ "${ROW_ST:-}" = "cleared" ]; then rm -f "$SERVED/.cleared_rearm_used" 2>/dev/null; fi
   case "$SEND_RC" in 143|137) echo "FATAL: send exceeded ${SEND_TIMEOUT_SECS}s (SEND_TIMEOUT_SECS) — node killed, exchange NOT counted"; patch_ledger "send-timeout";;
     *) echo "FATAL: send failed (exit $SEND_RC) — exchange NOT counted"; patch_ledger "send-failed";; esac; exit 1
 fi
@@ -1356,7 +1369,7 @@ case "$CMD" in
       # L11 (ocr r4): write_pause_origin rc 3 = an existing MANUAL marker was KEPT (auto write
       # refused) — print the kept verdict, never the recorded one (no contradictory audit line).
       if [ "$CMD" = "pause" ]; then
-        write_pause_origin "$SESSION_ID" "$PAUSE_CAUSE" "$PAUSE_ACTOR"; PORC=$?
+        PORC=0; write_pause_origin "$SESSION_ID" "$PAUSE_CAUSE" "$PAUSE_ACTOR" || PORC=$?   # A8 H2 (ocr r5): rc 3 = kept-manual path, NEVER an errexit abort
         [ "$PORC" -eq 3 ] && { echo "PAUSE-ORIGIN: kept ($PAUSE_ACTOR write refused — manual marker stands, $PAUSE_CAUSE)"; exit 0; }
         [ "$PORC" -eq 0 ] || exit 2
         echo "PAUSE-ORIGIN: recorded ($PAUSE_ACTOR, $PAUSE_CAUSE, lifecycle $(STATE_LIFECYCLE))"
