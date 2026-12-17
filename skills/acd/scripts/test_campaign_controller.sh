@@ -4395,7 +4395,8 @@ assert "aro_t3_sched_aidlock_control_reuses_surviving_id" "$BEFORE_AID" "$CONTRO
 #
 # canon_canon_env: append canonical-id pins to THIS fixture's served env file (served channel
 # only — the controller never trusts ambient identity env, mirroring pin_install_test_mode).
-CRON_NAME_PREFIX_RETURN=""   # per-cell: the canonical `aro-<CANON>-return-1101` name (H-1 marker content)
+# (r3 H-2: CRON_NAME_PREFIX_RETURN deleted — the marker content is written by the CONTROLLER
+# now; the test-side per-cell self-write that consumed this variable made H-1 vacuous.)
 canon_canon_env() {  # canon_canon_env [CAMPAIGN_ID] — always pins CAMPAIGN_CHAT_ID; adds CAMPAIGN_ID when arg non-empty
   printf "CAMPAIGN_CHAT_ID='%s'\n" "${1:-}" >> "$S/campaign-chat.env"
   [ -z "${2:-}" ] || printf "CAMPAIGN_ID='%s'\n" "$2" >> "$S/campaign-chat.env"
@@ -4437,7 +4438,6 @@ canon_cron_cell() {  # canon_cron_cell <tag> <chat-pin> <campaign-pin-or-empty> 
   canon_canon_env "$chatp" "$cid"
   printf '{"campaign_id": "%s", "created_at": "2026-12-16T00:00:00Z"}' "$stamp" > "$S/ownership_stamp.json"
   local ownid; [ -n "$cid" ] && ownid="$cid" || ownid="$chatp"
-  CRON_NAME_PREFIX_RETURN="aro-${ownid}-return-1101"   # H-1: the canonical name this cell's marker must record
   canon_11fake "hermes-$tag" "$ownid" beta
   printf "CAMPAIGN_HERMES_BIN='%s'\n" "$BIN/hermes-$tag" >> "$S/campaign-chat.env"
   rm -f "$ROOT/canon-calls" "$S/.cron_1101_armed"
@@ -4450,7 +4450,12 @@ canon_cron_cell() {  # canon_cron_cell <tag> <chat-pin> <campaign-pin-or-empty> 
   assert_contains "canon_${tag}_rearm_testmode" "test mode: arm recorded in served marker only" "$(cat "$ROOT/canon-$tag.out")"
   assert "canon_${tag}_no_sibling_remove" "0" "$(grep -c 'cron remove js' "$ROOT/canon-calls" 2>/dev/null)" "the sibling beta job must never be listed for removal (own-prefix filter)"   # M-1: grep -c prints 0 regardless; `|| echo 0` appended a second 0 (double-print, never equal)
   assert "canon_${tag}_remove_own_only" "1" "$(grep -c 'cron remove' "$ROOT/canon-calls" 2>/dev/null)" "exactly ONE removal: own fired one-shot only"   # M-1: same double-print idiom removed
-  printf '%s\n' "$CRON_NAME_PREFIX_RETURN" > "$S/.cron_1101_armed"   # H-1: the test-mode re-arm marker records THE canonical one-shot name it stands for
+  # H-2 (r3): assert the CONTROLLER-written marker. reconcile_cron_state's test-mode branch
+  # records the canonical name it stands for (r3: printf '%s' "$want11"), so the cell-level
+  # marker assertions below read the controller's own output — never overwrite the marker
+  # after the run (the r2 self-write made canon_{alpha,beta,legacy}_calls_own_name vacuous:
+  # a regression recording a legacy aro-aro- name would have passed silently). The live
+  # cron create --name leg stays proven by cell (c7).
 }
 # (c1) ALPHA: CAMPAIGN_ID=alpha pin — prefix `aro-alpha-`, own stamp matches, sibling beta
 # job untouched; NO produced name/prompt/prefix carries the literal standalone id `aro`.
@@ -4464,7 +4469,7 @@ canon_cron_cell() {  # canon_cron_cell <tag> <chat-pin> <campaign-pin-or-empty> 
 # separately by the non-test-mode cell (c7) below.
 canon_cron_cell alpha test-chat alpha alpha
 canon_calls=$(cat "$ROOT/canon-calls" 2>/dev/null)
-assert_contains "canon_alpha_calls_own_name" "aro-alpha-return-1101" "$(cat "$S/.cron_1101_armed" 2>/dev/null)" "the test-mode re-arm marker records THIS campaign's canonical one-shot name (H-1: not the calls log — test mode never invokes cron create)"
+assert_contains "canon_alpha_calls_own_name" "aro-alpha-return-1101" "$(cat "$S/.cron_1101_armed" 2>/dev/null)" "the CONTROLLER-written test-mode re-arm marker records THIS campaign's canonical one-shot name (H-1/H-2 r3: written by reconcile_cron_state, never by this test)"
 case "$canon_calls" in *'aro-beta'*|*'aro-aro'*) FAIL=$((FAIL+1)); echo "FAIL canon_alpha_no_foreign_literal: calls carry a foreign/legacy id — $canon_calls";; *) PASS=$((PASS+1)); echo "PASS canon_alpha_no_foreign_literal";; esac
 grep -v '^IDENTITY' "$ROOT/canon-alpha.out" | grep -Eq '(^|[^A-Za-z0-9_-])aro([^A-Za-z0-9_-]|$)' \
   && { FAIL=$((FAIL+1)); echo "FAIL canon_alpha_no_standalone_aro: output carries the literal standalone id 'aro' — $(grep -En '(^|[^A-Za-z0-9_-])aro([^A-Za-z0-9_-]|$)' "$ROOT/canon-alpha.out" | head -3)"; } \
@@ -4474,13 +4479,13 @@ grep -v '^IDENTITY' "$ROOT/canon-alpha.out" | grep -Eq '(^|[^A-Za-z0-9_-])aro([^
 canon_cron_cell beta test-chat beta beta
 canon_calls=$(cat "$ROOT/canon-calls" 2>/dev/null)
 case "$canon_calls" in *'aro-alpha'*) FAIL=$((FAIL+1)); echo "FAIL canon_beta_no_alpha_touch: beta cleanup touched an alpha-named job — $canon_calls";; *) PASS=$((PASS+1)); echo "PASS canon_beta_no_alpha_touch";; esac
-assert_contains "canon_beta_calls_own_name" "aro-beta-return-1101" "$(cat "$S/.cron_1101_armed" 2>/dev/null)" "the test-mode re-arm marker records beta's own canonical one-shot name (H-1)"
+assert_contains "canon_beta_calls_own_name" "aro-beta-return-1101" "$(cat "$S/.cron_1101_armed" 2>/dev/null)" "the CONTROLLER-written marker records beta's own canonical one-shot name (H-1/H-2 r3)"
 
 # (c3) LEGACY: NO CAMPAIGN_ID pin — canonical id falls back to CAMPAIGN_CHAT_ID: cron prefix
 # `aro-test-chat-`, no FATAL, no 'aro' literal anywhere in the produced names.
 canon_cron_cell legacy test-chat "" test-chat
 canon_calls=$(cat "$ROOT/canon-calls" 2>/dev/null)
-assert_contains "canon_legacy_calls_own_name" "aro-test-chat-return-1101" "$(cat "$S/.cron_1101_armed" 2>/dev/null)" "the test-mode re-arm marker records the chat-id fallback canonical name (H-1)"
+assert_contains "canon_legacy_calls_own_name" "aro-test-chat-return-1101" "$(cat "$S/.cron_1101_armed" 2>/dev/null)" "the CONTROLLER-written marker records the chat-id fallback canonical name (H-1/H-2 r3)"
 case "$canon_calls" in *'aro-aro'*|*'aro-alpha'*|*'aro-beta'*) FAIL=$((FAIL+1)); echo "FAIL canon_legacy_no_literal: legacy fallback produced a literal/foreign id — $canon_calls";; *) PASS=$((PASS+1)); echo "PASS canon_legacy_no_literal";; esac
 case "$(cat "$ROOT/canon-legacy.out")" in *FATAL*) FAIL=$((FAIL+1)); echo "FAIL canon_legacy_no_fatal: legacy run emitted FATAL — $(tail -n 3 "$ROOT/canon-legacy.out")";; *) PASS=$((PASS+1)); echo "PASS canon_legacy_no_fatal";; esac
 
@@ -4567,7 +4572,7 @@ env ARO_CAMPAIGN_ID=beta RECONCILE_SURFACE=session HERMES_SESSION_CHAT_ID=test-c
 assert "canon_ambient_rc" 0 "$RC" "$(tail -n 3 "$ROOT/canon-ambient.out")"
 assert_contains "canon_ambient_identity_ok" "IDENTITY: ok (session surface" "$(cat "$ROOT/canon-ambient.out")"
 canon_calls=$(cat "$ROOT/canon-calls" 2>/dev/null)
-assert_contains "canon_ambient_calls_own_name" "aro-alpha-return-1101" "$(cat "$S/.cron_1101_armed" 2>/dev/null)" "ambient ARO_CAMPAIGN_ID must never steer the cron prefix (H-1: the marker records the canonical name)"
+assert_contains "canon_ambient_calls_own_name" "aro-alpha-return-1101" "$(cat "$S/.cron_1101_armed" 2>/dev/null)" "ambient ARO_CAMPAIGN_ID must never steer the cron prefix (H-1: the CONTROLLER-written marker records the canonical name)"
 
 # (c7) H-1 (r2): LIVE arm leg WITHOUT INSTALL_TEST_MODE — `cron create --name
 # aro-alpha-return-1101` IS invoked and logged, proving the canonical NAME reaches the cron
@@ -4625,6 +4630,11 @@ seed_state_lifecycle executing test-chat   # legacy regime: canonical id = chat-
 pin_install_test_mode
 canon_canon_env test-chat ""            # NO CAMPAIGN_ID pin — the legacy regime
 printf '{"campaign_id": "aro", "created_at": "2026-12-16T00:00:00Z"}' > "$S/ownership_stamp.json"   # old-regime stamp
+# LOW (ocr r2 delta, self-containment): define the cell's OWN timestamps — the r2 heredoc
+# consumed c7's locals (~40 lines upstream), so a reorder/split of c7 silently emptied the
+# schedules here and the fired classifier flipped the legacy job to FUTURE far from the cause.
+PAST_WHEN=$(python3 -c 'import datetime; print((datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=2)).isoformat())')
+FUT_WHEN=$(python3 -c 'import datetime; print((datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=3)).isoformat())')
 cat > "$BIN/hermes-m3legacy" <<CM
 #!/bin/bash
 CALLS="$ROOT/canon-calls"
@@ -4633,7 +4643,11 @@ printf '%s\n' "\$*" >> "\$CALLS"
 case "\$*" in
   *"cron list"*)
     if [ -f "\$FLAG" ]; then
-      printf '{"result": {"jobs": [{"id": "j9", "name": "aro-alpha-return-1101", "schedule": "$FUT_WHEN"}]}}\n'
+      # r3 (ocr r2 delta): the SECOND run's listing KEEPS a legacy job (relisted as FUTURE —
+      # a fired one-shot would be removed again and the calls log would grow). With the job
+      # still listed, note suppression on run 2 is attributable to the MARKER alone: the
+      # un-gated r2 emission would have re-printed the note here.
+      printf '{"result": {"jobs": [{"id": "j9", "name": "aro-alpha-return-1101", "schedule": "$FUT_WHEN"}, {"id": "jl2", "name": "aro-aro-return-1101", "schedule": "$FUT_WHEN"}]}}\n'
     else
       printf '{"result": {"jobs": [{"id": "jl", "name": "aro-aro-return-1101", "schedule": "$PAST_WHEN"}, {"id": "j9", "name": "aro-alpha-return-1101", "schedule": "$FUT_WHEN"}]}}\n'
     fi
@@ -4661,7 +4675,13 @@ FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
   FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
   SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 recon_env "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/canon-m3legacy2.out" 2>&1; RC2=$?
 assert "canon_m3legacy_second_rc" 0 "$RC2" "$(tail -n 3 "$ROOT/canon-m3legacy2.out")"
-assert "canon_m3legacy_note_once_only" "0" "$(grep -c 'MIGRATION: legacy-prefix one-shot recognised' "$ROOT/canon-m3legacy2.out")" "the MIGRATION note is logged ONCE per served dir (marker file present on the second run)"
+# r3 H-1: with the legacy job STILL listed on run 2 (now FUTURE), the fired leg must NOT
+# remove anything — the one-shot-present early-return keeps the FUTURE job standing.
+assert "canon_m3legacy_second_no_remove" "0" "$(grep -c 'cron remove' "$ROOT/canon-calls" 2>/dev/null)" "a FUTURE legacy one-shot on run 2 stands untouched — no removal on the marker-present pass"
+# r3 H-2/M-3: run 2 classified the relisted legacy job PRESENT (FUTURE) -> early return ->
+# no NEW re-arm; the marker still holds run 1's controller-written canonical name.
+assert_contains "canon_m3legacy_second_marker_name" "aro-test-chat-return-1101" "$(cat "$S/.cron_1101_armed" 2>/dev/null)" "the re-arm marker carries the CONTROLLER-written canonical name (H-2 r3: no test-side write anywhere in this cell)"
+assert "canon_m3legacy_note_once_only" "0" "$(grep -c 'MIGRATION: legacy-prefix one-shot recognised' "$ROOT/canon-m3legacy2.out")" "the MIGRATION note is logged ONCE per served dir — the legacy job REMAINS LISTED on run 2, so suppression here is attributable to the marker alone"
 assert "canon_m3legacy_marker_file_json" "0" "$(python3 -c 'import json,sys
 try:
     d = json.load(open(sys.argv[1]))

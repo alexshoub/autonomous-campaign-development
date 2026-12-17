@@ -861,6 +861,11 @@ reconcile_cron_state() {  # verify/arm the 11:01 return one-shot (dir 19: armed 
   # dir as a MIGRATION note (marker file, fail-soft).
   LEGACY_TOKEN=""
   if [ -z "${CAMPAIGN_ID:-}" ]; then
+    # canon-fix r3 H-1: the emission carries the FULL three-field row "<id> <name> <schedule>"
+    # (same layout own_cron_jobs produces) — the FIRED/EXPIRED classifier below strips only
+    # id+name, so a two-field legacy row fed it an EMPTY schedule, fromisoformat('') raised,
+    # IS_PAST fell back to 'future' and a FIRED legacy one-shot stayed 'present' forever
+    # (dead-wake regression). The note loop/marker builder keep consuming id+name only.
     LEGACY_TOKEN=$(cron_list_raw 2>/dev/null | python3 -c '
 import sys, json, re
 try: d = json.load(sys.stdin)
@@ -871,19 +876,26 @@ out = []
 for j in jobs:
     m = re.match(r"^aro-(aro)-return-1101$", j.get("name") or "")
     if m and m.group(1):
-        out.append("%s %s" % (j.get("id", ""), j.get("name", "")))
+        out.append("%s %s %s" % (j.get("id", ""), j.get("name", ""), j.get("schedule", "")))
 print("\n".join(out))' 2>/dev/null)
     if [ -n "$LEGACY_TOKEN" ]; then
-      local lg_id lg_name MIG_FLAG="commit"
-      [ -f "$SERVED/.cron_legacy_migration_noted" ] && MIG_FLAG="noted"
-      printf '%s\n' "$LEGACY_TOKEN" | while IFS=' ' read -r lg_id lg_name; do
-        [ -n "$lg_id" ] || continue
-        echo "CRON: MIGRATION: legacy-prefix one-shot recognised as this campaign's own (old ambient regime): $lg_name (id $lg_id)"
-      done
-      if [ "$MIG_FLAG" = "commit" ]; then
+      local lg_id lg_name
+      # canon-fix r3 M-1: the WHOLE note emission (echo loop + marker write) is gated on the
+      # marker — the old code echoed unconditionally, so while any legacy one-shot remains
+      # listed (a FUTURE legacy job stands untouched by design) the note re-printed on every
+      # reconcile pass, and a failed marker write (|| true) kept MIG_FLAG at 'commit' and
+      # retried forever. Fail-soft is kept: a marker-write failure leaves the note LIVE for
+      # the next pass, it only never prints twice within one pass.
+      if [ ! -f "$SERVED/.cron_legacy_migration_noted" ]; then
+        printf '%s\n' "$LEGACY_TOKEN" | while IFS=' ' read -r lg_id lg_name; do
+          [ -n "$lg_id" ] || continue
+          echo "CRON: MIGRATION: legacy-prefix one-shot recognised as this campaign's own (old ambient regime): $lg_name (id $lg_id)"
+        done
+        # r3 H-1: rows are three-field now — drop id AND name before quoting (the note loop
+        # above keeps consuming id+name only; the marker's `recognised` list stays name-only).
         printf '{"legacy_prefix": "aro-aro-", "canonical_id": "%s", "recognised": [%s], "noted_at": "%s"}\n' \
           "$CANON_ID" \
-          "$(printf '%s\n' "$LEGACY_TOKEN" | sed 's/^[^ ]* /"/;s/$/"/' | paste -sd, -)" \
+          "$(printf '%s\n' "$LEGACY_TOKEN" | sed 's/^[^ ]* [^ ]* */"/;s/$/"/' | paste -sd, -)" \
           "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$SERVED/.cron_legacy_migration_noted" 2>/dev/null || true
       fi
       lg_id=$(printf '%s\n' "$LEGACY_TOKEN" | head -1 | awk '{print $1}')
@@ -927,7 +939,10 @@ except Exception:
   echo "CRON: 11:01 return one-shot NOT present in cron list (list parse: $(own_cron_jobs >/dev/null 2>&1 && echo ok || echo FAULT — foreign jobs untouched, verdict below))"   # A8 H1: the $3 schedule token is consumed by classification only, never echoed (it may embed spaces)
   if [ "${INSTALL_TEST_MODE:-0}" = "1" ]; then
     echo "CRON: test mode: arm recorded in served marker only (no live cron)"
-    : > "$SERVED/.cron_1101_armed" 2>/dev/null
+    # canon-fix r3 H-2: the marker RECORDS the canonical one-shot name it stands for (the
+    # test-mode stand-in for the live `cron create --name "$want11"` below, which the tests
+    # assert on via the served file) — the old bare truncate (`: >`) left the marker empty.
+    printf '%s' "$want11" > "$SERVED/.cron_1101_armed" 2>/dev/null
     set -e; return 0
   fi
   # M8 (ocr r4): an unparsable clock is an operator WARNING and an arm SKIP — never a garbage
