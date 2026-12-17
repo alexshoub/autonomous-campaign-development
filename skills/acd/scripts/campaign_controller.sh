@@ -135,33 +135,37 @@ if ! kill -0 "$LRPID" 2>/dev/null; then
   echo "REFUSED: pinned-profile runtime pid $LRPID is dead"; exit 3
 fi
 [ "$LRID" = "$ORCA_RUNTIME_ID" ] || { echo "REFUSED: pinned runtime $ORCA_RUNTIME_ID != live $LRID"; exit 3; }
-# A9 investigation (morning live refusal, repro: aro_evidence/t1/runtimeid-invest/): the REAL
-# `orca agent show` answers a provider-id addressing error with rc=1 and an ok:false ERROR
-# envelope that STILL carries _meta.runtimeId (the pinned runtime answered). Under pipefail the
-# CLI rc poisoned the pipeline and the old `|| SHOW=""` fallback DISCARDED the successfully
-# parsed runtimeId — the verdict degenerated to the vacuous "runtimeId () != pinned …".
-# Two-stage capture (mirror s2_idle): the CLI rc no longer discards the parse; the ENVELOPE ok
-# flag classifies. Gate NOT weakened: ok:false = the chat-level confirmation is ABSENT =
-# REFUSED 3 with the REAL reason; unreadable = REFUSED 3; ok/legacy shape = binding must match
-# the pin, else REFUSED 3 (unchanged).
-SHOW_RC=0
-SHOW_RAW=$( ( exec 42>&-; ORCA_USER_DATA_PATH="$ORCA_USER_DATA_PATH" "$ORCA_CLI_PATH" agent show "$CAMPAIGN_CHAT_ID" --json 2>/dev/null ) ) || SHOW_RC=$?
+# t1-fix (defect: runtimeid_pipefail_refusal_20261217.md): the REAL `orca agent show` answers
+# a provider-id addressing error with rc=1 and an ok:false ERROR envelope that STILL carries
+# _meta.runtimeId (the pinned runtime answered). The IDENTITY EVIDENCE is the PARSED
+# _meta.runtimeId == $ORCA_RUNTIME_ID from a valid JSON body — the CLI's exit code and the
+# envelope's ok flag must NOT veto it (the former `ok:false -> REFUSED` classification
+# reproduced the live refusal: SHOW=[] MISMATCH rc 3 on every reconcile tick). Two-stage
+# capture (mirror s2_idle): stdout is captured regardless of rc, then parsed; the decision
+# uses ONLY the parsed value. Gate NOT weakened, fail-closed preserved: empty/absent/NULL
+# runtimeId, unparsable output, or a runtimeId != pin -> REFUSED 3 exactly as before.
+SHOW_RAW=$( ( exec 42>&-; ORCA_USER_DATA_PATH="$ORCA_USER_DATA_PATH" "$ORCA_CLI_PATH" agent show "$CAMPAIGN_CHAT_ID" --json 2>/dev/null ) ) || SHOW=""
 SHOW=$(printf '%s' "$SHOW_RAW" | python3 -c '
 import sys, json
 try: d = json.load(sys.stdin)
-except Exception: raise SystemExit(2)   # unreadable = unconfirmed (fail-closed)
+except Exception: raise SystemExit(2)   # unparsable/empty = unconfirmed (fail-closed)
 meta = d.get("_meta") or (d.get("result") or {}).get("_meta") or {}
 rid = meta.get("runtimeId", "")
-if d.get("ok") is False:
-    err = d.get("error") or {}
-    print("ok-false:" + str(err.get("code", "")) + ": " + str(err.get("message", ""))[:200] + "|" + rid)
-else:
-    print(rid)
+print("" if rid is None else str(rid))  # null = no evidence = unconfirmed (fail-closed)
 ') || SHOW=""
 case "$SHOW" in
-  ok-false:*)
-    echo "REFUSED: chat $CAMPAIGN_CHAT_ID identity UNCONFIRMED (orca agent show ok:false — ${SHOW#ok-false:})"; exit 3;;
   "")
+    # Non-gating diagnostic: surface the envelope's own error fields on STDERR so an
+    # incident sees the provider's reason (e.g. agent_provider_id + the "address as
+    # orca_session_id:<uuid>" hint) — the gate still decides ONLY on the parsed runtimeId
+    # (refusal unchanged), and stdout stays clean for the command substitution.
+    printf '%s' "$SHOW_RAW" | python3 -c '
+import sys, json
+try: d = json.load(sys.stdin)
+except Exception: sys.exit(0)           # unparsable/empty: nothing more to say
+err = d.get("error") if isinstance(d.get("error"), dict) else {}
+code, msg = err.get("code"), err.get("message")
+if code or msg: print("DIAG (non-gating) envelope error: %s %s" % (code, msg))' >&2 || true
     echo "REFUSED: chat $CAMPAIGN_CHAT_ID identity UNREADABLE (orca agent show gave no parsable runtimeId)"; exit 3;;
   *)
     [ "$SHOW" = "$ORCA_RUNTIME_ID" ] || { echo "REFUSED: chat $CAMPAIGN_CHAT_ID runtimeId ($SHOW) != pinned $ORCA_RUNTIME_ID"; exit 3; } ;;

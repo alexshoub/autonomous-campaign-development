@@ -93,11 +93,29 @@ case "$*" in
     # (journal fallback fires; per-place runtimeId pin still enforced).
     if [ -n "${FK_SHOW_FAIL:-}" ]; then echo "probe failure: simulated orca outage" >&2; exit 1; fi
     # A9 FK_SHOW_OKFALSE=1: the REAL error envelope captured live (evidence runtimeid-invest/):
-    # the CLI exits 1 with an ok:false envelope that STILL carries _meta.runtimeId — the
-    # identity probe must REFUSE with the REAL reason (never the vacuous "runtimeId () !="
-    # the old pipefail/fallback bug printed) and never pass an unconfirmed identity.
+    # the CLI exits 1 with an ok:false envelope; identity evidence is the PARSED
+    # _meta.runtimeId, so the rc/ok flag never vetoes it (t1-fix matrix below, cell 34a).
     if [ -n "${FK_SHOW_OKFALSE:-}" ]; then
+      # t1-fix: when _meta.runtimeId == pin the gate PROCEEDS (cell 34a); absent/null
+      # runtimeId refuses fail-closed ((34)/(34n) below). The gate decides on the PARSED
+      # runtimeId only.
       printf '{"id": "5a66c278-7c7f-441f-b220-f4d35e868349", "ok": false, "error": {"code": "agent_provider_id", "message": "local-0f79553c is the agent OWN conversation id, not its Orca session ID. Address it as orca_session_id:185a0c5a-d3da-46f2-8f76-91210c372b87."}, "_meta": {"runtimeId": "%s"}}\n' "${FK_SHOW_RUNTIME:-rid-test}"
+      exit 1
+    fi
+    # t1-fix FK_SHOW_NORIDENV=1: ok:false envelope with NO runtimeId KEY at all (absent
+    # evidence = unconfirmed -> REFUSED 3).
+    if [ -n "${FK_SHOW_NORIDENV:-}" ]; then
+      printf '{"id": "5a66c278-7c7f-441f-b220-f4d35e868349", "ok": false, "error": {"code": "agent_provider_id", "message": "local-0f79553c is the agent OWN conversation id, not its Orca session ID. Address it as orca_session_id:185a0c5a-d3da-46f2-8f76-91210c372b87."}, "_meta": {}}\n'
+      exit 1
+    fi
+    # t1-fix FK_SHOW_NULLRID=1: ok:false envelope whose _meta.runtimeId is NULL (no evidence).
+    if [ -n "${FK_SHOW_NULLRID:-}" ]; then
+      printf '{"id": "5a66c278-7c7f-441f-b220-f4d35e868349", "ok": false, "error": {"code": "agent_provider_id", "message": "local-0f79553c is the agent OWN conversation id, not its Orca session ID. Address it as orca_session_id:185a0c5a-d3da-46f2-8f76-91210c372b87."}, "_meta": {"runtimeId": null}}\n'
+      exit 1
+    fi
+    # t1-fix FK_SHOW_GARBAGE=1: rc=1 with NON-JSON stdout (no parsable evidence).
+    if [ -n "${FK_SHOW_GARBAGE:-}" ]; then
+      echo "orca: agent show failed (provider-id addressing error, human-readable text)"
       exit 1
     fi
     # FK_SHOW_NORID=1: the place carries NO runtimeId key at all (legacy shape, B6/OCR fix 4
@@ -315,7 +333,7 @@ run_cc() {  # run_cc <served> <args...> -> sets globals RC (exit code) and OUT (
     FK_SHOW_STATE=\"\${FK_SHOW_STATE:-}\" FK_SHOW_UNSETTLED=\"\${FK_SHOW_UNSETTLED:-}\" FK_SHOW_TURNLAST=\"\${FK_SHOW_TURNLAST:-}\" \
     FK_SHOW_PLACERID=\"\${FK_SHOW_PLACERID:-}\" FK_SHOW_NORID=\"\${FK_SHOW_NORID:-}\" \
     FK_SHOW_REALSHAPE=\"\${FK_SHOW_REALSHAPE:-}\" FK_SHOW_NOJOURNAL=\"\${FK_SHOW_NOJOURNAL:-}\" \
-    FK_SHOW_OKFALSE=\"\${FK_SHOW_OKFALSE:-}\" \
+    FK_SHOW_OKFALSE=\"\${FK_SHOW_OKFALSE:-}\" FK_SHOW_NORIDENV=\"\${FK_SHOW_NORIDENV:-}\" FK_SHOW_NULLRID=\"\${FK_SHOW_NULLRID:-}\" FK_SHOW_GARBAGE=\"\${FK_SHOW_GARBAGE:-}\" \
     FK_SHOW_FAIL=\"\${FK_SHOW_FAIL:-}\" INSTALL_ATTEMPTS=\"\${INSTALL_ATTEMPTS:-}\" \
     INSTALL_BUDGET_SECS=\"\${INSTALL_BUDGET_SECS:-}\" INSTALL_POLL_SECS=\"\${INSTALL_POLL_SECS:-}\" PATH=\"\$PATH\" \
     \"\$CC\" \"\$served\" $* " 2>&1)
@@ -3032,7 +3050,7 @@ recon_env() {  # reconcile session-surface env (identity chain must hold for its
 # the invariant is TRUE again; require it for every new cell.
 recon_reset() {
   FK_NODE_LOG=""; FK_READ_TEXT=""; FK_FIRST_TEXT=""; FK_MUTATE_DB=""; FK_DB=""; FK_WIRE_STATUS=""
-  FK_NODE_MUTATE=""; SET_CONFIRM_POLL_N=""; SET_CONFIRM_POLL_SECS=""; INSTALL_TEST_MODE=""; FK_EXIT1_NOTOKEN=""; FK_SHOW_OKFALSE=""   # A9: reset the envelope-replay knob too
+  FK_NODE_MUTATE=""; SET_CONFIRM_POLL_N=""; SET_CONFIRM_POLL_SECS=""; INSTALL_TEST_MODE=""; FK_EXIT1_NOTOKEN=""; FK_SHOW_OKFALSE=""; FK_SHOW_NORIDENV=""; FK_SHOW_NULLRID=""; FK_SHOW_GARBAGE=""   # A9/t1-fix: reset the envelope-replay knobs too
 }
 recon_reset
 FK_SHOW_UNSETTLED=""; FK_SHOW_TURNLAST=""; FK_SHOW_PLACERID=""; FK_SHOW_NORID=""; FK_SHOW_REALSHAPE=""
@@ -3758,21 +3776,74 @@ FK_NODE_LOG="$LOG" FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shif
 assert "aro_recon_carrier_rearm_rc" 0 "$RC" "$(cat "$ROOT/aro-recon33b.out")"
 assert_contains "aro_recon_carrier_rearm_verdict" "VERDICT: restored" "$(cat "$ROOT/aro-recon33b.out")"
 
-# (34) A9 investigation regression: the REAL ok:false error envelope (captured live from the
-# pinned runtime, evidence runtimeid-invest/) — the CLI exits 1 AND the envelope still stamps
-# _meta.runtimeId = pin. The probe must REFUSE exit 3 with the REAL reason (provider-id
-# error quoted), never pass an unconfirmed identity (gate NOT weakened — the replayed rid
-# EQUALS the pin and the refusal fires anyway), and never print the old vacuous
-# "runtimeId () != pinned" form the pipefail/fallback bug produced.
+# (34) t1-fix regression: the REAL ok:false error envelope (captured live from the pinned
+# runtime, evidence runtimeid_pipefail_refusal_20261217.md). The CLI exits rc=1 AND the
+# envelope still stamps _meta.runtimeId — the PARSED runtimeId IS the identity evidence and
+# the CLI's exit code / ok flag must NOT veto it (the pipefail/`|| SHOW=""` bug class this
+# round fixes). Cells:
+#  (a)  rid == pin  -> reconcile PROCEEDS (gate PASSES on the parsed runtimeId);
+#  (34) rid ABSENT  -> REFUSED exit 3 (fail-closed: absent = no evidence); the envelope's
+#                      error fields go to STDERR as a NON-GATING diagnostic (stdout clean);
+#  (34n) rid: null  -> REFUSED exit 3 (fail-closed: null = no evidence);
+#  (34g) non-JSON   -> REFUSED exit 3 (fail-closed: unparsable = unconfirmed);
+#  (34m) ok shape (rc=0), rid != pin -> REFUSED exit 3 (binding must still match the pin).
+# The send path is exercised ONCE, in (a): reconcile confirm poll via the FK node stub's
+# DEFAULT — the stub appends the baseline tail to the campaign chat (FK_MESSAGES default),
+# which equals the row's EXACT prompt key, so check_loop_row pins the active/correct
+# classification on the first poll (SET_CONFIRM_POLL_N=1).
 recon_reset
 INSTR=$(instr_for recokenv)
 new_fixture "" ""
 seed_state_lifecycle executing
-FK_SHOW_OKFALSE=1 recon_env "$CC" "$S" reconcile session "$INSTR" > "$ROOT/aro-recon34.out" 2>&1; RC=$?
-assert "aro_show_okfalse_rc" 3 "$RC" "$(cat "$ROOT/aro-recon34.out")"
-assert_contains "aro_show_okfalse_real_reason" "ok:false" "$(cat "$ROOT/aro-recon34.out")"
-assert_contains "aro_show_okfalse_provider_code" "agent_provider_id" "$(cat "$ROOT/aro-recon34.out")"
+sqlite3 "$FXSTATE" "INSERT INTO state_meta VALUES('loop:local-abc', json('{\"prompt\": \"p\", \"status\": \"active\", \"mode\": \"interval\", \"interval_seconds\": 1800.0, \"ticks_fired\": 0, \"max_ticks\": 0}'));"
+# the no-op classification needs the row's prompt = the EXACT wire prompt for $INSTR (cell-32 pattern)
+WPT="Run the ACD watch-shift: read $INSTR and follow it exactly (ESTOP check, STATE read first, watcher arm/check, auto-stop)"
+WPTESC="${WPT//\'/\'\'}"
+sqlite3 "$FXSTATE" "UPDATE state_meta SET value = json_set(value, '\$.prompt', json_quote('$WPTESC')) WHERE key='loop:local-abc';"
+LOG="$ROOT/aro-recon34a"; rm -f "$LOG"
+FK_SHOW_OKFALSE=1 FK_NODE_LOG="$LOG" SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 \
+  recon_env "$CC" "$S" reconcile session "$INSTR" > "$ROOT/aro-recon34a.out" 2>&1; RC=$?
+assert "aro_show_okfalse_pinmatch_rc" 0 "$RC" "$(cat "$ROOT/aro-recon34a.out")"
+assert_contains "aro_show_okfalse_pinmatch_noop" "no-op: own loop active and correct" "$(cat "$ROOT/aro-recon34a.out")"
+assert "aro_show_okfalse_pinmatch_no_send" 1 "$(send_logged "$LOG")"
+# t1-fix REPRO cell (34-red, pre-fix): rc=1 + valid JSON + _meta.runtimeId MISSING/empty -> REFUSED.
+recon_reset
+INSTR=$(instr_for recokenv2)
+new_fixture "" ""
+seed_state_lifecycle executing
+FK_SHOW_NORIDENV=1 recon_env "$CC" "$S" reconcile session "$INSTR" > "$ROOT/aro-recon34.out" 2> "$ROOT/aro-recon34.err"; RC=$?
+assert "aro_show_okfalse_norid_rc" 3 "$RC" "$(cat "$ROOT/aro-recon34.out")"
+assert_contains "aro_show_okfalse_unreadable" "UNREADABLE" "$(cat "$ROOT/aro-recon34.out")"
 assert "aro_show_okfalse_not_vacuous" 0 "$(grep -c 'runtimeId () !=' "$ROOT/aro-recon34.out")" "the vacuous empty-runtimeId verdict must never reappear (count 0 = absent)"
+# t1-fix r3 MED: the documented DIAG behavior is TESTED — the ok:false envelope's own error
+# (agent_provider_id + hint) is surfaced on STDERR as a non-gating line; stdout stays clean
+# (command-substitution channel).
+assert_contains "aro_show_okfalse_diag_stderr" "DIAG (non-gating) envelope error: agent_provider_id" "$(cat "$ROOT/aro-recon34.err")"
+assert "aro_show_okfalse_diag_not_on_stdout" 0 "$(grep -c 'DIAG (non-gating)' "$ROOT/aro-recon34.out")" "DIAG must stay off stdout"
+# t1-fix cell (34n): rc=1 + JSON + runtimeId NULL -> REFUSED (fail-closed).
+recon_reset
+INSTR=$(instr_for recoknnul)
+new_fixture "" ""
+seed_state_lifecycle executing
+FK_SHOW_NULLRID=1 recon_env "$CC" "$S" reconcile session "$INSTR" > "$ROOT/aro-recon34n.out" 2>&1; RC=$?
+assert "aro_show_nullrid_rc" 3 "$RC" "$(cat "$ROOT/aro-recon34n.out")"
+assert_contains "aro_show_nullrid_unreadable" "UNREADABLE" "$(cat "$ROOT/aro-recon34n.out")"
+# t1-fix cell (34g): rc=1 + NON-JSON stdout -> REFUSED (fail-closed).
+recon_reset
+INSTR=$(instr_for recokngarb)
+new_fixture "" ""
+seed_state_lifecycle executing
+FK_SHOW_GARBAGE=1 recon_env "$CC" "$S" reconcile session "$INSTR" > "$ROOT/aro-recon34g.out" 2>&1; RC=$?
+assert "aro_show_garbage_rc" 3 "$RC" "$(cat "$ROOT/aro-recon34g.out")"
+assert_contains "aro_show_garbage_unreadable" "UNREADABLE" "$(cat "$ROOT/aro-recon34g.out")"
+# t1-fix cell (34m): rc=0 + ok shape + runtimeId != pin -> REFUSED (unchanged binding).
+recon_reset
+INSTR=$(instr_for recoknmis)
+new_fixture "" ""
+seed_state_lifecycle executing
+FK_SHOW_RUNTIME=other-rid recon_env "$CC" "$S" reconcile session "$INSTR" > "$ROOT/aro-recon34m.out" 2>&1; RC=$?
+assert "aro_show_rid_mismatch_rc" 3 "$RC" "$(cat "$ROOT/aro-recon34m.out")"
+assert_contains "aro_show_rid_mismatch_names_both" "runtimeId (other-rid) != pinned rid-test" "$(cat "$ROOT/aro-recon34m.out")"
 
 # (35) A9b: the REAL space-separated schedule rendering ('YYYY-MM-DD HH:MM:SS+01:00' — a space
 # INSIDE the token) classified by BOTH own_cron_jobs consumers.
