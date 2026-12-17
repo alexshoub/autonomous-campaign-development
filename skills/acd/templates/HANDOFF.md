@@ -123,16 +123,6 @@ record any explicit override here; default applies when null}}
       `receipt_waiter.sh` when present) BEFORE arming any cron or loop; ANY
       mismatch ⇒ REFUSE to start and report (a stale-copies trap is the
       exact failure class this closes).
-- [ ] **Install-waiter arming duty (W2) - RE-ARM WHILE IN FLIGHT**: while
-      `<served-dir>/install_intent.json` carries an `attempt_id` and the
-      matching `install_receipt.json` (same `attempt_id`, status `installed`)
-      is ABSENT, arm the bounded waiter as a TRACKED background process pinned
-      to THE attempt id (`receipt_waiter.sh <served-dir> <attempt-id>`,
-      `background=true` + `notify_on_complete=true`); exactly one waiter per
-      in-flight attempt; the completion notification is consumed on the NEXT
-      START tick. Fence F6: re-arm ONLY while the attempt is in flight — a
-      present matching receipt, or an intent without an `attempt_id`, means
-      NOTHING to wait for and NO waiter is armed.
 - [ ] **The FOUR stages are NOT interchangeable** — each is its own boundary,
       proven by DIFFERENT evidence, and an earlier stage never substitutes for
       a later one: (i) the file SHA-verified copy lands in the served runtime
@@ -194,6 +184,27 @@ record any explicit override here; default applies when null}}
       the quiet window (Mon-Fri 07:00-11:01 Europe/Warsaw unless an override
       is recorded above), or without BOTH-leg idle confirmation. 1m is
       allowed ONLY for acceptance runs, never a production campaign.
+- [ ] **Install-waiter arming duty (W2) - FIRST-ARM SEQUENCE, repeat
+      VERBATIM at START, at RESUME, and on EVERY new arm**: (1) `set
+      --after-idle` → ARMED (receipt `install_receipt.json`; ARMED ≠
+      installed). (2) the scheduler launch mints THE `attempt_id` into
+      `install_intent.json` — WAIT for it BOUNDED (poll ≤ the arming budget +
+      margin) for the attempt_id OF THIS ARM. (3) if the matching terminal
+      receipt (same `attempt_id`, status `installed`) has ALREADY appeared —
+      handle it directly (the loop-installation verification path); NO
+      waiter. (4) otherwise arm EXACTLY ONE tracked waiter
+      (`"$(dirname "$CAMPAIGN_CONTROLLER_BIN")/receipt_waiter.sh"
+      <served-dir> <attempt-id>` — the SIBLING of the pinned controller;
+      `background=true` + `notify_on_complete=true`) BEFORE the current turn
+      ends — the first-time waiter MUST NOT depend on an installed loop or
+      its next tick. (5) if the attempt_id does NOT appear within the
+      bounded budget — record the fault in `{{prefix}}_EVENTS.jsonl` + STATE
+      and apply the recovery mechanism (re-arm with backoff, max 2, then
+      `DEGRADED-OPERATOR` operator ping per the standing contract). (6)
+      repeat this whole sequence on every new arm; the W2 tick duty STAYS:
+      re-arm while in-flight per Fence F6 — a present matching receipt, or
+      an intent without an `attempt_id`, means NOTHING to wait for and NO
+      waiter is armed.
 - [ ] **Install receipt durable and re-verified**: the receipt
       `<served-dir>/install_receipt.json` exists with `status: installed`
       (atomic write, `session_id` + `prompt_sha256` recorded) and the
@@ -233,10 +244,18 @@ record any explicit override here; default applies when null}}
       install attempt is actually in flight; a wake that finds nothing to
       do replies one quiet line and ends (no wake-of-wake loops). The
       mechanics ARE part of the delivered chain (`receipt_waiter.sh` ships
-      with the controller + scheduler as one pinned trio); this box is
-      checked by t4-acceptance only after the operator install gate
-      confirms the installed trio (SHA-verified) — autonomy is claimed on
-      this leg from that confirmation, not from the merge.
+      with the controller + scheduler as one pinned trio; it resolves to the
+      SIBLING of the pinned controller). This box is checked by
+      t4-acceptance only after the FOUR-stage chain holds: SHA-verification
+      of the installed trio = SOFTWARE INSTALLATION (stage i, a drift gate
+      ONLY — no autonomy claim); autonomy on this leg is claimed ONLY from
+      the live WAKE-MECHANISM PROOF (stage iv — a real tick firing through
+      the installed loop), never from an earlier stage, and not from the
+      merge. t4-acceptance MUST add the FIRST-START EXHAUSTION SCENARIO —
+      attempts exhausted BEFORE the first successful loop with NO external
+      intervention: the W2 sequence handles it (attempt_id never appears →
+      step 5 recovery; scheduler verdict recorded honestly; no phantom
+      autonomy claim, no waiter leak).
 - [ ] **Auto-stop invariant acknowledged**: the routine tick never ends with
       `LOOP_COMPLETE` - that string is reserved EXCLUSIVELY for genuine
       campaign completion (STATE `completed`, terminal cleanup verified); a
