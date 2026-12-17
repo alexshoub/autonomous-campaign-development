@@ -71,7 +71,23 @@ trap 'rm -f "${WAITER_TMP_OUT:-}" 2>/dev/null; true' EXIT
 POLL="${WAITER_POLL_SECS:-5}"
 case "$POLL" in ""|*[!0-9.]|*.*.*|.*|*.) fail_closed "WAITER_POLL_SECS must be a bare non-negative decimal, got '$POLL'";; esac
 if [ -n "$BUDGET_ARG" ]; then BUDGET="$BUDGET_ARG"; else BUDGET="${WAITER_BUDGET_SECS:-}"; fi
-if [ -z "$BUDGET" ]; then BUDGET=$(( ${INSTALL_BUDGET_SECS:-1800} + 300 )); fi   # F6: scheduler budget + margin
+# A2/OCR MED-4: INSTALL_BUDGET_SECS is validated as a RAW STRING (pure-bash case pattern,
+# install_scheduler.sh discipline) BEFORE any arithmetic — the old `$(( ))`-first order let
+# a name-like value ('banana') crash the expansion under set -e with NO verdict line, made
+# the fallback silently compute 0+300, and read a leading-zero value as OCTAL (010 -> 8).
+# The F6 default (1800+300) only ever participates as a validated bare-integer literal.
+if [ -z "$BUDGET" ]; then
+  case "${INSTALL_BUDGET_SECS:-1800}" in
+    *[!0-9]*) fail_closed "INSTALL_BUDGET_SECS must be a bare positive integer, got '${INSTALL_BUDGET_SECS:-}'";;
+  esac
+  case "${INSTALL_BUDGET_SECS:-1800}" in
+    0) fail_closed "INSTALL_BUDGET_SECS must be a bare positive integer, got '0'";;
+  esac
+  case "${INSTALL_BUDGET_SECS:-1800}" in
+    0[0-9]*) fail_closed "INSTALL_BUDGET_SECS must be a bare positive integer (no leading zeros), got '${INSTALL_BUDGET_SECS:-1800}'";;
+  esac
+  BUDGET=$(( ${INSTALL_BUDGET_SECS:-1800} + 300 ))   # F6: scheduler budget + margin
+fi
 case "$BUDGET" in ""|*[!0-9]*) fail_closed "budget must be a bare positive integer, got '$BUDGET'";; esac
 [ "$BUDGET" -ge 1 ] || fail_closed "budget must be >= 1, got '$BUDGET'"
 

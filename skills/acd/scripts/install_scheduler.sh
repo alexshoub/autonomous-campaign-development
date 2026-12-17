@@ -141,31 +141,59 @@ esac
 # stays the arm-time record). No attempt may run undiscoverable: a failed intent write is
 # a FATAL startup fault (the coordinator could never arm the waiter). python+tail emission
 # = polluted-host stdout noise cannot ride the capture (same discipline as SCHED_T0).
-SCHED_INTENT_AID="$(ATTEMPT_IN="$INTENT" python3 -c '
-import json, os
-try: print(str(json.load(open(os.environ["ATTEMPT_IN"])).get("attempt_id", "")))
-except Exception: print("")
-' 2>/dev/null | tail -n 1)"
-case "$SCHED_INTENT_AID" in
-  ????????-????-????-????-????????????) ATTEMPT_ID="$SCHED_INTENT_AID" ;;
-  *)
-    ATTEMPT_ID="$(python3 -c 'import uuid;print(uuid.uuid4())' 2>/dev/null | tail -n 1)"
-    case "$ATTEMPT_ID" in
-      ????????-????-????-????-????????????) ;;
-      *) echo "FATAL: cannot generate attempt id (python/uuid fault): '$ATTEMPT_ID'" >&2; exit 2;;
-    esac
-    INTENT_AID_TMP="$SERVED/.lig-intent-aid.$$"
-    AID_OUT="$INTENT_AID_TMP" AID_VAL="$ATTEMPT_ID" INTENT_IN="$INTENT" python3 - <<'PY' || { rm -f "$INTENT_AID_TMP" 2>/dev/null; echo "FATAL: cannot write attempt_id into the install intent ($INTENT) — the waiter could never discover THE attempt id" >&2; exit 2; }
-import json, os
-d = json.load(open(os.environ["INTENT_IN"]))
-d["attempt_id"] = os.environ["AID_VAL"]
-with open(os.environ["AID_OUT"], "w") as f:
-    json.dump(d, f, indent=1)
-os.chmod(os.environ["AID_OUT"], 0o600)
-os.replace(os.environ["AID_OUT"], os.environ["INTENT_IN"])
+# A2/OCR MED-3: the whole read (probe) -> uuid mint -> write-back is ONE single-flight
+# critical section under an flock'd side-car (<served>/.lig-intent-aid.lock; python
+# open+flock LOCK_EX|LOCK_NB, held -> exit 3; flock is released by close/exit — a
+# SIGKILLed holder cannot wedge the next scheduler). WHY: the controller's overlapping-arm
+# refusal is a TOCTOU PRE-CHECK only — direct scheduler invocations bypass it, and two
+# racers could both observe attempt_id-less intent, mint DIFFERENT uuids, and let the last
+# rename-back win: the loser's waiter was armed from an id the intent no longer carries and
+# (with the intent's budget burnt) can never wake — a silent identity fork. One-file
+# side-car persists after the section (probe-d asserts only WAITER-made artifacts, which
+# this is not; r7-r10's controller.lock side-car is precedent).
+AID_LOCK="$SERVED/.lig-intent-aid.lock"
+# single-line emission + tail -n 1 + shape-validation = the A1 capture discipline: rc is
+# unusable through the pipe (tail's rc wins), so the ERROR CHANNEL is the emitted STRING —
+# a uuid = success, "held" = lost the race, anything else (incl. empty) = intent-write fault.
+AID_LOCK_OUT="$(AID_LOCK="$AID_LOCK" INTENT_IN="$INTENT" python3 - 2>/dev/null <<'PY' | tail -n 1
+import fcntl, json, os, uuid
+lock_path = os.environ["AID_LOCK"]; intent_path = os.environ["INTENT_IN"]
+fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except OSError:
+    print("held"); raise SystemExit(3)
+try:
+    try:
+        cur = str(json.load(open(intent_path)).get("attempt_id", ""))
+    except Exception:
+        cur = ""
+    valid = len(cur) == 36 and cur[8] == cur[13] == cur[18] == cur[23] == "-" and \
+            all(c in "0123456789abcdef" for c in (cur[:8] + cur[9:13] + cur[14:18] + cur[19:23] + cur[24:]))
+    if valid:
+        print(cur); raise SystemExit(0)
+    aid = str(uuid.uuid4())
+    d = json.load(open(intent_path))
+    d["attempt_id"] = aid
+    fd_tmp = intent_path + ".aid"
+    with open(fd_tmp, "w") as f:
+        json.dump(d, f, indent=1)
+    os.chmod(fd_tmp, 0o600)
+    os.replace(fd_tmp, intent_path)
+    print(aid); raise SystemExit(0)
+except SystemExit:
+    raise
+except Exception:
+    print(""); raise SystemExit(1)
+finally:
+    try: os.close(fd)   # releases the flock; side-car file persists (stable lock path)
+    except OSError: pass
 PY
-    rm -f "$INTENT_AID_TMP" 2>/dev/null
-  ;;
+)"
+case "$AID_LOCK_OUT" in
+  ????????-????-????-????-????????????) ATTEMPT_ID="$AID_LOCK_OUT" ;;
+  "held") echo "FATAL: another scheduler holds the intent attempt-id section ($AID_LOCK) — concurrent arm, refusing to fork the identity" >&2; exit 2;;
+  *) echo "FATAL: cannot write attempt_id into the install intent ($INTENT) — the waiter could never discover THE attempt id (emission: '$AID_LOCK_OUT')" >&2; exit 2;;
 esac
 # budget = the intent's budget_secs EXCEPT that an explicitly provided INSTALL_BUDGET_SECS
 # may SHRINK it (harness knob for short-budget runs; it can never EXTEND the intent budget).

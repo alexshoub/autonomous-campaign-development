@@ -3889,7 +3889,8 @@ assert "aro_spaceform_present_no_marker" 0 "$([ -f "$S/.cron_1101_armed" ] && ec
 # matching THE attempt id only (a stale/foreign/unattributed receipt never wakes); identity
 # = served pins ONLY (invoker_identity.json + ownership_stamp.json — consumed t1 fact: a
 # detached child inherits NO HERMES_SESSION_*), fail-closed on absence. Fixtures reset their
-# knob env at cell start (r6 M5 lesson). run under /opt/homebrew/bin/bash (system bash 3.2).
+# knob env at cell start (r6 M5 lesson). Real-scheduler cells run via "$BASH" (A2/OCR MED-2:
+# no hardcoded host interpreter path; the suite enforces bash >= 4 at startup).
 echo "== aro t3: receipt waiter + attempt-id binding =="
 
 WAITER="$HERE/receipt_waiter.sh"
@@ -3958,7 +3959,14 @@ assert "aro_t3_waiter_timeout_rc" 4 "$T3RC" "$(cat "$ROOT/aro-t3-timeout.out")"
 assert "aro_t3_waiter_timeout_line" "NO-RECEIPT-TIMEOUT $A1" "$(cat "$ROOT/aro-t3-timeout.out")"
 
 # --- (3b) an UNATTRIBUTED (pre-binding legacy) receipt never wakes the waiter ---
+# A2/OCR HIGH-1: cell (3) DELETED the receipt, so the strip below used to hit
+# FileNotFoundError and silently create NOTHING (heredoc failure unchecked under set -u,
+# no set -e) — the waiter timed out on an ABSENT receipt and the asserts passed for the
+# wrong reason; the pre-binding legacy contract was never exercised. RE-SEED first
+# (matching cell (4)'s discipline), then strip attempt_id: the receipt EXISTS, is
+# parseable, and must still never wake THE attempt's waiter.
 t3_reset_knobs
+t3_receipt "$S3" "$A1" installed
 python3 - "$S3/install_receipt.json" <<'PY'
 import json, os, sys
 p = sys.argv[1]
@@ -3966,6 +3974,9 @@ d = json.load(open(p))
 d.pop("attempt_id", None)
 with open(p, "w") as f: json.dump(d, f)
 PY
+[ -f "$S3/install_receipt.json" ] && assert "aro_t3_legacy_receipt_exists" 0 0 || assert "aro_t3_legacy_receipt_exists" 0 1 "strip must operate on a REAL receipt (HIGH-1)"
+LEGACY_UNATTRIBUTED=$(python3 -c 'import json,sys;print("ok" if "attempt_id" not in json.load(open(sys.argv[1])) else "bad")' "$S3/install_receipt.json" 2>/dev/null)
+assert "aro_t3_legacy_receipt_unattributed" "ok" "$LEGACY_UNATTRIBUTED"
 WAITER_POLL_SECS=0.2 WAITER_BUDGET_SECS=2 \
   "$WAITER" "$S3" "$A1" > "$ROOT/aro-t3-legacy.out" 2>&1; T3RC=$?
 assert "aro_t3_waiter_legacy_receipt_no_wake_rc" 4 "$T3RC" "$(cat "$ROOT/aro-t3-legacy.out")"
@@ -4016,15 +4027,25 @@ d = {"armed_at": time.time(), "budget_secs": "60", "interval_secs": "60", "inter
 open(sys.argv[1] + "/install_intent.json", "w").write(json.dumps(d))
 open(sys.argv[1] + "/instr.md", "w").write(instr)
 PY
+# A2/OCR MED-2: "$BASH" — the very interpreter running this suite (guaranteed >= 4 by the
+# line-12 guard). The hardcoded /opt/homebrew/bin/bash one-off does not exist on Linux/CI
+# and would fail all three real-scheduler cells there.
 INSTALL_TEST_MODE=1 INSTALL_ATTEMPTS=1 INSTALL_POLL_SECS=0.2 INSTALL_BUDGET_SECS=2 \
-  /opt/homebrew/bin/bash "$HERE/install_scheduler.sh" "$ROOT/aro-t3-bind/served" > "$ROOT/aro-t3-run1.out" 2>&1
+  "$BASH" "$HERE/install_scheduler.sh" "$ROOT/aro-t3-bind/served" > "$ROOT/aro-t3-run1.out" 2>&1
+# A2/OCR MED-1: non-empty precondition BEFORE the equality assert — with `2>/dev/null`
+# extraction a FATALing scheduler yields "" for BOTH sides and the old equality passed
+# vacuously while run1/run2 output was never inspected.
+[ -f "$ROOT/aro-t3-bind/served/install_receipt.json" ] && assert "aro_t3_sched_run1_receipt_exists" 0 0 || assert "aro_t3_sched_run1_receipt_exists" 0 1 "$(cat "$ROOT/aro-t3-run1.out")"
 FIRST_AID=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("attempt_id",""))' "$ROOT/aro-t3-bind/served/install_receipt.json" 2>/dev/null)
+[ -n "$FIRST_AID" ] || FIRST_AID=""   # set -u safety; the assert below carries the verdict
+assert "aro_t3_sched_run1_attempt_id_nonempty" "ok" "$(python3 -c 'import re,sys;print("ok" if re.match(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",sys.argv[1]) else "bad")' "$FIRST_AID")"
 # RESTART case: a scheduler re-invocation on the SAME intent (coordinator restart after a
 # kill) must REUSE the attempt id — one intent record = one attempt = one id.
 INSTALL_TEST_MODE=1 INSTALL_ATTEMPTS=1 INSTALL_POLL_SECS=0.2 INSTALL_BUDGET_SECS=2 \
-  /opt/homebrew/bin/bash "$HERE/install_scheduler.sh" "$ROOT/aro-t3-bind/served" > "$ROOT/aro-t3-run2.out" 2>&1
+  "$BASH" "$HERE/install_scheduler.sh" "$ROOT/aro-t3-bind/served" > "$ROOT/aro-t3-run2.out" 2>&1
 REUSE_AID=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("attempt_id",""))' "$ROOT/aro-t3-bind/served/install_receipt.json" 2>/dev/null)
-assert "aro_t3_sched_restart_reuses_attempt_id" "$FIRST_AID" "$REUSE_AID" "restart on the same intent must not fork the attempt identity"
+[ -n "$REUSE_AID" ] || REUSE_AID="__MISSING__"   # never compare empty==empty (MED-1)
+assert "aro_t3_sched_restart_reuses_attempt_id" "$FIRST_AID" "$REUSE_AID" "restart on the same intent must not fork the attempt identity (run1=$(cat "$ROOT/aro-t3-run1.out" | tail -n 1), run2=$(cat "$ROOT/aro-t3-run2.out" | tail -n 1))"
 # FRESH-ARM case: a NEW arm writes a controller-shaped intent WITHOUT attempt_id (the
 # controller never writes that field; only the scheduler adds it) — strip it to simulate,
 # then the next run must mint a DIFFERENT id and the FINAL receipt carries THAT last id.
@@ -4039,7 +4060,7 @@ os.chmod(tmp, 0o600)
 os.replace(tmp, p)
 PY
 INSTALL_TEST_MODE=1 INSTALL_ATTEMPTS=1 INSTALL_POLL_SECS=0.2 INSTALL_BUDGET_SECS=2 \
-  /opt/homebrew/bin/bash "$HERE/install_scheduler.sh" "$ROOT/aro-t3-bind/served" > "$ROOT/aro-t3-run3.out" 2>&1
+  "$BASH" "$HERE/install_scheduler.sh" "$ROOT/aro-t3-bind/served" > "$ROOT/aro-t3-run3.out" 2>&1
 BIND_OK=$(python3 - "$ROOT/aro-t3-bind/served/install_receipt.json" "$FIRST_AID" <<'PY'
 import json, sys, re
 d = json.load(open(sys.argv[1])); first = sys.argv[2]
@@ -4069,6 +4090,57 @@ PY
 assert "aro_t3_attempt_log_binding" "ok" "$ATTEMPT_LOG_OK"
 RECEIPT_PERM=$(python3 -c 'import os,sys;print(oct(os.stat(sys.argv[1]).st_mode & 0o777)[2:])' "$ROOT/aro-t3-bind/served/install_receipt.json" 2>/dev/null)
 assert "aro_t3_receipt_0600" "600" "$RECEIPT_PERM"
+
+# --- (6) A2/OCR MED-3 regression: the intent read-modify-write is single-flight + atomic ---
+# The attempt-id section runs under an flock'd side-car; a racing second scheduler must
+# either REUSE the first's id (sequential reality) or REFUSE (exit 2, "held") — it can
+# NEVER leave the intent attempt_id-less (the loser's waiter would burn its budget on an
+# id no receipt can ever carry).
+t3_reset_knobs
+[ -f "$ROOT/aro-t3-bind/served/install_intent.json" ] || { echo "FATAL: (6) needs the (5) fixture intent"; exit 2; }
+# (6a) the critical section is REALLY single-flight: hold the lock from a probe process,
+# then a direct scheduler invocation must refuse WITHOUT touching the intent.
+AID_LOCK="$ROOT/aro-t3-bind/served/.lig-intent-aid.lock"
+BEFORE_AID=$(python3 -c 'import json,sys;print(str(json.load(open(sys.argv[1])).get("attempt_id","")))' "$ROOT/aro-t3-bind/served/install_intent.json" 2>/dev/null)
+T3_LOCKHELD="$ROOT/aro-t3-lockheld"; : > "$T3_LOCKHELD"; export T3_LOCKHELD
+python3 - "$AID_LOCK" <<'PY' &
+import fcntl, os, sys, time
+fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)
+fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+open(os.environ["T3_LOCKHELD"], "a").write("1\n")
+time.sleep(6)
+PY
+LOCKHOLD_PID=$!
+T3_LOCK_T0=$SECONDS
+until [ -s "$T3_LOCKHELD" ] || [ $((SECONDS - T3_LOCK_T0)) -ge 5 ]; do sleep 0.1; done
+INSTALL_TEST_MODE=1 INSTALL_ATTEMPTS=1 INSTALL_POLL_SECS=0.2 INSTALL_BUDGET_SECS=2 \
+  "$BASH" "$HERE/install_scheduler.sh" "$ROOT/aro-t3-bind/served" > "$ROOT/aro-t3-run4.out" 2>&1; RUN4RC=$?
+AFTER_AID=$(python3 -c 'import json,sys;print(str(json.load(open(sys.argv[1])).get("attempt_id","")))' "$ROOT/aro-t3-bind/served/install_intent.json" 2>/dev/null)
+kill "$LOCKHOLD_PID" 2>/dev/null; wait "$LOCKHOLD_PID" 2>/dev/null
+assert "aro_t3_sched_lockheld_refuses" 2 "$RUN4RC" "$(cat "$ROOT/aro-t3-run4.out")"
+assert_contains "aro_t3_sched_lockheld_line" "another scheduler holds the intent attempt-id section" "$(cat "$ROOT/aro-t3-run4.out")"
+assert "aro_t3_sched_lockheld_intent_untouched" "$BEFORE_AID" "$AFTER_AID"
+# (6b) post-fix contract end-to-end: a normal run REUSES the surviving id and the receipt
+# still carries it (the old vacuous-equality shape, now with real preconditions, MED-1
+# discipline applied to the fresh-arm leg too).
+INSTALL_TEST_MODE=1 INSTALL_ATTEMPTS=1 INSTALL_POLL_SECS=0.2 INSTALL_BUDGET_SECS=2 \
+  "$BASH" "$HERE/install_scheduler.sh" "$ROOT/aro-t3-bind/served" > "$ROOT/aro-t3-run5.out" 2>&1; RUN5RC=$?
+REUSE_AFTER_LOCK=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("attempt_id",""))' "$ROOT/aro-t3-bind/served/install_receipt.json" 2>/dev/null)
+assert "aro_t3_sched_reuses_after_lock" "$AFTER_AID" "$REUSE_AFTER_LOCK" "run5=$(cat "$ROOT/aro-t3-run5.out" | tail -n 1)"
+
+# --- (7) A2/OCR MED-4 regression: INSTALL_BUDGET_SECS validated BEFORE any arithmetic ---
+# name-like / syntax-broken values must produce EXACTLY ONE fail-closed verdict line
+# (rc 2), never a set -e abort without a verdict; leading zeros are refused (octal trap).
+t3_reset_knobs
+WAITER_POLL_SECS=0.2 INSTALL_BUDGET_SECS=banana "$WAITER" "$ROOT/aro-t3-nosuchdir" "$A1" > "$ROOT/aro-t3-badbudget.out" 2>&1; T3RC=$?
+assert "aro_t3_waiter_badbudget_rc" 2 "$T3RC" "$(cat "$ROOT/aro-t3-badbudget.out")"
+assert_contains "aro_t3_waiter_badbudget_line" "WAITER-FAIL-CLOSED $A1 INSTALL_BUDGET_SECS must be a bare positive integer, got 'banana'" "$(cat "$ROOT/aro-t3-badbudget.out")"
+BADBUDGET_LINES=$(grep -c "WAITER-FAIL-CLOSED" "$ROOT/aro-t3-badbudget.out" 2>/dev/null)
+assert "aro_t3_waiter_badbudget_one_verdict" "1" "$BADBUDGET_LINES"
+t3_reset_knobs
+WAITER_POLL_SECS=0.2 INSTALL_BUDGET_SECS=010 "$WAITER" "$ROOT/aro-t3-nosuchdir" "$A1" > "$ROOT/aro-t3-octbudget.out" 2>&1; T3RC=$?
+assert "aro_t3_waiter_leadingzero_rc" 2 "$T3RC" "$(cat "$ROOT/aro-t3-octbudget.out")"
+assert_contains "aro_t3_waiter_leadingzero_line" "no leading zeros" "$(cat "$ROOT/aro-t3-octbudget.out")"
 
 echo
 echo "SUMMARY: PASS=$PASS FAIL=$FAIL SKIP=$SKIP"
