@@ -206,10 +206,13 @@ record any explicit override here; default applies when null}}
       target chat; cron surface - campaign id baked into the job prompt ↔
       the canonical campaign id (the served `CAMPAIGN_ID` pin when present
       and non-empty, else the served `CAMPAIGN_CHAT_ID` pin) ↔ ownership
-      stamp (cron wakes carry no session env by design); detached path -
-      verified inheritance or explicit invoker-identity snapshot. ANY
-      mismatch or missing mandatory identity ⇒ refusal with a verdict line,
-      NO send.
+      stamp (cron wakes carry no session env by design; a stamp carrying
+      the legacy pre-canon literal `aro` is accepted ONLY when the served
+      dir has NO `CAMPAIGN_ID` pin — the M-3 migration rule for in-place
+      upgrades; a `CAMPAIGN_ID`-bearing dir never gets that tolerance);
+      detached path - verified inheritance or explicit invoker-identity
+      snapshot. ANY mismatch or missing mandatory identity ⇒ refusal with a
+      verdict line, NO send.
 - [ ] **`status` capture BEFORE autonomy is declared**:
       `$CAMPAIGN_CONTROLLER_BIN <served-dir> status` run and its
       `ROWS: loop=… legacy=…` recorded; a foreign timer means

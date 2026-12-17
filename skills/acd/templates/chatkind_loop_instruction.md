@@ -38,7 +38,12 @@ Determine the wake surface and verify the full identity chain for THAT surface:
   resolved by the controller (the served `CAMPAIGN_ID` pin when present and
   non-empty, else the served `CAMPAIGN_CHAT_ID` pin; NEVER a literal campaign
   name) and the `campaign` in the ownership stamp. Sibling served directories
-  are NEVER pin sources.
+  are NEVER pin sources. Legacy installs (pre-canon, no `CAMPAIGN_ID` pin):
+  the controller additionally recognises the old ambient-regime one-shot
+  `aro-aro-return-1101` as this campaign's own (fired/expired removal +
+  one-time MIGRATION note, `.cron_legacy_migration_noted`) and accepts an
+  `aro` legacy stamp on the cron surface; a dir WITH a `CAMPAIGN_ID` pin gets
+  none of that tolerance.
 - ANY mismatch or missing mandatory identity -> refuse: no controller call, no
   window duty, no send; reply EXACTLY one line and stop:
 
