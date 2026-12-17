@@ -98,9 +98,14 @@ case "$*" in
     # the old pipefail/fallback bug printed) and never pass an unconfirmed identity.
     if [ -n "${FK_SHOW_OKFALSE:-}" ]; then
       # t1-fix: the envelope may still stamp _meta.runtimeId == pin — the CLI rc/ok flag no
-      # longer vetoes that evidence (cell 34b); with FK_SHOW_RUNTIME="" the rid is ABSENT and
-      # the refusal keeps the REAL reason (cell 34).
+      # longer vetoes that evidence (cell 34b); the gate decides on the PARSED runtimeId.
       printf '{"id": "5a66c278-7c7f-441f-b220-f4d35e868349", "ok": false, "error": {"code": "agent_provider_id", "message": "local-0f79553c is the agent OWN conversation id, not its Orca session ID. Address it as orca_session_id:185a0c5a-d3da-46f2-8f76-91210c372b87."}, "_meta": {"runtimeId": "%s"}}\n' "${FK_SHOW_RUNTIME:-rid-test}"
+      exit 1
+    fi
+    # t1-fix FK_SHOW_NORIDENV=1: ok:false envelope with NO runtimeId KEY at all (absent
+    # evidence = unconfirmed -> REFUSED 3).
+    if [ -n "${FK_SHOW_NORIDENV:-}" ]; then
+      printf '{"id": "5a66c278-7c7f-441f-b220-f4d35e868349", "ok": false, "error": {"code": "agent_provider_id", "message": "local-0f79553c is the agent OWN conversation id, not its Orca session ID. Address it as orca_session_id:185a0c5a-d3da-46f2-8f76-91210c372b87."}, "_meta": {}}\n'
       exit 1
     fi
     # t1-fix FK_SHOW_NULLRID=1: ok:false envelope whose _meta.runtimeId is NULL (no evidence).
@@ -328,7 +333,7 @@ run_cc() {  # run_cc <served> <args...> -> sets globals RC (exit code) and OUT (
     FK_SHOW_STATE=\"\${FK_SHOW_STATE:-}\" FK_SHOW_UNSETTLED=\"\${FK_SHOW_UNSETTLED:-}\" FK_SHOW_TURNLAST=\"\${FK_SHOW_TURNLAST:-}\" \
     FK_SHOW_PLACERID=\"\${FK_SHOW_PLACERID:-}\" FK_SHOW_NORID=\"\${FK_SHOW_NORID:-}\" \
     FK_SHOW_REALSHAPE=\"\${FK_SHOW_REALSHAPE:-}\" FK_SHOW_NOJOURNAL=\"\${FK_SHOW_NOJOURNAL:-}\" \
-    FK_SHOW_OKFALSE=\"\${FK_SHOW_OKFALSE:-}\" FK_SHOW_NULLRID=\"\${FK_SHOW_NULLRID:-}\" FK_SHOW_GARBAGE=\"\${FK_SHOW_GARBAGE:-}\" \
+    FK_SHOW_OKFALSE=\"\${FK_SHOW_OKFALSE:-}\" FK_SHOW_NORIDENV=\"\${FK_SHOW_NORIDENV:-}\" FK_SHOW_NULLRID=\"\${FK_SHOW_NULLRID:-}\" FK_SHOW_GARBAGE=\"\${FK_SHOW_GARBAGE:-}\" \
     FK_SHOW_FAIL=\"\${FK_SHOW_FAIL:-}\" INSTALL_ATTEMPTS=\"\${INSTALL_ATTEMPTS:-}\" \
     INSTALL_BUDGET_SECS=\"\${INSTALL_BUDGET_SECS:-}\" INSTALL_POLL_SECS=\"\${INSTALL_POLL_SECS:-}\" PATH=\"\$PATH\" \
     \"\$CC\" \"\$served\" $* " 2>&1)
@@ -3045,7 +3050,7 @@ recon_env() {  # reconcile session-surface env (identity chain must hold for its
 # the invariant is TRUE again; require it for every new cell.
 recon_reset() {
   FK_NODE_LOG=""; FK_READ_TEXT=""; FK_FIRST_TEXT=""; FK_MUTATE_DB=""; FK_DB=""; FK_WIRE_STATUS=""
-  FK_NODE_MUTATE=""; SET_CONFIRM_POLL_N=""; SET_CONFIRM_POLL_SECS=""; INSTALL_TEST_MODE=""; FK_EXIT1_NOTOKEN=""; FK_SHOW_OKFALSE=""   # A9: reset the envelope-replay knob too
+  FK_NODE_MUTATE=""; SET_CONFIRM_POLL_N=""; SET_CONFIRM_POLL_SECS=""; INSTALL_TEST_MODE=""; FK_EXIT1_NOTOKEN=""; FK_SHOW_OKFALSE=""; FK_SHOW_NORIDENV=""; FK_SHOW_NULLRID=""; FK_SHOW_GARBAGE=""   # A9/t1-fix: reset the envelope-replay knobs too
 }
 recon_reset
 FK_SHOW_UNSETTLED=""; FK_SHOW_TURNLAST=""; FK_SHOW_PLACERID=""; FK_SHOW_NORID=""; FK_SHOW_REALSHAPE=""
@@ -3791,6 +3796,10 @@ INSTR=$(instr_for recokenv)
 new_fixture "" ""
 seed_state_lifecycle executing
 sqlite3 "$FXSTATE" "INSERT INTO state_meta VALUES('loop:local-abc', json('{\"prompt\": \"p\", \"status\": \"active\", \"mode\": \"interval\", \"interval_seconds\": 1800.0, \"ticks_fired\": 0, \"max_ticks\": 0}'));"
+# the no-op classification needs the row's prompt = the EXACT wire prompt for $INSTR (cell-32 pattern)
+WPT="Run the ACD watch-shift: read $INSTR and follow it exactly (ESTOP check, STATE read first, watcher arm/check, auto-stop)"
+WPTESC="${WPT//\'/\'\'}"
+sqlite3 "$FXSTATE" "UPDATE state_meta SET value = json_set(value, '\$.prompt', json_quote('$WPTESC')) WHERE key='loop:local-abc';"
 LOG="$ROOT/aro-recon34a"; rm -f "$LOG"
 FK_SHOW_OKFALSE=1 FK_NODE_LOG="$LOG" SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 \
   recon_env "$CC" "$S" reconcile session "$INSTR" > "$ROOT/aro-recon34a.out" 2>&1; RC=$?
@@ -3802,10 +3811,9 @@ recon_reset
 INSTR=$(instr_for recokenv2)
 new_fixture "" ""
 seed_state_lifecycle executing
-FK_SHOW_OKFALSE=1 FK_SHOW_RUNTIME="" recon_env "$CC" "$S" reconcile session "$INSTR" > "$ROOT/aro-recon34.out" 2>&1; RC=$?
+FK_SHOW_NORIDENV=1 recon_env "$CC" "$S" reconcile session "$INSTR" > "$ROOT/aro-recon34.out" 2>&1; RC=$?
 assert "aro_show_okfalse_norid_rc" 3 "$RC" "$(cat "$ROOT/aro-recon34.out")"
-assert_contains "aro_show_okfalse_real_reason" "ok:false" "$(cat "$ROOT/aro-recon34.out")"
-assert_contains "aro_show_okfalse_provider_code" "agent_provider_id" "$(cat "$ROOT/aro-recon34.out")"
+assert_contains "aro_show_okfalse_unreadable" "UNREADABLE" "$(cat "$ROOT/aro-recon34.out")"
 assert "aro_show_okfalse_not_vacuous" 0 "$(grep -c 'runtimeId () !=' "$ROOT/aro-recon34.out")" "the vacuous empty-runtimeId verdict must never reappear (count 0 = absent)"
 # t1-fix cell (34n): rc=1 + JSON + runtimeId NULL -> REFUSED (fail-closed).
 recon_reset
@@ -3814,7 +3822,7 @@ new_fixture "" ""
 seed_state_lifecycle executing
 FK_SHOW_NULLRID=1 recon_env "$CC" "$S" reconcile session "$INSTR" > "$ROOT/aro-recon34n.out" 2>&1; RC=$?
 assert "aro_show_nullrid_rc" 3 "$RC" "$(cat "$ROOT/aro-recon34n.out")"
-assert_contains "aro_show_nullrid_real_reason" "ok:false" "$(cat "$ROOT/aro-recon34n.out")"
+assert_contains "aro_show_nullrid_unreadable" "UNREADABLE" "$(cat "$ROOT/aro-recon34n.out")"
 # t1-fix cell (34g): rc=1 + NON-JSON stdout -> REFUSED (fail-closed).
 recon_reset
 INSTR=$(instr_for recokngarb)
