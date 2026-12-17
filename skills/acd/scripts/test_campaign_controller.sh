@@ -4102,6 +4102,7 @@ t3_reset_knobs
 # then a direct scheduler invocation must refuse WITHOUT touching the intent.
 AID_LOCK="$ROOT/aro-t3-bind/served/.lig-intent-aid.lock"
 BEFORE_AID=$(python3 -c 'import json,sys;print(str(json.load(open(sys.argv[1])).get("attempt_id","")))' "$ROOT/aro-t3-bind/served/install_intent.json" 2>/dev/null)
+[ -n "$BEFORE_AID" ] || BEFORE_AID="__MISSING__"   # never compare empty==empty (A3/MED-4)
 T3_LOCKHELD="$ROOT/aro-t3-lockheld"; : > "$T3_LOCKHELD"; export T3_LOCKHELD
 python3 - "$AID_LOCK" <<'PY' &
 import fcntl, os, sys, time
@@ -4113,9 +4114,16 @@ PY
 LOCKHOLD_PID=$!
 T3_LOCK_T0=$SECONDS
 until [ -s "$T3_LOCKHELD" ] || [ $((SECONDS - T3_LOCK_T0)) -ge 5 ]; do sleep 0.1; done
+# A3/MED-3: fail FAST on a probe fault. An empty marker after the 5s deadline means the
+# PROBE never acquired the flock + wrote the marker (its own fault) — running the
+# scheduler UNPROTECTED here would make cells aro_t3_sched_lockheld_* fail spuriously
+# and report a bogus contract result. Report the probe fault; do not exercise the
+# contract it guards.
+if [ -s "$T3_LOCKHELD" ]; then
 INSTALL_TEST_MODE=1 INSTALL_ATTEMPTS=1 INSTALL_POLL_SECS=0.2 INSTALL_BUDGET_SECS=2 \
   "$BASH" "$HERE/install_scheduler.sh" "$ROOT/aro-t3-bind/served" > "$ROOT/aro-t3-run4.out" 2>&1; RUN4RC=$?
 AFTER_AID=$(python3 -c 'import json,sys;print(str(json.load(open(sys.argv[1])).get("attempt_id","")))' "$ROOT/aro-t3-bind/served/install_intent.json" 2>/dev/null)
+[ -n "$AFTER_AID" ] || AFTER_AID="__MISSING__"   # never compare empty==empty (A3/MED-4)
 kill "$LOCKHOLD_PID" 2>/dev/null; wait "$LOCKHOLD_PID" 2>/dev/null
 assert "aro_t3_sched_lockheld_refuses" 2 "$RUN4RC" "$(cat "$ROOT/aro-t3-run4.out")"
 assert_contains "aro_t3_sched_lockheld_line" "another scheduler holds the intent attempt-id section" "$(cat "$ROOT/aro-t3-run4.out")"
@@ -4126,7 +4134,12 @@ assert "aro_t3_sched_lockheld_intent_untouched" "$BEFORE_AID" "$AFTER_AID"
 INSTALL_TEST_MODE=1 INSTALL_ATTEMPTS=1 INSTALL_POLL_SECS=0.2 INSTALL_BUDGET_SECS=2 \
   "$BASH" "$HERE/install_scheduler.sh" "$ROOT/aro-t3-bind/served" > "$ROOT/aro-t3-run5.out" 2>&1; RUN5RC=$?
 REUSE_AFTER_LOCK=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("attempt_id",""))' "$ROOT/aro-t3-bind/served/install_receipt.json" 2>/dev/null)
+[ -n "$REUSE_AFTER_LOCK" ] || REUSE_AFTER_LOCK="__MISSING__"   # never compare empty==empty (A3/MED-4)
 assert "aro_t3_sched_reuses_after_lock" "$AFTER_AID" "$REUSE_AFTER_LOCK" "run5=$(cat "$ROOT/aro-t3-run5.out" | tail -n 1)"
+else
+kill "$LOCKHOLD_PID" 2>/dev/null; wait "$LOCKHOLD_PID" 2>/dev/null
+FAIL=$((FAIL+1)); echo "FAIL aro_t3_sched_lockheld_probe_fault: lock probe never acquired flock+marker within 5s — scheduler would have run UNPROTECTED; aro_t3_sched_lockheld_* not exercised (A3/MED-3)"
+fi
 
 # --- (7) A2/OCR MED-4 regression: INSTALL_BUDGET_SECS validated BEFORE any arithmetic ---
 # name-like / syntax-broken values must produce EXACTLY ONE fail-closed verdict line
@@ -4141,6 +4154,30 @@ t3_reset_knobs
 WAITER_POLL_SECS=0.2 INSTALL_BUDGET_SECS=010 "$WAITER" "$ROOT/aro-t3-nosuchdir" "$A1" > "$ROOT/aro-t3-octbudget.out" 2>&1; T3RC=$?
 assert "aro_t3_waiter_leadingzero_rc" 2 "$T3RC" "$(cat "$ROOT/aro-t3-octbudget.out")"
 assert_contains "aro_t3_waiter_leadingzero_line" "no leading zeros" "$(cat "$ROOT/aro-t3-octbudget.out")"
+# A3/MED-1 overflow boundary: a digit-count overflow passes the digit/leading-zero
+# patterns, then the $(( )) either set -e-aborts with NO verdict (bash 5.0-5.1) or
+# silently WRAPS (bash 5.2+; reproduced on this host: 23 nines -> 200376420520689963,
+# unbounded poll) — must take the fail-closed verdict path instead.
+t3_reset_knobs
+WAITER_POLL_SECS=0.2 INSTALL_BUDGET_SECS=99999999999999999999999 "$WAITER" "$ROOT/aro-t3-nosuchdir" "$A1" > "$ROOT/aro-t3-ovfbudget.out" 2>&1; T3RC=$?
+assert "aro_t3_waiter_overflowbudget_rc" 2 "$T3RC" "$(cat "$ROOT/aro-t3-ovfbudget.out")"
+assert_contains "aro_t3_waiter_overflowbudget_line" "INSTALL_BUDGET_SECS too large (max 9999999 secs), got '99999999999999999999999'" "$(cat "$ROOT/aro-t3-ovfbudget.out")"
+OVBUDGET_LINES=$(grep -c "WAITER-FAIL-CLOSED" "$ROOT/aro-t3-ovfbudget.out" 2>/dev/null)
+assert "aro_t3_waiter_overflowbudget_one_verdict" "1" "$OVBUDGET_LINES"
+t3_reset_knobs
+WAITER_POLL_SECS=0.2 WAITER_BUDGET_SECS=99999999999999999999999 "$WAITER" "$ROOT/aro-t3-nosuchdir" "$A1" > "$ROOT/aro-t3-ovfbudget2.out" 2>&1; T3RC=$?
+assert "aro_t3_waiter_overflowbudget2_rc" 2 "$T3RC" "$(cat "$ROOT/aro-t3-ovfbudget2.out")"
+assert_contains "aro_t3_waiter_overflowbudget2_line" "budget too large (max 99999999 secs)" "$(cat "$ROOT/aro-t3-ovfbudget2.out")"
+# boundary ACCEPT: the documented max (9999999) must work END TO END — the derived
+# BUDGET path (9999999 + 300 = 10000299) must stay inside the BUDGET-path backstop
+# (99999999), never rejected by it (this exact shape failed in the A3 smoke before the
+# backstop was widened; it is the regression for that wrinkle).
+t3_reset_knobs
+t3_receipt "$S3" "$A1" installed
+WAITER_POLL_SECS=0.2 INSTALL_BUDGET_SECS=9999999 "$WAITER" "$S3" "$A1" > "$ROOT/aro-t3-ovfbudget3.out" 2>&1; T3RC=$?
+assert "aro_t3_waiter_maxbudget_accept_rc" 0 "$T3RC" "$(cat "$ROOT/aro-t3-ovfbudget3.out")"
+assert_contains "aro_t3_waiter_maxbudget_accept_line" "RECEIPT-FOUND $A1 installed" "$(cat "$ROOT/aro-t3-ovfbudget3.out")"
+rm -f "$S3/install_receipt.json"   # keep the late-suite served-dir state as cells left it
 
 echo
 echo "SUMMARY: PASS=$PASS FAIL=$FAIL SKIP=$SKIP"

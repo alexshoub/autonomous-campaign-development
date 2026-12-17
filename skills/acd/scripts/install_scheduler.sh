@@ -156,13 +156,25 @@ AID_LOCK="$SERVED/.lig-intent-aid.lock"
 # unusable through the pipe (tail's rc wins), so the ERROR CHANNEL is the emitted STRING —
 # a uuid = success, "held" = lost the race, anything else (incl. empty) = intent-write fault.
 AID_LOCK_OUT="$(AID_LOCK="$AID_LOCK" INTENT_IN="$INTENT" python3 - 2>/dev/null <<'PY' | tail -n 1
-import fcntl, json, os, uuid
+import errno, fcntl, json, os, uuid
 lock_path = os.environ["AID_LOCK"]; intent_path = os.environ["INTENT_IN"]
-fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+# A3/MED-2 (1): os.open of the side-car sits INSIDE its own handler — EACCES/EROFS-class
+# faults there used to escape as a raw traceback (suppressed by 2>/dev/null) and surfaced
+# as the generic "cannot write attempt_id" FATAL: fail-closed but misdiagnosed.
+try:
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+except OSError as e:
+    print("lockopen:%d" % e.errno); raise SystemExit(4)
+# A3/MED-2 (2): errno classes — ONLY real flock contention (EWOULDBLOCK/EAGAIN) means
+# another holder; every other OSError (ENOLCK/EOPNOTSUPP-class on filesystems without
+# real flock) is an environment fault and must take the explicit-FATAL path, never
+# 'held' (a healthy fresh process on such an FS must not refuse as 'held').
 try:
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-except OSError:
-    print("held"); raise SystemExit(3)
+except OSError as e:
+    if e.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
+        print("held"); raise SystemExit(3)
+    print("lockflock:%d" % e.errno); raise SystemExit(4)
 try:
     try:
         cur = str(json.load(open(intent_path)).get("attempt_id", ""))
@@ -193,6 +205,7 @@ PY
 case "$AID_LOCK_OUT" in
   ????????-????-????-????-????????????) ATTEMPT_ID="$AID_LOCK_OUT" ;;
   "held") echo "FATAL: another scheduler holds the intent attempt-id section ($AID_LOCK) — concurrent arm, refusing to fork the identity" >&2; exit 2;;
+  lockopen:*|lockflock:*) echo "FATAL: intent attempt-id lock fault on $AID_LOCK (errno ${AID_LOCK_OUT#*:}) — environment cannot support the single-flight section, fail-closed" >&2; exit 2;;
   *) echo "FATAL: cannot write attempt_id into the install intent ($INTENT) — the waiter could never discover THE attempt id (emission: '$AID_LOCK_OUT')" >&2; exit 2;;
 esac
 # budget = the intent's budget_secs EXCEPT that an explicitly provided INSTALL_BUDGET_SECS

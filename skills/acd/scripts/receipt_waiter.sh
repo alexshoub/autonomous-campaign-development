@@ -86,9 +86,23 @@ if [ -z "$BUDGET" ]; then
   case "${INSTALL_BUDGET_SECS:-1800}" in
     0[0-9]*) fail_closed "INSTALL_BUDGET_SECS must be a bare positive integer (no leading zeros), got '${INSTALL_BUDGET_SECS:-1800}'";;
   esac
+  # A3/MED-1: bound BEFORE arithmetic. A digit-count overflow passes every pattern above,
+  # then the $(( )) either ABORTS under set -eu with rc 1 and NO verdict (bash 5.0-5.1
+  # "value too great for base" — the silent abort this fix eliminates) or SILENTLY WRAPS
+  # to a garbage value (bash 5.2+: 99999999999999999999999 -> 200376420520689963,
+  # reproduced on this host: the waiter looped effectively forever with no verdict).
+  # 8+ digits => fail-closed; accepted max 9999999 (~115.7 days) far above any real budget
+  # (default 1800+300); the +300 margin lands within the BUDGET-path backstop below.
+  case "${INSTALL_BUDGET_SECS:-1800}" in
+    *[1-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]*) fail_closed "INSTALL_BUDGET_SECS too large (max 9999999 secs), got '${INSTALL_BUDGET_SECS:-1800}'";;
+  esac
   BUDGET=$(( ${INSTALL_BUDGET_SECS:-1800} + 300 ))   # F6: scheduler budget + margin
 fi
 case "$BUDGET" in ""|*[!0-9]*) fail_closed "budget must be a bare positive integer, got '$BUDGET'";; esac
+# A3/MED-1: overflow backstop for the deadline math below ($(( SECONDS + BUDGET ))).
+# The derived path (INSTALL_BUDGET_SECS + 300) tops out at 10000299, so the accepted max
+# here is 99999999 (9+ digits => fail-closed) — still far below any int64 hazard.
+case "$BUDGET" in *[1-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]*) fail_closed "budget too large (max 99999999 secs), got '$BUDGET'";; esac
 [ "$BUDGET" -ge 1 ] || fail_closed "budget must be >= 1, got '$BUDGET'"
 
 # --- identity: served pins ONLY, fail-closed on absence (consumed t1 fact, directive 20) ---
