@@ -148,15 +148,23 @@ bounded waiter as a TRACKED background process pinned to THE attempt id:
 
 ```
 terminal(background=true, notify_on_complete=true): \
-  $CAMPAIGN_CONTROLLER_BIN-dir/receipt_waiter.sh <served> <attempt-id>
+  "$(dirname "$CAMPAIGN_CONTROLLER_BIN")/receipt_waiter.sh" <served> <attempt-id>
 ```
 
-(read `receipt_waiter.sh`'s directory from the same served pins that resolve
-the controller; never a PATH search). Exactly one waiter per in-flight
+`receipt_waiter.sh` resolves to the SIBLING of the pinned controller -
+`"$(dirname "$CAMPAIGN_CONTROLLER_BIN")/receipt_waiter.sh"`: the served pins
+resolve the controller and the waiter ships in the same pinned trio - never
+a bare name, never a PATH search. Exactly one waiter per in-flight
 attempt_id; the completion notification is consumed on the NEXT tick (never
 the same one that armed it). Fence F6: re-arm ONLY while the attempt is in
 flight - a present matching receipt, or an intent without an `attempt_id`,
-means there is NOTHING to wait for and NO waiter may be armed.
+means there is NOTHING to wait for and NO waiter may be armed. This re-arm
+is the per-arm repeat of the W2 FIRST-ARM SEQUENCE (HANDOFF checklist,
+"Install-waiter arming duty"): (1) `set --after-idle` → ARMED → (2) bounded
+wait for THIS arm's `attempt_id` → (3) existing-receipt handling (no
+waiter) → (4) exactly ONE tracked waiter armed BEFORE the turn ends → (5)
+bounded-absence fault + recovery (re-arm with backoff, max 2, then
+DEGRADED-OPERATOR operator ping) → (6) repeat on every new arm.
 
 ## Step 2 - lifecycle watch (auto-stop duty)
 
