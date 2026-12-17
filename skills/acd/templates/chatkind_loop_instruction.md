@@ -141,9 +141,27 @@ the tick's one line and stop.
 
 ### Step 1.5 - W2 install-waiter arming duty (runs after the reconcile verdict)
 
+TERMINAL RECEIPT (canonical): ANY `install_receipt.json` whose `attempt_id`
+matches THE attempt AND whose `status` is one of `installed` |
+`budget-exhausted` | `interrupted` | `refused-agent-running` | `env-error` =
+the attempt is FINISHED and there is NOTHING to wait for; NO waiter may be
+armed for a finished attempt. ONLY `installed` + the durable `loop:<sid>` row
+re-verified all-field = SUCCESSFUL installation; no other status substitutes.
+Every other terminal status = its named handling, applied by the coordinator
+turn this tick wakes: `budget-exhausted` → re-arm the scheduler with backoff
+(max 2), then operator ping; `interrupted` → attempt finished, recovery per
+contract (bounded re-arm of the scheduler while the setup is still owed;
+Fence F6 respected); `refused-agent-running` → re-arm the scheduler with
+backoff (max 2), then operator ping; `env-error` → record the fault in
+EVENTS + STATE and escalate `DEGRADED-OPERATOR` (the environment is not
+self-healing). The waiter itself still returns
+`RECEIPT-FOUND <attempt-id> <status>` rc 0 for ANY terminal status - that is
+the WAKE, not the verdict on success.
+
 While an install attempt is IN FLIGHT - `<served>/install_intent.json` carries
-an `attempt_id` and the matching receipt (`install_receipt.json` with that
-`attempt_id`, status `installed`) is ABSENT - this tick must RE-ARM the
+an `attempt_id` and a matching TERMINAL receipt (`install_receipt.json` with
+that `attempt_id`, status one of the terminal statuses above) is ABSENT -
+this tick must RE-ARM the
 bounded waiter as a TRACKED background process pinned to THE attempt id:
 
 ```
@@ -157,14 +175,14 @@ resolve the controller and the waiter ships in the same pinned trio - never
 a bare name, never a PATH search. Exactly one waiter per in-flight
 attempt_id; the completion notification is consumed on the NEXT tick (never
 the same one that armed it). Fence F6: re-arm ONLY while the attempt is in
-flight - a present matching receipt, or an intent without an `attempt_id`,
+flight - a matching TERMINAL receipt, or an intent without an `attempt_id`,
 means there is NOTHING to wait for and NO waiter may be armed. This re-arm
 is the per-arm repeat of the W2 FIRST-ARM SEQUENCE (HANDOFF checklist,
 "Install-waiter arming duty"): (1) `set --after-idle` → ARMED → (2) bounded
-wait for THIS arm's `attempt_id` → (3) existing-receipt handling (no
-waiter) → (4) exactly ONE tracked waiter armed BEFORE the turn ends → (5)
-bounded-absence fault + recovery (re-arm with backoff, max 2, then
-DEGRADED-OPERATOR operator ping) → (6) repeat on every new arm.
+wait for THIS arm's `attempt_id` → (3) existing-receipt handling per its
+status (no waiter) → (4) exactly ONE tracked waiter armed BEFORE the turn
+ends → (5) bounded-absence fault + recovery (re-arm with backoff, max 2,
+then DEGRADED-OPERATOR operator ping) → (6) repeat on every new arm.
 
 ## Step 2 - lifecycle watch (auto-stop duty)
 
