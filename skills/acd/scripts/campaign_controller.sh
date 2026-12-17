@@ -28,12 +28,22 @@ ENV_FILE="$SERVED/campaign-chat.env"
 # INSTALL_TEST_MODE / ARO_RECONCILE_SKIP_CRON / SCHED_TZ must also be unset BEFORE sourcing —
 # ambient values must never satisfy or steer a pin (the header invariant); only the served
 # env file may set them.
-[ -f "$ENV_FILE" ] || { echo "FATAL: campaign-chat.env missing: $ENV_FILE" >&2; exit 2; }; unset CAMPAIGN_CHAT_ID ORCA_ASAR_DIR CHAT_SEND_JS ORCA_USER_DATA_PATH ORCA_CLI_PATH ORCA_RUNTIME_ID HERMES_STATE_DB HERMES_CHAT_ID CAMPAIGN_AUTO_PAUSE_TOKEN CAMPAIGN_HERMES_BIN CAMPAIGN_STATE_PATH INSTALL_TEST_MODE ARO_RECONCILE_SKIP_CRON SCHED_TZ ARO_CAMPAIGN_ID 2>/dev/null || true   # A8 M3 (ocr r5): ARO_CAMPAIGN_ID steers campaign_env/CRON_NAME_PREFIX/cron-create — ambient must never steer identity either
+[ -f "$ENV_FILE" ] || { echo "FATAL: campaign-chat.env missing: $ENV_FILE" >&2; exit 2; }; unset CAMPAIGN_CHAT_ID ORCA_ASAR_DIR CHAT_SEND_JS ORCA_USER_DATA_PATH ORCA_CLI_PATH ORCA_RUNTIME_ID HERMES_STATE_DB HERMES_CHAT_ID CAMPAIGN_AUTO_PAUSE_TOKEN CAMPAIGN_HERMES_BIN CAMPAIGN_STATE_PATH INSTALL_TEST_MODE ARO_RECONCILE_SKIP_CRON SCHED_TZ ARO_CAMPAIGN_ID 2>/dev/null || true   # canon-fix: ARO_CAMPAIGN_ID is no longer read anywhere — ambient must never steer the canonical id (campaign_env/CRON_NAME_PREFIX/cron-create resolve from the SERVED CAMPAIGN_ID pin, else CAMPAIGN_CHAT_ID)
 # M4 (ocr r4): HERMES_BIN is the sibling ambient leak of CAMPAIGN_HERMES_BIN (the resolution
 # below falls back to it) — unset so a stale ambient binary can never be executed.
 unset HERMES_BIN 2>/dev/null || true
 . "$ENV_FILE" || { echo "FATAL: cannot source $ENV_FILE (missing/malformed/bad quoting — ENVIRONMENT, not a fall-through to empty pins)"; exit 2; }
 for pin in CAMPAIGN_CHAT_ID ORCA_ASAR_DIR CHAT_SEND_JS ORCA_USER_DATA_PATH ORCA_CLI_PATH ORCA_RUNTIME_ID HERMES_STATE_DB; do [ -n "${!pin:-}" ] || { echo "FATAL: required pin $pin is unset/empty"; exit 2; }; done
+# canon-fix: ONE canonical campaign id, resolved ONCE here, consumed EVERYWHERE (identity gate,
+# CRON_NAME_PREFIX, cron prompt text, ownership-stamp comparison, cron cleanup): 1) the served
+# CAMPAIGN_ID pin (the templates' canonical case) when present and non-empty; 2) else the served
+# CAMPAIGN_CHAT_ID pin (stable, unique, itself mandatory). NO literal 'aro' fallback: a literal
+# made EVERY non-aro campaign refuse on reconcile, share the `aro-aro-` cron prefix (create/
+# delete collisions across campaigns) and carry a cron prompt id that the tick's cron-surface
+# identity check identity-refuses (dead cron wake). ARO_CAMPAIGN_ID is NOT read at all (it is
+# unset with the other ambient trust anchors above and never consumed).
+case "${CAMPAIGN_ID:-}" in "") CANON_ID="$CAMPAIGN_CHAT_ID";; *) CANON_ID="$CAMPAIGN_ID";; esac
+case "$CANON_ID" in *[!A-Za-z0-9_-]*) echo "REFUSED: canonical campaign id outside [A-Za-z0-9_-]+: $CANON_ID"; exit 3;; esac
 [ -f "$HERMES_STATE_DB" ] || { echo "FATAL: HERMES_STATE_DB not pinned or missing"; exit 2; }
 sqlite3 "file:${HERMES_STATE_DB}?mode=ro" "SELECT count(*) FROM sqlite_master;" >/dev/null 2>&1 || { echo "FATAL: HERMES_STATE_DB is not an openable sqlite database"; exit 2; }
 
@@ -468,7 +478,7 @@ except Exception: print("unknown")' "$sp" 2>/dev/null
 identity_gate() {
   local surface="$1" env_chat="" env_id="" state_id="" campaign_env=""
   local stamp_campaign="" cron_cid="" snap="" STAMP_OK=""   # ocr r2 low: these were leaking as globals; r5 low: STAMP_OK joins the list
-  campaign_env="${ARO_CAMPAIGN_ID:-aro}"
+  campaign_env="$CANON_ID"   # canon-fix: the canonical id (CAMPAIGN_ID pin, else CAMPAIGN_CHAT_ID) — never the ambient ARO_CAMPAIGN_ID, never a literal
   case "$surface" in
     session)
       env_chat="${HERMES_SESSION_CHAT_ID:-}"; env_id="${HERMES_SESSION_ID:-}"
@@ -527,7 +537,7 @@ except Exception: print("")' "$sp" 2>/dev/null
 }
 # hermes cron helpers (F4: operate ONLY on own jobs — name prefix `aro-<campaign>-`; foreign
 # jobs are read-only facts, never listed for mutation).
-CRON_NAME_PREFIX="aro-${ARO_CAMPAIGN_ID:-aro}-"
+CRON_NAME_PREFIX="aro-${CANON_ID}-"
 cron_list_raw() { "$HERMES_BIN" cron list --json 2>/dev/null; }
 own_cron_jobs() {  # own_cron_jobs -> lines "<id> <name> <schedule>" for OWN jobs only (A8 H1, ocr r5: the $3 schedule token feeds cron_arm_confirm/reconcile_cron_state fired-one-shot classification; names never contain spaces)
   cron_list_raw | python3 -c '
@@ -867,7 +877,7 @@ except Exception:
   when=$(window_next_applicable_workday) || { echo "CRON: next-workday clock unparsable — arm SKIPPED (operator warning, dir 19)"; set -e; return 0; }
   "$HERMES_BIN" cron create --name "$want11" \
     --timezone Europe/Warsaw --grace-minutes 5 --deliver "platform:$OWN_CHAT_ID" \
-    "$when" "aro ${ARO_CAMPAIGN_ID:-aro} reconcile tick: campaign id ${ARO_CAMPAIGN_ID:-aro}" >/dev/null 2>&1
+    "$when" "aro ${CANON_ID} reconcile tick: campaign id ${CANON_ID}" >/dev/null 2>&1
   if [ $? -eq 0 ] && cron_arm_confirm "$want11"; then
     echo "CRON: 11:01 return one-shot ARMED + installation confirmed for $when"
   else

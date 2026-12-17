@@ -34,9 +34,11 @@ Determine the wake surface and verify the full identity chain for THAT surface:
   `CAMPAIGN_CHAT_ID` pin, which must equal the `chat_id` in
   `<served>/ownership_stamp.json` and the STATE campaign identity.
 - Cron-surface wake: cron jobs carry NO session env by design - the job prompt
-  must carry the campaign id, which must equal the served `CAMPAIGN_ID` pin and
-  the `campaign` in the ownership stamp. Sibling served directories are NEVER
-  pin sources.
+  must carry the campaign id, which must equal the canonical campaign id
+  resolved by the controller (the served `CAMPAIGN_ID` pin when present and
+  non-empty, else the served `CAMPAIGN_CHAT_ID` pin; NEVER a literal campaign
+  name) and the `campaign` in the ownership stamp. Sibling served directories
+  are NEVER pin sources.
 - ANY mismatch or missing mandatory identity -> refuse: no controller call, no
   window duty, no send; reply EXACTLY one line and stop:
 
@@ -131,6 +133,25 @@ Reconcile contract (enforced by the controller; the tick never reimplements it):
 
 On success continue to Step 2. On a hold/refusal verdict relay it VERBATIM as
 the tick's one line and stop.
+
+### Step 1.5 - W2 install-waiter arming duty (runs after the reconcile verdict)
+
+While an install attempt is IN FLIGHT - `<served>/install_intent.json` carries
+an `attempt_id` and the matching receipt (`install_receipt.json` with that
+`attempt_id`, status `installed`) is ABSENT - this tick must RE-ARM the
+bounded waiter as a TRACKED background process pinned to THE attempt id:
+
+```
+terminal(background=true, notify_on_complete=true): \
+  $CAMPAIGN_CONTROLLER_BIN-dir/receipt_waiter.sh <served> <attempt-id>
+```
+
+(read `receipt_waiter.sh`'s directory from the same served pins that resolve
+the controller; never a PATH search). Exactly one waiter per in-flight
+attempt_id; the completion notification is consumed on the NEXT tick (never
+the same one that armed it). Fence F6: re-arm ONLY while the attempt is in
+flight - a present matching receipt, or an intent without an `attempt_id`,
+means there is NOTHING to wait for and NO waiter may be armed.
 
 ## Step 2 - lifecycle watch (auto-stop duty)
 
