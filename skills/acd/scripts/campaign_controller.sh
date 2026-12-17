@@ -550,9 +550,59 @@ except Exception: print("")' "$sp" 2>/dev/null
 # LEGACY one-shot (fired/expired removal + one-time MIGRATION note; see reconcile_cron_state
 # and the cron-surface stamp rule) — CAMPAIGN_ID-bearing dirs get no such tolerance.
 CRON_NAME_PREFIX="aro-${CANON_ID}-"
-cron_list_raw() { "$HERMES_BIN" cron list --json 2>/dev/null; }
+# cron-host-fix (aro t4 live finding, coordinator reconcile 2026-12-17 22:52 CET): the HOST
+# hermes `cron list` has NO --json flag — `cron list --json` exits rc 2 with a usage error —
+# so the old json-only survey FAULTed on the real host ("list parse: FAULT") and the 11:01
+# return arm stayed UNCONFIRMED (honest dir-19 advance warning). The survey now
+# feature-detects ONCE per controller invocation (HERMES_JSON_MODE cached in the MAIN shell —
+# listing helpers run inside $( ) subshells, where an in-function cache would be lost) and
+# falls back to the HOST table surface, converting it to the SAME JSON shape downstream
+# consumers already parse ({"result":{"jobs":[{id,name,schedule},...]}}): survey,
+# fired/expired classifier and legacy migration are unchanged. Table grammar verified on the
+# real host (`hermes cron list`, 2026-12-17): records open with a 2-space-indented
+# `<12-hex-id> [active|paused|completed]` line followed by 4-space-indented `Name:` /
+# `Schedule:` / `Next run:` (ISO or None) lines; the Schedule text is carried VERBATIM (a
+# one-shot renders as a cron expression like `1 11 18 12 *`) — consumers already classify
+# unparsable schedules fail-safe as PRESENT, and plain `cron list` hides [completed] jobs
+# (a fired one-shot surfaces as ABSENT → re-arm). A future hermes that re-adds --json keeps
+# the fast path automatically (prefer --json when supported).
+HERMES_JSON_MODE=""   # ""=undecided | "json"=host `cron list --json` works | "table"=host table only
+hermes_cron_surface() {  # feature-detect ONCE per invocation; sets HERMES_JSON_MODE globally
+  [ -n "$HERMES_JSON_MODE" ] && return 0
+  if "$HERMES_BIN" cron list --json >/dev/null 2>&1; then HERMES_JSON_MODE="json"; else HERMES_JSON_MODE="table"; fi
+}
+cron_list_normalized() {  # -> the cron listing as {"result":{"jobs":[...]}} from EITHER surface
+  if [ -z "$HERMES_JSON_MODE" ]; then
+    hermes_cron_surface   # lazy fallback for callers outside reconcile_cron_state (subshell-safe no-op when already detected)
+  fi
+  if [ "$HERMES_JSON_MODE" = "json" ]; then
+    "$HERMES_BIN" cron list --json 2>/dev/null
+  else
+    "$HERMES_BIN" cron list 2>/dev/null | python3 -c '
+import sys, json, re
+recs = []
+cur = None
+started = 0
+for ln in sys.stdin.read().splitlines():
+    m = re.match(r"^  ([0-9a-f]+) \[", ln)
+    if m:
+        started += 1
+        if cur is not None: recs.append(cur)
+        cur = {"id": m.group(1), "name": "", "schedule": ""}
+        continue
+    if cur is None: continue
+    m = re.match(r"^    Name:\s+(.*)$", ln)
+    if m: cur["name"] = m.group(1).strip(); continue
+    m = re.match(r"^    Schedule:\s+(.*)$", ln)
+    if m: cur["schedule"] = m.group(1).strip(); continue
+if cur is not None: recs.append(cur)
+if started and not recs:
+    raise SystemExit(1)   # records exist but NONE parsed: format drift must FAULT, never masquerade as an empty listing
+print(json.dumps({"result": {"jobs": recs}}))'
+  fi
+}
 own_cron_jobs() {  # own_cron_jobs -> lines "<id> <name> <schedule>" for OWN jobs only (A8 H1, ocr r5: the $3 schedule token feeds cron_arm_confirm/reconcile_cron_state fired-one-shot classification; names never contain spaces)
-  cron_list_raw | python3 -c '
+  cron_list_normalized | python3 -c '
 import sys, json
 try: d = json.load(sys.stdin)
 except Exception: raise SystemExit(1)
@@ -845,6 +895,7 @@ reconcile_cron_state() {  # verify/arm the 11:01 return one-shot (dir 19: armed 
   # outcome prints its one-line verdict and returns 0.
   local want11="$CRON_NAME_PREFIX""return-1101" found when JOB_ID
   set +e
+  hermes_cron_surface   # cron-host-fix: feature-detect ONCE per invocation HERE (main shell — listing helpers run in $( ) subshells and cannot carry the cache); a usage-error rc 2 arms the HOST-table fallback for every later poll of this run
   found=$(own_cron_jobs 2>/dev/null | awk -v w="$want11" '$2 == w { print; exit }')   # ocr r3 low: exact name-field match
   # canon-fix M-3 (r2): LEGACY-PREFIX MIGRATION for in-place upgrades. Installs written under
   # the old regime resolved the canonical id through the AMBIENT FALLBACK "aro": this no-pin
@@ -866,7 +917,7 @@ reconcile_cron_state() {  # verify/arm the 11:01 return one-shot (dir 19: armed 
     # id+name, so a two-field legacy row fed it an EMPTY schedule, fromisoformat('') raised,
     # IS_PAST fell back to 'future' and a FIRED legacy one-shot stayed 'present' forever
     # (dead-wake regression). The note loop/marker builder keep consuming id+name only.
-    LEGACY_TOKEN=$(cron_list_raw 2>/dev/null | python3 -c '
+    LEGACY_TOKEN=$(cron_list_normalized 2>/dev/null | python3 -c '
 import sys, json, re
 try: d = json.load(sys.stdin)
 except Exception: raise SystemExit(0)
