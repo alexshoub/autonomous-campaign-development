@@ -3774,6 +3774,111 @@ assert_contains "aro_show_okfalse_real_reason" "ok:false" "$(cat "$ROOT/aro-reco
 assert_contains "aro_show_okfalse_provider_code" "agent_provider_id" "$(cat "$ROOT/aro-recon34.out")"
 assert "aro_show_okfalse_not_vacuous" 0 "$(grep -c 'runtimeId () !=' "$ROOT/aro-recon34.out")" "the vacuous empty-runtimeId verdict must never reappear (count 0 = absent)"
 
+# (35) A9b: the REAL space-separated schedule rendering ('YYYY-MM-DD HH:MM:SS+01:00' — a space
+# INSIDE the token) classified by BOTH own_cron_jobs consumers.
+# (b) divergence proof, built from the MEASURED former behavior (evidence: runtimeid-invest
+# sibling note a9b_spaceform.md): awk '{print $3}' truncates to the BARE DATE; fromisoformat
+# then yields an OFFSET-NAIVE datetime whose comparison against the aware now() raises
+# TypeError — swallowed by the except — so BOTH future AND past space-separated renderings
+# collapsed to "future". The former bug therefore killed M8 fired-detection for the space
+# form (a FIRED one-shot is never removed/re-armed; cron_arm_confirm confirms an expired job
+# as present forever), it did NOT mis-delete a future job (the naive<=aware compare can
+# never succeed either way). The full-token parse (id+name stripped; ' ' -> 'T' fold) keeps
+# a timezone-aware datetime and classifies correctly in BOTH directions.
+FUT_SPACE=$(python3 -c 'import datetime; print((datetime.datetime.now() + datetime.timedelta(days=3)).strftime("%Y-%m-%d %H:%M:%S+01:00"))')
+PAST_SPACE=$(python3 -c 'import datetime; print((datetime.datetime.now() - datetime.timedelta(hours=2)).strftime("%Y-%m-%d %H:%M:%S+01:00"))')
+classify() {  # classify <awk-program> <schedule-token> — replay one consumer parser variant
+  printf '%s\n' "j3 aro-aro-return-1101 $2" | awk "$1" | python3 -c '
+import sys, datetime
+raw = sys.stdin.read().strip()
+try: sched = raw if "T" in raw else raw.replace(" ", "T")
+except Exception: sched = ""
+try:
+    dt = datetime.datetime.fromisoformat(sched)
+    print("past" if dt <= datetime.datetime.now(dt.tzinfo or datetime.timezone.utc) else "future")
+except Exception:
+    print("future")'
+}
+OLD_PROG='{print $3}'
+NEW_PROG='{ $1=""; $2=""; sub(/^ */, ""); print }'
+assert "aro_spaceform_old_truncation_future_blind" "future" "$(classify "$OLD_PROG" "$PAST_SPACE")" "documented BEFORE: the former truncation classifies a FIRED (2h past) space-separated schedule as future — M8 fired-detection dead for the space form (never removed, never re-armed)"
+assert "aro_spaceform_new_fulltoken_past" "past" "$(classify "$NEW_PROG" "$PAST_SPACE")" "documented AFTER: the full token reaches the replace-space-T parser -> past -> fired/expired detected (M8 alive)"
+assert "aro_spaceform_new_fulltoken_future" "future" "$(classify "$NEW_PROG" "$FUT_SPACE")" "documented AFTER: a FUTURE space-separated token classifies future (never removed/re-armed)"
+
+# (35a) cron_arm_confirm consumer: LIVE arm path (no INSTALL_TEST_MODE) — the fake starts with
+# NO own 11:01 job; the arm fires `cron create`, the CONFIRM listing then carries the job with
+# a FUTURE space-separated schedule; cron_arm_confirm must classify it PRESENT (rc 0) and the
+# verdict must be "ARMED + installation confirmed". Under the former truncation the same
+# confirm listing classifies fired/expired (return 3) and prints "arm FAILED/UNCONFIRMED".
+recon_reset
+INSTR=$(instr_for recospacearm)
+new_fixture "" ""
+seed_state_lifecycle executing
+printf '{"campaign_id": "aro", "created_at": "2026-12-16T00:00:00Z"}' > "$S/ownership_stamp.json"
+printf '{"campaign_id": "aro"}' > "$S/cron_identity.json"
+printf "CAMPAIGN_HERMES_BIN='%s'\n" "$BIN/list-hermes-space" >> "$S/campaign-chat.env"
+cat > "$BIN/list-hermes-space" <<LS
+#!/bin/bash
+ARMED="$ROOT/aro-recon35-armed"
+CALLS="$ROOT/aro-recon35-calls"
+printf '%s\n' "\$*" >> "\$CALLS"
+case "\$*" in
+  *"cron list"*)
+    if [ -f "\$ARMED" ]; then
+      printf '{"result": {"jobs": [{"id": "j4", "name": "aro-aro-return-1101", "schedule": "$FUT_SPACE"}, {"id": "j9", "name": "someone-elses-job", "schedule": "0 9 * * *"}]}}\n'
+    else
+      printf '{"result": {"jobs": [{"id": "j9", "name": "someone-elses-job", "schedule": "0 9 * * *"}]}}\n'
+    fi
+    exit 0;;
+  *"cron create"*) : > "\$ARMED"; printf '{"result": "created"}\n'; exit 0;;
+esac
+echo "FATAL: unexpected hermes call: \$*" >&2
+exit 2
+LS
+chmod +x "$BIN/list-hermes-space"
+rm -f "$ROOT/aro-recon35-armed" "$ROOT/aro-recon35-calls"
+FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+  FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+  SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 recon_env "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/aro-recon35.out" 2>&1; RC=$?
+assert "aro_spaceform_arm_rc" 0 "$RC" "$(cat "$ROOT/aro-recon35.out")"
+assert_contains "aro_spaceform_arm_confirmed_line" "11:01 return one-shot ARMED + installation confirmed" "$(cat "$ROOT/aro-recon35.out")"
+assert "aro_spaceform_arm_created_once" 1 "$(grep -c 'cron create' "$ROOT/aro-recon35-calls")" "the arm must fire exactly one cron create"
+assert "aro_spaceform_arm_no_remove" 0 "$(grep -c 'cron remove' "$ROOT/aro-recon35-calls")" "a FUTURE space-separated schedule must never trigger a removal"
+
+# (35b) reconcile_cron_state consumer: the listing ALREADY carries the 11:01 one-shot with a
+# FUTURE space-separated schedule -> classified PRESENT ("11:01 return one-shot present"),
+# no removal, no re-arm, no marker. Under the former truncation (bare date -> past) this
+# cell would show "fired/expired 11:01 one-shot removed — re-arming" + a cron create call.
+recon_reset
+INSTR=$(instr_for recospacepres)
+new_fixture "" ""
+seed_state_lifecycle executing
+printf '{"campaign_id": "aro", "created_at": "2026-12-16T00:00:00Z"}' > "$S/ownership_stamp.json"
+printf '{"campaign_id": "aro"}' > "$S/cron_identity.json"
+printf "CAMPAIGN_HERMES_BIN='%s'\n" "$BIN/list-hermes-space2" >> "$S/campaign-chat.env"
+cat > "$BIN/list-hermes-space2" <<LS2
+#!/bin/bash
+CALLS="$ROOT/aro-recon35b-calls"
+printf '%s\n' "\$*" >> "\$CALLS"
+case "\$*" in
+  *"cron list"*)
+    printf '{"result": {"jobs": [{"id": "j5", "name": "aro-aro-return-1101", "schedule": "$FUT_SPACE"}, {"id": "j9", "name": "someone-elses-job", "schedule": "0 9 * * *"}]}}\n'
+    exit 0;;
+esac
+echo "FATAL: unexpected hermes call: \$*" >&2
+exit 2
+LS2
+chmod +x "$BIN/list-hermes-space2"
+rm -f "$ROOT/aro-recon35b-calls"
+FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+  FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+  SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 recon_env "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/aro-recon35b.out" 2>&1; RC=$?
+assert "aro_spaceform_present_rc" 0 "$RC" "$(cat "$ROOT/aro-recon35b.out")"
+assert_contains "aro_spaceform_present_line" "11:01 return one-shot present" "$(cat "$ROOT/aro-recon35b.out")"
+assert "aro_spaceform_present_no_create" 0 "$(grep -c 'cron create' "$ROOT/aro-recon35b-calls")" "a PRESENT future one-shot must not re-arm"
+assert "aro_spaceform_present_no_remove" 0 "$(grep -c 'cron remove' "$ROOT/aro-recon35b-calls")" "a PRESENT future one-shot must not be removed"
+assert "aro_spaceform_present_no_marker" 0 "$([ -f "$S/.cron_1101_armed" ] && echo 1 || echo 0)" "the armed operator return stands — no re-arm marker"
+
 echo
 echo "SUMMARY: PASS=$PASS FAIL=$FAIL SKIP=$SKIP"
 [ "$FAIL" -eq 0 ]
