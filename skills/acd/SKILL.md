@@ -1,7 +1,7 @@
 ---
 name: acd
 description: Orchestrate multi-agent dev campaigns in Orca worktrees
-version: 1.7.0
+version: 1.7.1
 metadata:
   hermes:
     category: software-development
@@ -385,6 +385,22 @@ dependents the same way - never on the executor's done message. Cleanup is manda
 tracked, and gates resource reuse.
 
 ### 11. State and monitoring
+
+Default quiet window (GLOBAL RULE, every campaign, enforced at EVERY stage - planning,
+HANDOFF, START, RESUME, and interrupt recovery): Monday-Friday, Europe/Warsaw;
+07:00-11:01 is a FULL development pause - writers, tests, builds, reviews, and automatic
+retries included (WRITERS PAUSE TOO, not just the coordinator). At 11:01 automatic
+continuation resumes schedule-paused work from its saved place. Saturday and Sunday have
+NO restrictions. A manual pause ALWAYS outranks automatic resumption - a manual-pause hold
+is never self-released. A campaign may override the schedule ONLY with an explicit override
+recorded in its frozen PLAN/HANDOFF package; absence of an override means the default
+applies. At window start interrupt in-flight writer sessions (`orca terminal send
+--interrupt`), leave uncommitted work in the tree, send a park message naming the resume
+time; at window end ping each parked writer to resume exactly where it stopped. No
+dispatches, nudges, OCR runs, or suite launches inside the window - a "finishing round"
+burns tokens at the peak rate the window exists to avoid. Fail-closed on every unreadable
+window check; warn the operator in advance if stopping or continuing on schedule is
+impossible.
 
 Canonical campaign state lives in the campaign directory as `{prefix}_STATE.json`
 (schema 2: lifecycle `planning`/`awaiting_fresh_session_start`/`executing`/`completed`

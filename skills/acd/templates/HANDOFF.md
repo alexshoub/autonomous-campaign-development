@@ -206,8 +206,11 @@ record any explicit override here; default applies when null}}
       receipt is bound to a specific attempt id; re-arm ONLY while an
       install attempt is actually in flight; a wake that finds nothing to
       do replies one quiet line and ends (no wake-of-wake loops). The
-      mechanics land with t3 (`receipt_waiter.sh`); until then this box
-      stays unchecked and autonomy is NOT claimed on this leg.
+      mechanics ARE part of the delivered chain (`receipt_waiter.sh` ships
+      with the controller + scheduler as one pinned trio); this box is
+      checked by t4-acceptance only after the operator install gate
+      confirms the installed trio (SHA-verified) — autonomy is claimed on
+      this leg from that confirmation, not from the merge.
 - [ ] **Auto-stop invariant acknowledged**: the routine tick never ends with
       `LOOP_COMPLETE` - that string is reserved EXCLUSIVELY for genuine
       campaign completion (STATE `completed`, terminal cleanup verified); a
