@@ -155,6 +155,17 @@ print("" if rid is None else str(rid))  # null = no evidence = unconfirmed (fail
 ') || SHOW=""
 case "$SHOW" in
   "")
+    # Non-gating diagnostic: surface the envelope's own error fields on STDERR so an
+    # incident sees the provider's reason (e.g. agent_provider_id + the "address as
+    # orca_session_id:<uuid>" hint) — the gate still decides ONLY on the parsed runtimeId
+    # (refusal unchanged), and stdout stays clean for the command substitution.
+    printf '%s' "$SHOW_RAW" | python3 -c '
+import sys, json
+try: d = json.load(sys.stdin)
+except Exception: sys.exit(0)           # unparsable/empty: nothing more to say
+err = d.get("error") or {}
+code, msg = err.get("code"), err.get("message")
+if code or msg: print("DIAG (non-gating) envelope error: %s %s" % (code, msg))' >&2 || true
     echo "REFUSED: chat $CAMPAIGN_CHAT_ID identity UNREADABLE (orca agent show gave no parsable runtimeId)"; exit 3;;
   *)
     [ "$SHOW" = "$ORCA_RUNTIME_ID" ] || { echo "REFUSED: chat $CAMPAIGN_CHAT_ID runtimeId ($SHOW) != pinned $ORCA_RUNTIME_ID"; exit 3; } ;;

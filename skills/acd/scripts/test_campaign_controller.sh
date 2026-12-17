@@ -93,12 +93,12 @@ case "$*" in
     # (journal fallback fires; per-place runtimeId pin still enforced).
     if [ -n "${FK_SHOW_FAIL:-}" ]; then echo "probe failure: simulated orca outage" >&2; exit 1; fi
     # A9 FK_SHOW_OKFALSE=1: the REAL error envelope captured live (evidence runtimeid-invest/):
-    # the CLI exits 1 with an ok:false envelope that STILL carries _meta.runtimeId — the
-    # identity probe must REFUSE with the REAL reason (never the vacuous "runtimeId () !="
-    # the old pipefail/fallback bug printed) and never pass an unconfirmed identity.
+    # the CLI exits 1 with an ok:false envelope; identity evidence is the PARSED
+    # _meta.runtimeId, so the rc/ok flag never vetoes it (t1-fix matrix below, cell 34a).
     if [ -n "${FK_SHOW_OKFALSE:-}" ]; then
-      # t1-fix: the envelope may still stamp _meta.runtimeId == pin — the CLI rc/ok flag no
-      # longer vetoes that evidence (cell 34b); the gate decides on the PARSED runtimeId.
+      # t1-fix: when _meta.runtimeId == pin the gate PROCEEDS (cell 34a); absent/null
+      # runtimeId refuses fail-closed ((34)/(34n) below). The gate decides on the PARSED
+      # runtimeId only.
       printf '{"id": "5a66c278-7c7f-441f-b220-f4d35e868349", "ok": false, "error": {"code": "agent_provider_id", "message": "local-0f79553c is the agent OWN conversation id, not its Orca session ID. Address it as orca_session_id:185a0c5a-d3da-46f2-8f76-91210c372b87."}, "_meta": {"runtimeId": "%s"}}\n' "${FK_SHOW_RUNTIME:-rid-test}"
       exit 1
     fi
@@ -3782,8 +3782,8 @@ assert_contains "aro_recon_carrier_rearm_verdict" "VERDICT: restored" "$(cat "$R
 # the CLI's exit code / ok flag must NOT veto it (the pipefail/`|| SHOW=""` bug class this
 # round fixes). Cells:
 #  (a)  rid == pin  -> reconcile PROCEEDS (gate PASSES on the parsed runtimeId);
-#  (34) rid ABSENT  -> REFUSED exit 3 with the REAL reason (provider-id code quoted), never
-#                      the vacuous "runtimeId () != pinned" form;
+#  (34) rid ABSENT  -> REFUSED exit 3 (fail-closed: absent = no evidence); the envelope's
+#                      error fields go to STDERR as a NON-GATING diagnostic (stdout clean);
 #  (34n) rid: null  -> REFUSED exit 3 (fail-closed: null = no evidence);
 #  (34g) non-JSON   -> REFUSED exit 3 (fail-closed: unparsable = unconfirmed);
 #  (34m) ok shape (rc=0), rid != pin -> REFUSED exit 3 (binding must still match the pin).
