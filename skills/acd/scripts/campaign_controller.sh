@@ -505,7 +505,16 @@ except Exception:
     print("bad")' "$SERVED/ownership_stamp.json" 2>/dev/null) || STAMP_OK="bad"
       [ "$STAMP_OK" = "ok" ] || { echo "REFUSED: cron surface: ownership stamp malformed — no send, no write"; exit 2; }
       stamp_campaign=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("campaign_id",""))' "$SERVED/ownership_stamp.json" 2>/dev/null || echo "")
-      [ "$stamp_campaign" = "$campaign_env" ] || { echo "REFUSED: cron stamp campaign id $stamp_campaign != $campaign_env — no send, no write"; exit 2; }
+      # canon-fix M-3 (r2): LEGACY STAMP rule — an in-place upgrade carries a stamp written
+      # under the old regime. Accept `campaign_id: "aro"` EXACTLY when this served dir has NO
+      # CAMPAIGN_ID pin (the old fallback regime: "aro" was the ambient id for it too) — the
+      # same legacy rule that scopes the cron-prefix migration. CAMPAIGN_ID-bearing dirs are
+      # new-regime: NO legacy tolerance, any "aro" stamp is a foreign identity (REFUSED).
+      if [ "$stamp_campaign" = "aro" ] && [ -z "${CAMPAIGN_ID:-}" ] && [ "$campaign_env" != "aro" ]; then
+        echo "IDENTITY: legacy stamp 'aro' accepted (no CAMPAIGN_ID pin — pre-canon regime, M-3 migration)"
+      else
+        [ "$stamp_campaign" = "$campaign_env" ] || { echo "REFUSED: cron stamp campaign id $stamp_campaign != $campaign_env — no send, no write"; exit 2; }
+      fi
       # the cron job identity also rides the SERVED CRON_IDENTITY marker (written at arm time);
       # its campaign id must match STATE's (when STATE carries one).
       state_id=$(STATE_CAMPAIGN_ID)
@@ -536,7 +545,10 @@ try: print(json.load(open(sys.argv[1])).get("campaign",{}).get("name") or "")
 except Exception: print("")' "$sp" 2>/dev/null
 }
 # hermes cron helpers (F4: operate ONLY on own jobs — name prefix `aro-<campaign>-`; foreign
-# jobs are read-only facts, never listed for mutation).
+# jobs are read-only facts, never listed for mutation). M-3 (canon-fix r2): a NO-CAMPAIGN_ID
+# dir additionally recognises the old ambient-fallback name `aro-aro-return-1101` as its own
+# LEGACY one-shot (fired/expired removal + one-time MIGRATION note; see reconcile_cron_state
+# and the cron-surface stamp rule) — CAMPAIGN_ID-bearing dirs get no such tolerance.
 CRON_NAME_PREFIX="aro-${CANON_ID}-"
 cron_list_raw() { "$HERMES_BIN" cron list --json 2>/dev/null; }
 own_cron_jobs() {  # own_cron_jobs -> lines "<id> <name> <schedule>" for OWN jobs only (A8 H1, ocr r5: the $3 schedule token feeds cron_arm_confirm/reconcile_cron_state fired-one-shot classification; names never contain spaces)
@@ -834,6 +846,52 @@ reconcile_cron_state() {  # verify/arm the 11:01 return one-shot (dir 19: armed 
   local want11="$CRON_NAME_PREFIX""return-1101" found when JOB_ID
   set +e
   found=$(own_cron_jobs 2>/dev/null | awk -v w="$want11" '$2 == w { print; exit }')   # ocr r3 low: exact name-field match
+  # canon-fix M-3 (r2): LEGACY-PREFIX MIGRATION for in-place upgrades. Installs written under
+  # the old regime resolved the canonical id through the AMBIENT FALLBACK "aro": this no-pin
+  # dir's own one-shots were created as `aro-aro-return-1101` — outside the new
+  # `aro-${CANON_ID}-` filter, so reconcile would never list them for mutation and a FIRED
+  # legacy one-shot would keep waking forever. Recognise a legacy one-shot as THIS campaign's
+  # own ONLY when ALL of: (a) the served dir has NO CAMPAIGN_ID pin (the old fallback regime;
+  # CAMPAIGN_ID-bearing dirs are new-regime and get NO legacy tolerance), (b) the job's
+  # campaign-id token is "aro" — the old fallback that applied to this dir too (an
+  # `aro-alpha-*` job belongs to the alpha campaign: FOREIGN, never touched), (c) the exact
+  # `-return-1101` one-shot shape (anchored regex — no superstring names). Recognised jobs
+  # feed the NORMAL fired/expired classifier below (no silent foreign deletion: a FUTURE
+  # legacy one-shot stands untouched), and the recognised names are logged once per served
+  # dir as a MIGRATION note (marker file, fail-soft).
+  LEGACY_TOKEN=""
+  if [ -z "${CAMPAIGN_ID:-}" ]; then
+    LEGACY_TOKEN=$(cron_list_raw 2>/dev/null | python3 -c '
+import sys, json, re
+try: d = json.load(sys.stdin)
+except Exception: raise SystemExit(0)
+jobs = d.get("result", {}).get("jobs") if isinstance(d.get("result"), dict) else d.get("jobs")
+if jobs is None: raise SystemExit(0)
+out = []
+for j in jobs:
+    m = re.match(r"^aro-(aro)-return-1101$", j.get("name") or "")
+    if m and m.group(1):
+        out.append("%s %s" % (j.get("id", ""), j.get("name", "")))
+print("\n".join(out))' 2>/dev/null)
+    if [ -n "$LEGACY_TOKEN" ]; then
+      local lg_id lg_name MIG_FLAG="commit"
+      [ -f "$SERVED/.cron_legacy_migration_noted" ] && MIG_FLAG="noted"
+      printf '%s\n' "$LEGACY_TOKEN" | while IFS=' ' read -r lg_id lg_name; do
+        [ -n "$lg_id" ] || continue
+        echo "CRON: MIGRATION: legacy-prefix one-shot recognised as this campaign's own (old ambient regime): $lg_name (id $lg_id)"
+      done
+      if [ "$MIG_FLAG" = "commit" ]; then
+        printf '{"legacy_prefix": "aro-aro-", "canonical_id": "%s", "recognised": [%s], "noted_at": "%s"}\n' \
+          "$CANON_ID" \
+          "$(printf '%s\n' "$LEGACY_TOKEN" | sed 's/^[^ ]* /"/;s/$/"/' | paste -sd, -)" \
+          "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$SERVED/.cron_legacy_migration_noted" 2>/dev/null || true
+      fi
+      lg_id=$(printf '%s\n' "$LEGACY_TOKEN" | head -1 | awk '{print $1}')
+      if [ -n "$lg_id" ] && [ -z "$found" ]; then
+        found=$(printf '%s\n' "$LEGACY_TOKEN" | head -1)   # feed the FIRED/EXPIRED classifier below (it owns removal+re-arm)
+      fi
+    fi
+  fi
   # M8 (ocr r4, directive 19): a FIRED/EXPIRED one-shot (its whole-ISO schedule is already in
   # the past) counts as ABSENT — hermes retains completed one-shots in cron list, so exact-name
   # presence alone armed the operator return ONCE ever, never again. Remove the stale job and
