@@ -135,8 +135,37 @@ if ! kill -0 "$LRPID" 2>/dev/null; then
   echo "REFUSED: pinned-profile runtime pid $LRPID is dead"; exit 3
 fi
 [ "$LRID" = "$ORCA_RUNTIME_ID" ] || { echo "REFUSED: pinned runtime $ORCA_RUNTIME_ID != live $LRID"; exit 3; }
-SHOW=$(ORCA_USER_DATA_PATH="$ORCA_USER_DATA_PATH" "$ORCA_CLI_PATH" agent show "$CAMPAIGN_CHAT_ID" --json 2>/dev/null | python3 -c 'import sys,json; d=json.load(sys.stdin); meta=d.get("_meta") or d.get("result",{}).get("_meta") or {}; print(meta.get("runtimeId",""))') || SHOW=""
-[ "$SHOW" = "$ORCA_RUNTIME_ID" ] || { echo "REFUSED: chat $CAMPAIGN_CHAT_ID runtimeId ($SHOW) != pinned $ORCA_RUNTIME_ID"; exit 3; }
+# A9 investigation (morning live refusal, repro: aro_evidence/t1/runtimeid-invest/): the REAL
+# `orca agent show` answers a provider-id addressing error with rc=1 and an ok:false ERROR
+# envelope that STILL carries _meta.runtimeId (the pinned runtime answered). Under pipefail the
+# CLI rc poisoned the pipeline and the old `|| SHOW=""` fallback DISCARDED the successfully
+# parsed runtimeId — the verdict degenerated to the vacuous "runtimeId () != pinned …".
+# Two-stage capture (mirror s2_idle): the CLI rc no longer discards the parse; the ENVELOPE ok
+# flag classifies. Gate NOT weakened: ok:false = the chat-level confirmation is ABSENT =
+# REFUSED 3 with the REAL reason; unreadable = REFUSED 3; ok/legacy shape = binding must match
+# the pin, else REFUSED 3 (unchanged).
+SHOW_RC=0
+SHOW_RAW=$( ( exec 42>&-; ORCA_USER_DATA_PATH="$ORCA_USER_DATA_PATH" "$ORCA_CLI_PATH" agent show "$CAMPAIGN_CHAT_ID" --json 2>/dev/null ) ) || SHOW_RC=$?
+SHOW=$(printf '%s' "$SHOW_RAW" | python3 -c '
+import sys, json
+try: d = json.load(sys.stdin)
+except Exception: raise SystemExit(2)   # unreadable = unconfirmed (fail-closed)
+meta = d.get("_meta") or (d.get("result") or {}).get("_meta") or {}
+rid = meta.get("runtimeId", "")
+if d.get("ok") is False:
+    err = d.get("error") or {}
+    print("ok-false:" + str(err.get("code", "")) + ": " + str(err.get("message", ""))[:200] + "|" + rid)
+else:
+    print(rid)
+') || SHOW=""
+case "$SHOW" in
+  ok-false:*)
+    echo "REFUSED: chat $CAMPAIGN_CHAT_ID identity UNCONFIRMED (orca agent show ok:false — ${SHOW#ok-false:})"; exit 3;;
+  "")
+    echo "REFUSED: chat $CAMPAIGN_CHAT_ID identity UNREADABLE (orca agent show gave no parsable runtimeId)"; exit 3;;
+  *)
+    [ "$SHOW" = "$ORCA_RUNTIME_ID" ] || { echo "REFUSED: chat $CAMPAIGN_CHAT_ID runtimeId ($SHOW) != pinned $ORCA_RUNTIME_ID"; exit 3; } ;;
+esac
 
 # --- durable helpers (READ-ONLY state db; sessions resolve by BOUND sqlite3 .param lookup, charset-guarded first) ---
 # RESOLUTION_PIN: lookups key on sessions.chat_id — CAMPAIGN_CHAT_ID on gateway-routed chats; ACP-bridged chats use the gateway's OWN local-… id (HERMES_CHAT_ID).
@@ -518,7 +547,10 @@ cron_arm_confirm() {  # cron_arm_confirm <expected-name> -> 0 iff a cron list pa
   local want="$1" found
   found=$(own_cron_jobs | awk -v w="$want" '$2 == w { print; exit }')
   [ -n "$found" ] || return 1
-  printf '%s\n' "$found" | awk '{print $3}' | python3 -c '
+  # A9 M (ocr r6): strip only id+name — a whole-ISO schedule renders space-separated and the
+  # old `awk '{print $3}'` truncated it to the bare date (midnight), misclassifying a
+  # still-future one-shot as fired. The python side handles the ' ' -> 'T' fold (A8 H1).
+  printf '%s\n' "$found" | awk '{ $1=""; $2=""; sub(/^ */, ""); print }' | python3 -c '
 import sys, datetime
 try:
     sched = sys.stdin.read().strip()
@@ -603,11 +635,11 @@ cmd_reconcile() {
   # seam for harness use only, i.e. when NO positional word is given).
   local surface="session" raw decision="active" action=""
   case "${1:-}" in session|cron|detached) surface="$1";; *) surface="${RECONCILE_SURFACE:-session}";; esac
-  local instr="${2:-}"; local secs_arg="${3:-30m}"   # called as cmd_reconcile <surface> <instr> [interval]
-  # M2 (ocr r4): distinguish EXPLICIT from DEFAULTED interval args — the decision table
-  # compares the required interval whenever the caller passed an explicit arg (any value,
-  # including 30m); a defaulted arg must not reclassify (and must not rewrite the durable
-  # interval in a prompt-only replace).
+  local instr="${2:-}"; local secs_arg="${3:-}"   # called as cmd_reconcile <surface> <instr> [interval]; EMPTY = defaulted (A9 H1, ocr r6 — the dispatch no longer masks it with 30m)
+  # M2 (ocr r4) + A9 H1 (ocr r6): distinguish EXPLICIT from DEFAULTED interval args — the
+  # decision table compares the required interval ONLY when the caller passed an explicit
+  # arg (any value, including 30m); a defaulted arg must not reclassify (and must not
+  # rewrite the durable interval in a prompt-only replace).
   INSTR_SECS_REQ=""
   if [ -n "${3:-}" ]; then
     INSTR_SECS_REQ=$(parse_interval_secs "$3")
@@ -671,6 +703,12 @@ cmd_reconcile() {
   # SECS/WIRE_PROMPT for the restore sends ride the `set` parser defaults (30m);
   # reconcile's decision table keys the instruction-match on the reconcile arg.
   SECS=$(parse_interval_secs "$secs_arg") || SECS="BAD"
+  if [ "$SECS" = "BAD" ]; then
+    # A9 H1 (ocr r6): an ABSENT caller interval is legitimate (defaulted tick) — the wire
+    # prompt text still needs a token, so the contract default applies HERE ONLY
+    # (classification INSTR_SECS_REQ and the restore INTERVAL never see this value).
+    [ -n "$secs_arg" ] || SECS=$(parse_interval_secs "30m") || SECS="BAD"
+  fi
   [ "$SECS" != "BAD" ] || { echo "REFUSED: unusable reconcile interval '$secs_arg'"; exit 3; }
   WIRE_PROMPT="Run the ACD watch-shift: read $instr and follow it exactly (ESTOP check, STATE read first, watcher arm/check, auto-stop)"
   # H3 (ocr r1): a FATAL branch of loop_decision writes to STDERR and exits 2 — stdout is EMPTY
@@ -788,7 +826,10 @@ reconcile_cron_state() {  # verify/arm the 11:01 return one-shot (dir 19: armed 
   # re-arm the next applicable workday (removal verified; a removal fault falls through to the
   # arm attempt — cron create on the same name fails loudly there).
   if [ -n "$found" ]; then
-    IS_PAST=$(printf '%s\n' "$found" | awk '{print $3}' | python3 -c '
+    # A9 M (ocr r6): full schedule token (strip only id+name) — a space-separated ISO schedule
+    # truncated to its bare date classified midnight <= now = "past" and DELETED a still-valid
+    # armed operator return; destructive, so the fired check must see the whole token.
+    IS_PAST=$(printf '%s\n' "$found" | awk '{ $1=""; $2=""; sub(/^ */, ""); print }' | python3 -c '
 import sys, datetime
 raw = sys.stdin.read().strip()
 try: sched = raw if "T" in raw else raw.replace(" ", "T")
@@ -911,9 +952,14 @@ case "$CMD" in
     # RECONCILE_SURFACE env overrides; a literal surface word as arg 3 selects the surface,
     # otherwise arg 3 IS the instruction (session surface implied).
     RARG="${3:-}"
-    case "$RARG" in session|cron|detached) RECONCILE_SURFACE="$RARG"; RINSTR="${4:-}"; RINTERVAL="${5:-30m}";;   # ocr r2 low: the CLI word WINS over a stale ambient env
-      *) RECONCILE_SURFACE="${RECONCILE_SURFACE:-session}"; RINSTR="$RARG"; RINTERVAL="${4:-30m}";;
+    case "$RARG" in session|cron|detached) RECONCILE_SURFACE="$RARG"; RINSTR="${4:-}"; RINTERVAL="${5:-}";;   # ocr r2 low: the CLI word WINS over a stale ambient env
+      *) RECONCILE_SURFACE="${RECONCILE_SURFACE:-session}"; RINSTR="$RARG"; RINTERVAL="${4:-}";;
     esac
+    # A9 H1 (ocr r6): NO 30m default here — a defaulted tick reconcile must arrive at
+    # cmd_reconcile with an EMPTY interval arg, or the explicit-vs-defaulted distinction
+    # (M2, ocr r4) is defeated: the defaulted 30m masqueraded as a REQUIRED interval and
+    # every defaulted tick rewrote a non-30m operator interval. The contract-default token
+    # lives INSIDE cmd_reconcile and only feeds the wire prompt text.
     cmd_reconcile "$RECONCILE_SURFACE" "$RINSTR" "$RINTERVAL"
     # cmd_reconcile returns 0 with ARO_RESTORE_ACTION set when a restore send is due; a
     # restore rides THIS invocation's bounded send+confirm path below — the same machinery,
@@ -936,8 +982,10 @@ case "$CMD" in
       esac
     else
       # no durable interval captured (malformed/absent read): a replace carries the caller
-      # arg only when explicitly provided; never the silent 30m default.
-      [ "${RESTORE_REPLACE_CONFIG:-0}" = "1" ] && [ -z "${INSTR_SECS_REQ:-}" ] && INTERVAL="$(printf '%ss' "$SECS")"
+      # arg only when explicitly provided; never the silent 30m default. (A9, ocr r6: the
+      # token comes from RINTERVAL — SECS was emptied above, so the old "$(printf '%ss' "$SECS")"
+      # built 's', a guaranteed parse failure, once the defaulted-arg distinction went live.)
+      [ "${RESTORE_REPLACE_CONFIG:-0}" = "1" ] && [ -z "${INSTR_SECS_REQ:-}" ] && INTERVAL="$RINTERVAL"
     fi
     # M2 (ocr r3): a /loop <interval> restore send is due — enforce the SAME
     # MIN_INTERVAL_SECS bound plain `set` enforces (the gateway silently RAISES sub-minimum
@@ -1303,7 +1351,12 @@ case "$CMD" in
            # cleared event gets a fresh exactly-once budget (re-armable once PER cleared event).
            [ "$ROW_ST" = "cleared" ] && rm -f "$SERVED/.cleared_rearm_used"
            echo "VERDICT: restored"; exit 0; }
-    echo "FATAL: reconcile restore not confirmed within budget ($POLL_N x ${POLL_SECS}s)"; patch_ledger "no-confirmation"; echo "VERDICT: no-confirmation"; exit 1;;
+    echo "FATAL: reconcile restore not confirmed within budget ($POLL_N x ${POLL_SECS}s)"; patch_ledger "no-confirmation"
+    # A9 H2 (ocr r6): the M7 contract (creation site) releases the per-event budget on EVERY
+    # unconfirmed verdict — send-timeout/send-failed already release theirs; a burnt confirm
+    # budget must too, or the next reconcile REFUSEs and the campaign stays disarmed.
+    [ "${ROW_ST:-}" = "cleared" ] && rm -f "$SERVED/.cleared_rearm_used" 2>/dev/null
+    echo "VERDICT: no-confirmation"; exit 1;;
   status)
     # R3 (r5): the first post-send read can be STALE (gateway lag) — settle vs the pre-send baseline (max 3 rounds) until the tail DIFFERS or is unchanged.
     SETTLE_N=$(( POLL_N < 3 ? POLL_N : 3 )); SETTLE=$(read_tail)

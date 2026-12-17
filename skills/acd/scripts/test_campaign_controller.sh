@@ -92,6 +92,14 @@ case "$*" in
     # A12 FK_SHOW_NOJOURNAL=1: legacy _meta-in-result shape but WITHOUT the journal key
     # (journal fallback fires; per-place runtimeId pin still enforced).
     if [ -n "${FK_SHOW_FAIL:-}" ]; then echo "probe failure: simulated orca outage" >&2; exit 1; fi
+    # A9 FK_SHOW_OKFALSE=1: the REAL error envelope captured live (evidence runtimeid-invest/):
+    # the CLI exits 1 with an ok:false envelope that STILL carries _meta.runtimeId — the
+    # identity probe must REFUSE with the REAL reason (never the vacuous "runtimeId () !="
+    # the old pipefail/fallback bug printed) and never pass an unconfirmed identity.
+    if [ -n "${FK_SHOW_OKFALSE:-}" ]; then
+      printf '{"id": "5a66c278-7c7f-441f-b220-f4d35e868349", "ok": false, "error": {"code": "agent_provider_id", "message": "local-0f79553c is the agent OWN conversation id, not its Orca session ID. Address it as orca_session_id:185a0c5a-d3da-46f2-8f76-91210c372b87."}, "_meta": {"runtimeId": "%s"}}\n' "${FK_SHOW_RUNTIME:-rid-test}"
+      exit 1
+    fi
     # FK_SHOW_NORID=1: the place carries NO runtimeId key at all (legacy shape, B6/OCR fix 4
     # missing case = hold there); FK_SHOW_PLACERID overrides the place's runtimeId value.
     if [ -n "${FK_SHOW_REALSHAPE:-}" ]; then
@@ -307,6 +315,7 @@ run_cc() {  # run_cc <served> <args...> -> sets globals RC (exit code) and OUT (
     FK_SHOW_STATE=\"\${FK_SHOW_STATE:-}\" FK_SHOW_UNSETTLED=\"\${FK_SHOW_UNSETTLED:-}\" FK_SHOW_TURNLAST=\"\${FK_SHOW_TURNLAST:-}\" \
     FK_SHOW_PLACERID=\"\${FK_SHOW_PLACERID:-}\" FK_SHOW_NORID=\"\${FK_SHOW_NORID:-}\" \
     FK_SHOW_REALSHAPE=\"\${FK_SHOW_REALSHAPE:-}\" FK_SHOW_NOJOURNAL=\"\${FK_SHOW_NOJOURNAL:-}\" \
+    FK_SHOW_OKFALSE=\"\${FK_SHOW_OKFALSE:-}\" \
     FK_SHOW_FAIL=\"\${FK_SHOW_FAIL:-}\" INSTALL_ATTEMPTS=\"\${INSTALL_ATTEMPTS:-}\" \
     INSTALL_BUDGET_SECS=\"\${INSTALL_BUDGET_SECS:-}\" INSTALL_POLL_SECS=\"\${INSTALL_POLL_SECS:-}\" PATH=\"\$PATH\" \
     \"\$CC\" \"\$served\" $* " 2>&1)
@@ -3019,9 +3028,11 @@ recon_env() {  # reconcile session-surface env (identity chain must hold for its
 # fixture N+1 (e.g. fixture 7 inherited FK_WIRE_STATUS=active from fixture 3, exercising the
 # wholesale-write branch instead of the plain write shape; FK_DB residue pointed new send cells
 # at PRIOR fixtures' state.db). recon_reset is called at the top of every matrix cell.
+# A9 M (ocr r6): the five cells that skipped it ((2)/(6)/(16)/(26)/(29)) now call it —
+# the invariant is TRUE again; require it for every new cell.
 recon_reset() {
   FK_NODE_LOG=""; FK_READ_TEXT=""; FK_FIRST_TEXT=""; FK_MUTATE_DB=""; FK_DB=""; FK_WIRE_STATUS=""
-  FK_NODE_MUTATE=""; SET_CONFIRM_POLL_N=""; SET_CONFIRM_POLL_SECS=""; INSTALL_TEST_MODE=""; FK_EXIT1_NOTOKEN=""   # A8 H3 (ocr r5): reset the forwarded knob too (M1: residue never leaks between cells)
+  FK_NODE_MUTATE=""; SET_CONFIRM_POLL_N=""; SET_CONFIRM_POLL_SECS=""; INSTALL_TEST_MODE=""; FK_EXIT1_NOTOKEN=""; FK_SHOW_OKFALSE=""   # A9: reset the envelope-replay knob too
 }
 recon_reset
 FK_SHOW_UNSETTLED=""; FK_SHOW_TURNLAST=""; FK_SHOW_PLACERID=""; FK_SHOW_NORID=""; FK_SHOW_REALSHAPE=""
@@ -3048,6 +3059,7 @@ assert_contains "aro_recon_verdict" "VERDICT: reconciled" "$OUT"
 # prompt (never re-pinned), reconcile with the matching instruction classifies
 # wrong-instruction-or-interval, and the replace send carries the CALLER interval (1m = 60s;
 # RESTORE_REPLACE_CONFIG=1) — the fake node writes interval_seconds 60 (WSECS).
+recon_reset   # A9 M (ocr r6): M1 invariant — every matrix cell resets
 INSTR=$(instr_for reconwrong)
 new_fixture "$(printf '%s' "$LOOP_ACTIVE_1800" | sed 's/INSTR_PLACEHOLDER/INSTRRECON/')" ""
 seed_state_lifecycle executing
@@ -3112,6 +3124,7 @@ assert "aro_recon_disagree_no_send" 1 "$(send_logged "$LOG")"
 # origin) -> REFUSE class, exit 3, no send. The served pause_origin.json carrier is seeded
 # (loop_decision reads the served file — M1), STATE says planning: fail-closed refusal.
 # ocr r2 low: seed_state_lifecycle planning directly (hash-pin failure guards + no BSD sed flip).
+recon_reset   # A9 M (ocr r6): M1 invariant — every matrix cell resets
 INSTR=$(instr_for reconunk)
 new_fixture "" ""
 seed_state_lifecycle planning
@@ -3296,6 +3309,7 @@ assert_contains "aro_recon_detached_nosnapshot_line" "no invoker_identity.json s
 # The single-flight lock serializes: one invocation performs the send+restore; the OTHER gets the
 # lock-held refusal (exit 2, FATAL lock line) OR, if it acquired after the first released, the
 # no-op ALREADY class. EITHER WAY: exactly ONE send, exactly one active row.
+recon_reset   # A9 M (ocr r6): M1 invariant — every matrix cell resets
 INSTR=$(instr_for reconrace)
 new_fixture "" ""
 seed_state_lifecycle executing
@@ -3397,7 +3411,7 @@ assert "aro_recon_manual_hold_no_send" 1 "$(send_logged "$LOG")"
 assert "aro_recon_manual_hold_ledger_absent" 1 "$([ -e "$S/send_ledger.jsonl" ] && echo 0 || echo 1)" "a HOLD must never append a ledger record"
 assert "aro_recon_manual_hold_still_paused" "paused" "$(sqlite3 "$FXSTATE" "SELECT json_extract(value,'\$.status') FROM state_meta WHERE key='loop:local-abc';")"
 
-# (20) reconcile cron: INSTALL_TEST_MODE writes the served marker, no live hermes call
+# (20) test-mode reconcile (session surface) records the served cron marker — no live hermes call
 recon_reset
 INSTR=$(instr_for recontestcron)
 new_fixture "" ""
@@ -3515,6 +3529,7 @@ assert "aro_recon_min_interval_no_send" 1 "$(send_logged "$LOG")"
 # row to active at its FIRST baseline read (fake-orca FK_MUTATE_DB, no FK_NODE_MUTATE), so by
 # the time the controller revalidates (paused -> active) the restore is already effective:
 # send withheld, ledger 'skipped-concurrent', VERDICT: reconciled.
+recon_reset   # A9 M (ocr r6): M1 invariant — every matrix cell resets
 INSTR=$(instr_for reconconc)
 new_fixture "" ""
 seed_state_lifecycle executing
@@ -3589,6 +3604,7 @@ assert "aro_recon_send_failed_ledger" 0 $? "last ledger verdict must be send-fai
 # Drive a LONG confirm poll (stop with FK knobs that never confirm); the controller runs via
 # exec so $! IS the controller pid; SIGINT it once the send has landed (LOG has the send line),
 # while it sits in the never-confirming poll.
+recon_reset   # A9 M (ocr r6): M1 invariant — every matrix cell resets
 INSTR=$(instr_for reconint)
 new_fixture "$(printf '%s' "$LOOP_ACTIVE_60" | sed 's/INSTR_PLACEHOLDER/INSTRRECONINT/')" ""
 seed_state_lifecycle executing
@@ -3689,6 +3705,74 @@ assert "aro_pause_kept_rc" 0 "$RC_K" "$OUTK"
 assert_contains "aro_pause_kept_line" "PAUSE-ORIGIN: kept" "$OUTK"
 PA2=$(python3 -c 'import json;print(json.load(open("'"$S"'/pause_origin.json")).get("actor",""))' 2>/dev/null)
 assert "aro_pause_kept_marker_untouched" "manual" "$PA2"
+
+# (32) A9 H1 (ocr r6): DEFAULTED tick reconcile (no interval arg) — an active row whose
+# durable interval differs from the contract default (1800 vs 30m) must classify NO-OP and
+# never rewrite configuration. Regression for the dispatch-side 30m default that masqueraded
+# as a REQUIRED interval (the explicit-arg replace class is cell 24's).
+recon_reset
+INSTR=$(instr_for recontickdefault)
+new_fixture "" ""
+seed_state_lifecycle executing
+sqlite3 "$FXSTATE" "INSERT INTO state_meta VALUES('loop:local-abc', json('{\"prompt\": \"p\", \"status\": \"active\", \"mode\": \"interval\", \"interval_seconds\": 1800.0, \"ticks_fired\": 0, \"max_ticks\": 0}'));"
+WPT="Run the ACD watch-shift: read $INSTR and follow it exactly (ESTOP check, STATE read first, watcher arm/check, auto-stop)"
+WPTESC="${WPT//\'/\'\'}"
+sqlite3 "$FXSTATE" "UPDATE state_meta SET value = json_set(value, '\$.prompt', json_quote('$WPTESC')) WHERE key='loop:local-abc';"
+LOG="$ROOT/aro-recon32"; rm -f "$LOG"
+recon_env FK_NODE_LOG="$LOG" "$CC" "$S" reconcile session "$INSTR" > "$ROOT/aro-recon32.out" 2>&1; RC=$?
+assert "aro_recon_tick_default_noop_rc" 0 "$RC" "$(cat "$ROOT/aro-recon32.out")"
+assert_contains "aro_recon_tick_default_noop_line" "no-op: own loop active and correct" "$(cat "$ROOT/aro-recon32.out")"
+assert "aro_recon_tick_default_no_send" 1 "$(send_logged "$LOG")"
+ITICK=$(sqlite3 "$FXSTATE" "SELECT json_extract(value,'\$.interval_seconds') FROM state_meta WHERE key='loop:local-abc';")
+assert "aro_recon_tick_default_interval_kept" "1800.0" "$ITICK"
+
+# (33) A9 H2 (ocr r6): cleared re-arm that ends NO-CONFIRMATION (burnt confirm budget) must
+# RELEASE the exactly-once carrier (M7 contract: released on EVERY unconfirmed verdict) —
+# the next reconcile re-arms instead of REFUSE-forever (permanent-disarm regression).
+recon_reset
+INSTR=$(instr_for reconclrnc)
+new_fixture "" ""
+seed_state_lifecycle executing
+sqlite3 "$FXSTATE" "INSERT INTO state_meta VALUES('loop:local-abc', json('{\"prompt\": \"p\", \"status\": \"cleared\", \"mode\": \"interval\", \"interval_seconds\": 60.0}'));"
+LOG="$ROOT/aro-recon33"; rm -f "$LOG"
+# attempt 1: the send lands (node logs it) but NOTHING confirms — no FK wire write, so the
+# durable row stays 'cleared' and check_loop_row never passes; carrier must be released.
+FK_NODE_LOG="$LOG" SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 \
+  recon_env "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/aro-recon33a.out" 2>&1; RC=$?
+assert "aro_recon_carrier_nc_rc" 1 "$RC" "$(cat "$ROOT/aro-recon33a.out")"
+assert_contains "aro_recon_carrier_nc_verdict" "VERDICT: no-confirmation" "$(cat "$ROOT/aro-recon33a.out")"
+assert "aro_recon_carrier_released_after_nc" "released" "$([ -e "$S/.cleared_rearm_used" ] && echo exists || echo released)" "no-confirmation must RELEASE .cleared_rearm_used (M7)"
+python3 - "$S/send_ledger.jsonl" <<'PY'
+import json, sys, os
+try:
+    rec = json.loads(open(sys.argv[1]).read().splitlines()[-1])
+    os._exit(0 if rec.get("verdict") == "no-confirmation" else 1)
+except Exception:
+    os._exit(1)
+PY
+assert "aro_recon_carrier_nc_ledger" 0 $? "last ledger verdict must be no-confirmation"
+# attempt 2: the fault clears — the SAME cleared event re-arms (self-healing, no REFUSE).
+FK_NODE_LOG="$LOG" FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+  FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+  SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 recon_env "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/aro-recon33b.out" 2>&1; RC=$?
+assert "aro_recon_carrier_rearm_rc" 0 "$RC" "$(cat "$ROOT/aro-recon33b.out")"
+assert_contains "aro_recon_carrier_rearm_verdict" "VERDICT: restored" "$(cat "$ROOT/aro-recon33b.out")"
+
+# (34) A9 investigation regression: the REAL ok:false error envelope (captured live from the
+# pinned runtime, evidence runtimeid-invest/) — the CLI exits 1 AND the envelope still stamps
+# _meta.runtimeId = pin. The probe must REFUSE exit 3 with the REAL reason (provider-id
+# error quoted), never pass an unconfirmed identity (gate NOT weakened — the replayed rid
+# EQUALS the pin and the refusal fires anyway), and never print the old vacuous
+# "runtimeId () != pinned" form the pipefail/fallback bug produced.
+recon_reset
+INSTR=$(instr_for recokenv)
+new_fixture "" ""
+seed_state_lifecycle executing
+FK_SHOW_OKFALSE=1 recon_env "$CC" "$S" reconcile session "$INSTR" > "$ROOT/aro-recon34.out" 2>&1; RC=$?
+assert "aro_show_okfalse_rc" 3 "$RC" "$(cat "$ROOT/aro-recon34.out")"
+assert_contains "aro_show_okfalse_real_reason" "ok:false" "$(cat "$ROOT/aro-recon34.out")"
+assert_contains "aro_show_okfalse_provider_code" "agent_provider_id" "$(cat "$ROOT/aro-recon34.out")"
+assert "aro_show_okfalse_not_vacuous" 0 "$(grep -c 'runtimeId () !=' "$ROOT/aro-recon34.out")" "the vacuous empty-runtimeId verdict must never reappear (count 0 = absent)"
 
 echo
 echo "SUMMARY: PASS=$PASS FAIL=$FAIL SKIP=$SKIP"
