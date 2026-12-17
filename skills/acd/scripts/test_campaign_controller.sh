@@ -4179,6 +4179,128 @@ assert "aro_t3_waiter_maxbudget_accept_rc" 0 "$T3RC" "$(cat "$ROOT/aro-t3-ovfbud
 assert_contains "aro_t3_waiter_maxbudget_accept_line" "RECEIPT-FOUND $A1 installed" "$(cat "$ROOT/aro-t3-ovfbudget3.out")"
 rm -f "$S3/install_receipt.json"   # keep the late-suite served-dir state as cells left it
 
+# --- (8) delta r3 MED regression: lockopen:*/lockflock:* explicit-FATAL classification ---
+# The aid-lock critical section emits `lockopen:<errno>` (os.open fault) and
+# `lockflock:<errno>` (flock fault OUTSIDE the EWOULDBLOCK/EAGAIN contention tuple);
+# the case arm maps BOTH to the explicit "intent attempt-id lock fault" FATAL (rc 2,
+# fail-closed). Only REAL contention may take the "held" branch. Until this section the
+# harness exercised ONLY that contention leg (cell 6a), so collapsing the errno tuple
+# back into a bare `except OSError -> held` would silently reintroduce the misdiagnosis
+# (a healthy scheduler on a filesystem without real flock would refuse as "held").
+# Fixture knobs (FK_* pattern): per-run PATH shims named `python3` that behave like the
+# real interpreter EXCEPT on the aid-lock invocation (its command env is the ONLY one
+# carrying AID_LOCK+INTENT_IN), where the heredoc body is re-executed with os.open
+# (AIDLOCK_FAIL_OPEN=1 -> EACCES) or fcntl.flock (AIDLOCK_FAIL_FLOCK=1 -> ENOLCK)
+# patched to raise — so the REAL errno classifiers run, never a bypass. A knob-free
+# control run proves the patching is knob-gated and the surviving attempt_id is still
+# reused end-to-end.
+t3_reset_knobs
+AID_LOCK="$ROOT/aro-t3-bind/served/.lig-intent-aid.lock"
+BEFORE_AID=$(python3 -c 'import json,sys;print(str(json.load(open(sys.argv[1])).get("attempt_id","")))' "$ROOT/aro-t3-bind/served/install_intent.json" 2>/dev/null)
+[ -n "$BEFORE_AID" ] || BEFORE_AID="__MISSING__"   # never compare empty==empty (MED-4 discipline)
+# fail LOUD on a broken precondition (MED-3 shape): (8) rides the (5)/(6) served dir, whose
+# intent carries a SURVIVING attempt_id — without it the untouched/control asserts below
+# could compare sentinels, not contract state.
+assert "aro_t3_aidlock_precondition_surviving_aid" "ok" \
+  "$(python3 -c 'import re,sys;print("ok" if re.match(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",sys.argv[1]) else "bad")' "$BEFORE_AID")" \
+  "(8) needs the (5)/(6) surviving attempt_id on the fixture intent"
+AIDLOCK_SCHED_SH="$HERE/install_scheduler.sh"; export AIDLOCK_SCHED_SH
+AIDLOCK_REAL_PYTHON="$(command -v python3)"; export AIDLOCK_REAL_PYTHON
+# fixture preconditions, fail LOUD: the real interpreter must resolve (the shims exec it
+# for every non-aid-lock python call), and the injection anchor must be UNIQUE in the
+# scheduler (a second occurrence would patch the wrong heredoc).
+assert "aro_t3_aidlock_fixture_real_python_resolves" "1" "$(python3 -c 'import os,sys;p=os.environ.get("AIDLOCK_REAL_PYTHON","");print(1 if p and os.path.isfile(p) else 0)' 2>/dev/null)"
+assert "aro_t3_aidlock_fixture_anchor_unique" "1" "$(grep -cF 'import errno, fcntl, json, os, uuid' "$AIDLOCK_SCHED_SH")"
+mkdir -p "$ROOT/bin-aidlockopen" "$ROOT/bin-aidlockflock"
+{ printf '#!%s\n' "$AIDLOCK_REAL_PYTHON"; cat <<'PY'
+import os, sys
+REAL = os.environ.get("AIDLOCK_REAL_PYTHON", "")
+if not REAL or not os.path.isfile(REAL):
+    sys.stderr.write("AIDLOCK fixture: real python not resolvable\n"); sys.exit(97)
+if not (os.environ.get("AID_LOCK") and os.environ.get("INTENT_IN")):
+    os.execv(REAL, [REAL] + sys.argv[1:])   # any other python call: pure passthrough
+SCHED = os.environ.get("AIDLOCK_SCHED_SH", "")
+try:
+    src = open(SCHED).read()
+except OSError:
+    sys.stderr.write("AIDLOCK fixture: cannot read scheduler script\n"); sys.exit(97)
+anchor = "import errno, fcntl, json, os, uuid\n"
+if src.count(anchor) != 1:
+    sys.stderr.write("AIDLOCK fixture: anchor missing/not unique in install_scheduler.sh\n"); sys.exit(99)
+start = src.index(anchor) + len(anchor)
+end = src.index("\nPY\n", start)
+inject = """\
+import errno as _errno, os as _os
+_real_open = _os.open
+def _patched_open(*a, **k):
+    if _os.environ.get('AIDLOCK_FAIL_OPEN') == '1':
+        raise OSError(_errno.EACCES, 'Permission denied')
+    return _real_open(*a, **k)
+_os.open = _patched_open
+"""
+prog = anchor + inject + src[start:end]   # patch BEFORE the body: the real classifiers run
+exec(compile(prog, SCHED, "exec"), {"__name__": "__main__"})
+PY
+} > "$ROOT/bin-aidlockopen/python3"
+{ printf '#!%s\n' "$AIDLOCK_REAL_PYTHON"; cat <<'PY'
+import os, sys
+REAL = os.environ.get("AIDLOCK_REAL_PYTHON", "")
+if not REAL or not os.path.isfile(REAL):
+    sys.stderr.write("AIDLOCK fixture: real python not resolvable\n"); sys.exit(97)
+if not (os.environ.get("AID_LOCK") and os.environ.get("INTENT_IN")):
+    os.execv(REAL, [REAL] + sys.argv[1:])   # any other python call: pure passthrough
+SCHED = os.environ.get("AIDLOCK_SCHED_SH", "")
+try:
+    src = open(SCHED).read()
+except OSError:
+    sys.stderr.write("AIDLOCK fixture: cannot read scheduler script\n"); sys.exit(97)
+anchor = "import errno, fcntl, json, os, uuid\n"
+if src.count(anchor) != 1:
+    sys.stderr.write("AIDLOCK fixture: anchor missing/not unique in install_scheduler.sh\n"); sys.exit(99)
+start = src.index(anchor) + len(anchor)
+end = src.index("\nPY\n", start)
+inject = """\
+import errno as _errno, fcntl as _fcntl, os as _os
+_real_flock = _fcntl.flock
+def _patched_flock(*a, **k):
+    if _os.environ.get('AIDLOCK_FAIL_FLOCK') == '1':
+        raise OSError(_errno.ENOLCK, 'No locks available')
+    return _real_flock(*a, **k)
+_fcntl.flock = _patched_flock
+"""
+prog = anchor + inject + src[start:end]   # patch BEFORE the body: the real classifiers run
+exec(compile(prog, SCHED, "exec"), {"__name__": "__main__"})
+PY
+} > "$ROOT/bin-aidlockflock/python3"
+chmod +x "$ROOT/bin-aidlockopen/python3" "$ROOT/bin-aidlockflock/python3"
+EACCES_N="$(python3 -c 'import errno;print(errno.EACCES)')"
+ENOLCK_N="$(python3 -c 'import errno;print(errno.ENOLCK)')"
+# (8a) os.open fault (EACCES-class) -> lockopen: -> explicit lock-fault FATAL, rc 2
+AIDLOCK_FAIL_OPEN=1 PATH="$ROOT/bin-aidlockopen:$PATH" INSTALL_TEST_MODE=1 INSTALL_ATTEMPTS=1 INSTALL_POLL_SECS=0.2 INSTALL_BUDGET_SECS=2 \
+  "$BASH" "$HERE/install_scheduler.sh" "$ROOT/aro-t3-bind/served" > "$ROOT/aro-t3-lockopen.out" 2>&1; T3RC=$?
+assert "aro_t3_sched_lockopen_failclosed_rc" 2 "$T3RC" "$(cat "$ROOT/aro-t3-lockopen.out")"
+assert_contains "aro_t3_sched_lockopen_line" "FATAL: intent attempt-id lock fault on $AID_LOCK (errno $EACCES_N)" "$(cat "$ROOT/aro-t3-lockopen.out")"
+assert "aro_t3_sched_lockopen_not_held" "0" "$(grep -c 'another scheduler holds' "$ROOT/aro-t3-lockopen.out")"
+# (8b) flock fault OUTSIDE the contention tuple (ENOLCK-class) -> lockflock: -> explicit FATAL, rc 2
+AIDLOCK_FAIL_FLOCK=1 PATH="$ROOT/bin-aidlockflock:$PATH" INSTALL_TEST_MODE=1 INSTALL_ATTEMPTS=1 INSTALL_POLL_SECS=0.2 INSTALL_BUDGET_SECS=2 \
+  "$BASH" "$HERE/install_scheduler.sh" "$ROOT/aro-t3-bind/served" > "$ROOT/aro-t3-lockflock.out" 2>&1; T3RC=$?
+assert "aro_t3_sched_lockflock_failclosed_rc" 2 "$T3RC" "$(cat "$ROOT/aro-t3-lockflock.out")"
+assert_contains "aro_t3_sched_lockflock_line" "FATAL: intent attempt-id lock fault on $AID_LOCK (errno $ENOLCK_N)" "$(cat "$ROOT/aro-t3-lockflock.out")"
+assert "aro_t3_sched_lockflock_not_held" "0" "$(grep -c 'another scheduler holds' "$ROOT/aro-t3-lockflock.out")"
+# BOTH fault legs must leave the intent attempt_id UNTOUCHED (fail-closed BEFORE write-back).
+AFTER_FAULT_AID=$(python3 -c 'import json,sys;print(str(json.load(open(sys.argv[1])).get("attempt_id","")))' "$ROOT/aro-t3-bind/served/install_intent.json" 2>/dev/null)
+[ -n "$AFTER_FAULT_AID" ] || AFTER_FAULT_AID="__MISSING__"
+assert "aro_t3_sched_lockfaults_intent_untouched" "$BEFORE_AID" "$AFTER_FAULT_AID"
+# (8c) knob-free control (normal PATH, no AIDLOCK_FAIL_*): the normal single-flight path,
+# rc 0, the fresh receipt carries the SAME surviving attempt_id — the shims are inert
+# without their knobs and the fault legs ran against an otherwise-healthy section.
+INSTALL_TEST_MODE=1 INSTALL_ATTEMPTS=1 INSTALL_POLL_SECS=0.2 INSTALL_BUDGET_SECS=2 \
+  "$BASH" "$HERE/install_scheduler.sh" "$ROOT/aro-t3-bind/served" > "$ROOT/aro-t3-run6.out" 2>&1; RUN6RC=$?
+CONTROL_AID=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("attempt_id",""))' "$ROOT/aro-t3-bind/served/install_receipt.json" 2>/dev/null)
+[ -n "$CONTROL_AID" ] || CONTROL_AID="__MISSING__"
+assert "aro_t3_sched_aidlock_control_rc" 0 "$RUN6RC" "$(tail -n 1 "$ROOT/aro-t3-run6.out")"
+assert "aro_t3_sched_aidlock_control_reuses_surviving_id" "$BEFORE_AID" "$CONTROL_AID" "run6=$(tail -n 1 "$ROOT/aro-t3-run6.out")"
+
 echo
 echo "SUMMARY: PASS=$PASS FAIL=$FAIL SKIP=$SKIP"
 [ "$FAIL" -eq 0 ]
