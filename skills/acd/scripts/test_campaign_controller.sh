@@ -4981,6 +4981,125 @@ assert "chf_empty_rc" 0 "$RC" "$(tail -n 3 "$ROOT/chf-empty.out")"
 assert_contains "chf_empty_clean_parse" "list parse: ok" "$(cat "$ROOT/chf-empty.out")"
 assert_contains "chf_empty_testmode_arm" "test mode: arm recorded in served marker only" "$(cat "$ROOT/chf-empty.out")"
 
+# (chf-rc-a, r3c M-2a) HEALTHY-HOST RECORD PATH (r3b M coverage): with chf-list-rc.* records
+# PLANTED in the controller's CHF_RC_DIR — one STALE (touched to 2001: a dead-run leak) and
+# one FRESH (a concurrent healthy run's younger-mtime record) — a healthy verdict run must
+# parse clean, arm, sweep EXACTLY the stale leak, and publish its own $$-keyed class record
+# (content 0). A foreign-OWNED planted record (chown via root/sudo when available) must be
+# ignored by the read gate AND stand through the uid-filtered sweep.
+CHF_RCDIR="$(cd "${TMPDIR:-/tmp}" 2>/dev/null && pwd -P)"
+CHF_MYUID="$(id -u)"
+: > "$CHF_RCDIR/chf-list-rc.rcastale"; touch -t 200101010000 "$CHF_RCDIR/chf-list-rc.rcastale" 2>/dev/null || true
+: > "$CHF_RCDIR/chf-list-rc.rcafresh"; touch -t 203101010000 "$CHF_RCDIR/chf-list-rc.rcafresh" 2>/dev/null || true   # FUTURE mtime: the sweep's cutoff is THIS process's start, so only a YOUNGER record models a live concurrent run (a pre-start file is a leak by definition and must sweep)
+CHF_ROOT_OK=0
+[ "$(id -u)" = "0" ] && CHF_ROOT_OK=1
+if [ "$CHF_ROOT_OK" = "0" ] && command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then CHF_ROOT_OK=1; fi
+if [ "$CHF_ROOT_OK" = "1" ]; then
+  printf '2\n' > "$CHF_RCDIR/chf-list-rc.rcafor"   # worst-case content: the class a hostile planter would want read
+  chown nobody "$CHF_RCDIR/chf-list-rc.rcafor" 2>/dev/null || sudo -n chown nobody "$CHF_RCDIR/chf-list-rc.rcafor" 2>/dev/null || CHF_ROOT_OK=0
+fi
+recon_reset
+INSTR=$(instr_for chfrc-a)
+new_fixture "" ""
+seed_state_lifecycle executing test-chat
+pin_install_test_mode
+canon_canon_env test-chat ""
+printf '{"campaign_id": "test-chat", "created_at": "2026-12-16T00:00:00Z"}' > "$S/ownership_stamp.json"
+printf '{"campaign_id": "test-chat"}' > "$S/cron_identity.json"
+cat > "$BIN/hermes-chfrc-a" <<RC
+#!/bin/bash
+CALLS="$ROOT/chf-calls"
+printf '%s\n' "\$*" >> "\$CALLS"
+case "\$*" in
+  *"cron list --json"*)
+    echo "usage: hermes [-h] [--version] [-z PROMPT] [--provider PROVIDER] [-t TOOLSETS] [--resume SESSION] [--cli] [--dev]" >&2
+    exit 2;;
+  *"cron list"*)
+    printf '  9f9f9f9f9f9f [active]\n    Name:      someone-elses-job\n    Schedule:  0 9 * * *\n    Next run:  2026-12-21T09:00:00+01:00\n'
+    exit 0;;
+  *"cron create"*) printf '{"result": "created"}\n'; exit 0;;
+  *"cron remove"*) printf '{"result": "removed"}\n'; exit 0;;
+esac
+echo "FATAL: unexpected hermes call: \$*" >&2
+exit 2
+RC
+chmod +x "$BIN/hermes-chfrc-a"
+bash -n "$BIN/hermes-chfrc-a" || { echo "FATAL: fake hermes-chfrc-a fails to parse"; exit 2; }
+printf "CAMPAIGN_HERMES_BIN='%s'\n" "$BIN/hermes-chfrc-a" >> "$S/campaign-chat.env"
+rm -f "$ROOT/chf-calls" "$S/.cron_1101_armed" "$S/.cron_legacy_migration_noted"
+FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+  FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+  SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 recon_env "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/chf-rca.out" 2>&1; RC=$?
+assert "chf_rca_rc" 0 "$RC" "$(tail -n 3 "$ROOT/chf-rca.out")"
+assert_contains "chf_rca_clean_parse" "list parse: ok" "$(cat "$ROOT/chf-rca.out")" "a healthy listing with planted chf-list-rc.* records present must still parse ok (the record path never corrupts the verdict)"
+assert_contains "chf_rca_testmode_arm" "test mode: arm recorded in served marker only" "$(cat "$ROOT/chf-rca.out")" "the healthy verdict arms through the record-path machinery"
+assert "chf_rca_stale_swept" "0" "$([ -e "$CHF_RCDIR/chf-list-rc.rcastale" ] && echo 1 || echo 0)" "the stale owned leak (mtime << process start) must be swept by the r3b cleanup"
+assert "chf_rca_fresh_stands" "1" "$([ -e "$CHF_RCDIR/chf-list-rc.rcafresh" ] && echo 1 || echo 0)" "a concurrent run's younger-mtime record must STAND (only dead-run leaks are swept)"
+CHF_OWN_ZERO=$(find "$CHF_RCDIR" -maxdepth 1 -name 'chf-list-rc.*' -user "$CHF_MYUID" -exec grep -l '^0$' {} + 2>/dev/null | wc -l | tr -d ' ')
+assert "chf_rca_record_published" "1" "${CHF_OWN_ZERO:-0}" "exactly ONE owned class-0 record (this run's $$-keyed verdict-probe record) must exist after a healthy run"
+if [ "$CHF_ROOT_OK" = "1" ]; then
+  assert "chf_rca_foreign_stands" "1" "$([ -e "$CHF_RCDIR/chf-list-rc.rcafor" ] && echo 1 || echo 0)" "the foreign-owned planted record must STAND (the sweep's -user filter matches owned records only); the verdict above stayed clean, so the read gate ignored it too"
+else
+  SKIP=$((SKIP+1)); echo "SKIP chf_rca_foreign_stands: cannot chown to nobody without root/sudo (the foreign-uid read-gate/sweep-filter leg needs it)"
+fi
+rm -f "$CHF_RCDIR/chf-list-rc.rcastale" "$CHF_RCDIR/chf-list-rc.rcafresh" "$CHF_RCDIR/chf-list-rc.rcafor" 2>/dev/null || true   # the test removes its own planted records (the future-mtime one would evade every sweep)
+
+# (chf-rc-b, r3c M-2b) ADVISORY-FAILURE record path: an UNWRITABLE CHF_RC_DIR (mode 555:
+# cd/pwd -P succeed so the r3b physical-path resolution pins the controller to THIS dir,
+# mktemp inside it fails) must NOT flip a healthy listing into a FAULT — the class record is
+# pure telemetry (every failure mode || true), so parse stays ok, the verdict stays clean,
+# and the 11:01 arm PROCEEDS. The dir gains NO record files (the write fails silently).
+# Non-root operator: permission bits are enforced, the leg is real; under a root harness
+# the 555 gate is unenforceable — SKIP, never a vacuous pass.
+CHF_BADTMP="$ROOT/chf-rc-nowrite"
+mkdir -p "$CHF_BADTMP"
+chmod 555 "$CHF_BADTMP"
+if [ "$(id -u)" = "0" ]; then
+  SKIP=$((SKIP+1)); echo "SKIP chf_rcb_advisory_leg: a root harness ignores the 555 permission gate (the leg would be vacuous)"
+else
+  recon_reset
+  INSTR=$(instr_for chfrc-b)
+  new_fixture "" ""
+  seed_state_lifecycle executing test-chat
+  pin_install_test_mode
+  canon_canon_env test-chat ""
+  printf '{"campaign_id": "test-chat", "created_at": "2026-12-16T00:00:00Z"}' > "$S/ownership_stamp.json"
+  printf '{"campaign_id": "test-chat"}' > "$S/cron_identity.json"
+  cat > "$BIN/hermes-chfrc-b" <<RB
+#!/bin/bash
+CALLS="$ROOT/chf-calls"
+printf '%s\n' "\$*" >> "\$CALLS"
+case "\$*" in
+  *"cron list --json"*)
+    echo "usage: hermes [-h] [--version] [-z PROMPT] [--provider PROVIDER] [-t TOOLSETS] [--resume SESSION] [--cli] [--dev]" >&2
+    exit 2;;
+  *"cron list"*)
+    printf '  9f9f9f9f9f9f [active]\n    Name:      someone-elses-job\n    Schedule:  0 9 * * *\n    Next run:  2026-12-21T09:00:00+01:00\n'
+    exit 0;;
+  *"cron create"*) printf '{"result": "created"}\n'; exit 0;;
+  *"cron remove"*) printf '{"result": "removed"}\n'; exit 0;;
+esac
+echo "FATAL: unexpected hermes call: \$*" >&2
+exit 2
+RB
+  chmod +x "$BIN/hermes-chfrc-b"
+  bash -n "$BIN/hermes-chfrc-b" || { echo "FATAL: fake hermes-chfrc-b fails to parse"; exit 2; }
+  printf "CAMPAIGN_HERMES_BIN='%s'\n" "$BIN/hermes-chfrc-b" >> "$S/campaign-chat.env"
+  printf "TMPDIR='%s'\n" "$CHF_BADTMP" >> "$S/campaign-chat.env"   # the served env pins CHF_RC_DIR to the unwritable dir (sourcing reassigns the exported TMPDIR)
+  rm -f "$ROOT/chf-calls" "$S/.cron_1101_armed" "$S/.cron_legacy_migration_noted"
+  FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+    FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+    SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 recon_env "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/chf-rcb.out" 2>&1; RC=$?
+  assert "chf_rcb_rc" 0 "$RC" "$(tail -n 3 "$ROOT/chf-rcb.out")"
+  assert_contains "chf_rcb_clean_parse" "list parse: ok" "$(cat "$ROOT/chf-rcb.out")" "an unwritable CHF_RC_DIR must NOT flip a healthy listing into a FAULT (advisory record, || true everywhere)"
+  assert "chf_rcb_no_fault" "0" "$(grep -c 'FAULT' "$ROOT/chf-rcb.out" 2>/dev/null)" "no FAULT verdict anywhere in the output"
+  assert_contains "chf_rcb_testmode_arm" "test mode: arm recorded in served marker only" "$(cat "$ROOT/chf-rcb.out")" "the arm proceeds — the data path is unaffected by the record-write failure"
+  assert "chf_rcb_no_create" "0" "$(CHF_N=$(grep -c 'cron create' "$ROOT/chf-calls" 2>/dev/null); echo "${CHF_N:-0}")" "no cron create on this healthy absent-arm path (test mode records the marker only)"
+  CHF_RC_LEAK=$(find "$CHF_BADTMP" -maxdepth 1 -name 'chf-list-rc.*' 2>/dev/null | wc -l | tr -d ' ')
+  assert "chf_rcb_dir_untouched" "0" "${CHF_RC_LEAK:-0}" "the unwritable record dir must gain NO record files (advisory write failed silently)"
+fi
+chmod 755 "$CHF_BADTMP" 2>/dev/null || true   # restore before suite cleanup (rm -rf needs the write bit on this dir)
+
 # (m3-pin, M-3 r2): NEW-REGIME NEGATIVE — the SAME legacy listing against a CAMPAIGN_ID=alpha
 # dir: NO legacy tolerance. The stamp "aro" REFUSES (exit 2) BEFORE any hermes call; even with
 # a matching alpha stamp the `aro-aro-` job must not be recognised (no migration note, no

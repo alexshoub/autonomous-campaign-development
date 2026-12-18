@@ -572,12 +572,17 @@ CHF_RC_DIR="${TMPDIR:-/tmp}"   # scratch for the per-process class record (r3 H-
 CHF_RC_DIR="$(cd "$CHF_RC_DIR" 2>/dev/null && pwd -P)" || CHF_RC_DIR="${TMPDIR:-/tmp}"   # r3b M: PHYSICAL path — /tmp is a symlink (/private/tmp) and find does not traverse it at depth 1; mktemp/cat/ln follow links, find must be handed the real dir
 CHF_RC_BASE="chf-list-rc.$$"   # r3b M: record NAME BASE for this invocation ($$ = controller pid in every subshell)
 CHF_RC_START="$(date +%Y-%m-%dT%H:%M:%S 2>/dev/null)" || CHF_RC_START=""   # r3b M: wall-clock start of THIS process (ISO-T, ONE word) — the stale-record cutoff (records older than this are LEAKS from dead runs); BSD find -newermt accepts the string directly
+chf_stat_uid() {  # r3c M: chf_stat_uid <path> -> owning uid, or "?" on any failure — PORTABLE ownership probe. The r3b check used `stat -f %u` (BSD/macOS-only; GNU coreutils stat has no -f), which broke the gate on the Linux half of the controller's declared support surface (pick_hasher: "sha256sum on Linux"). python3 os.stat is already a hard dependency (line-8 contract) and the test suite standardized this exact pattern for the same portability reason (test_campaign_controller.sh INTENT_PERM leg).
+  python3 -c 'import os,sys
+try: print(os.stat(sys.argv[1]).st_uid)
+except OSError: print("?")' "$1" 2>/dev/null || echo '?'
+}
 parse_rc_class() {  # parse_rc_class -> set PARSE_RC from the last fetch record WITHOUT re-fetching
   local rc
   rc=$(cat "$CHF_RC_DIR/chf-list-rc.$$" 2>/dev/null) || rc=""   # || capture: absent record must not abort a set -e caller
   # r3b M: a record in a world-writable dir is read only when owned by THIS uid — a foreign/planted
   # file must never steer the fault class (we wrote this file this invocation; anything else is hostile).
-  if [ -n "$rc" ] && [ "$(stat -f %u "$CHF_RC_DIR/chf-list-rc.$$" 2>/dev/null || echo '?')" != "$(id -u)" ]; then rc=""; fi
+  if [ -n "$rc" ] && [ "$(chf_stat_uid "$CHF_RC_DIR/chf-list-rc.$$")" != "$(id -u)" ]; then rc=""; fi
   case "$rc" in 1|2) PARSE_RC="$rc";; *) PARSE_RC=0;; esac
 }
 parse_rc_clear() { rm -f "$CHF_RC_DIR/chf-list-rc.$$" 2>/dev/null; PARSE_RC=0; }
@@ -587,7 +592,7 @@ chf_rc_write() {  # r3b M: chf_rc_write <class> — persist the fetch class via 
   # emitted/served at every write site — the class record is pure telemetry).
   local cls="$1" f=""
   f=$(mktemp "$CHF_RC_DIR/chf-list-rc.XXXXXXXX" 2>/dev/null) || { return 0; }
-  if [ -f "$f" ] && [ "$(stat -f %u "$f" 2>/dev/null || echo '?')" = "$(id -u)" ]; then
+  if [ -f "$f" ] && [ "$(chf_stat_uid "$f")" = "$(id -u)" ]; then
     printf '%s\n' "$cls" > "$f" 2>/dev/null || true
     rm -f "$CHF_RC_DIR/$CHF_RC_BASE" 2>/dev/null || true
     ln "$f" "$CHF_RC_DIR/$CHF_RC_BASE" 2>/dev/null || true   # atomically publish under the $$-keyed name readers use
