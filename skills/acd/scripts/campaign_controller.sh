@@ -1122,8 +1122,12 @@ except Exception:
   # bare/local deliver target ("'local' is not a known cron delivery target"). The arm ALWAYS
   # creates the deliver target in the `platform:<chat_id>` form below — on this host deliver
   # targets must be `platform:`-prefixed; never a bare/local form (tests never deliver for real).
+  # LIVE FACT C (18.12 17:54 CET repro): the host REJECTS `--grace-minutes` for 'once' schedules
+  # ("grace_minutes only applies to cron schedules") — a once job is inherently one-shot, so
+  # grace is meaningless here; the flag is omitted (the old silent `>/dev/null 2>&1` masked this
+  # host refusal as arm FAILED/UNCONFIRMED for every reconcile since install).
   "$HERMES_BIN" cron create --name "$want11" \
-    --timezone Europe/Warsaw --grace-minutes 5 --deliver "platform:$OWN_CHAT_ID" \
+    --timezone Europe/Warsaw --deliver "platform:$OWN_CHAT_ID" \
     "$when" "aro ${CANON_ID} reconcile tick: campaign id ${CANON_ID}" >/dev/null 2>&1
   if [ $? -eq 0 ] && cron_arm_confirm "$want11"; then
     echo "CRON: 11:01 return one-shot ARMED + installation confirmed for $when"
