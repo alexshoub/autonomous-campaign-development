@@ -1118,16 +1118,19 @@ except Exception:
   # M8 (ocr r4): an unparsable clock is an operator WARNING and an arm SKIP — never a garbage
   # "unparsable-clock" schedule forwarded to cron create (the leg is fail-soft by contract).
   when=$(window_next_applicable_workday) || { echo "CRON: next-workday clock unparsable — arm SKIPPED (operator warning, dir 19)"; set -e; return 0; }
-  # LIVE FACT B (18.12 11:01 CET repro, job 26fdbe2b9c25): the host DELIVERY FAILED on a
-  # bare/local deliver target ("'local' is not a known cron delivery target"). The arm ALWAYS
-  # creates the deliver target in the `platform:<chat_id>` form below — on this host deliver
-  # targets must be `platform:`-prefixed; never a bare/local form (tests never deliver for real).
-  # LIVE FACT C (18.12 17:54 CET repro): the host REJECTS `--grace-minutes` for 'once' schedules
-  # ("grace_minutes only applies to cron schedules") — a once job is inherently one-shot, so
-  # grace is meaningless here; the flag is omitted (the old silent `>/dev/null 2>&1` masked this
-  # host refusal as arm FAILED/UNCONFIRMED for every reconcile since install).
+  # LIVE FACT B (18.12 11:01 CET repro, job 26fdbe2b9c25): a bare/local deliver target fails host
+  # delivery — the preflight rejects 'local' as unknown and platform:chat is metasyntax (LIVE FACT
+  # D below), so the arm creates deliver=origin: the origin chat is captured at CREATE time from
+  # the session env (job_args._origin_from_env requires BOTH HERMES_SESSION_PLATFORM and
+  # HERMES_SESSION_CHAT_ID — served campaign-chat.env exports both), and at fire the response is
+  # written into that local chat's history note lane (session_cron.deliver_to_local_chat), which
+  # the coordinator's next turn ingests. deliver=origin is the form of the PROVEN working return
+  # job 3c1ca6a0c09d (fired 17.12 11:01, origin local-0f795…).
+  # LIVE FACT D (18.12 18:3x CET, source-verified): `platform:` in the CLI help is METASYNTAX —
+  # scheduler_delivery.py splits on ':' and builds Platform("platform") (:1710), which raises for
+  # a non-platform name → delivery error; job a3821eb7a8de so armed would NEVER deliver.
   "$HERMES_BIN" cron create --name "$want11" \
-    --timezone Europe/Warsaw --deliver "platform:$OWN_CHAT_ID" \
+    --timezone Europe/Warsaw --deliver origin \
     "$when" "aro ${CANON_ID} reconcile tick: campaign id ${CANON_ID}" >/dev/null 2>&1
   if [ $? -eq 0 ] && cron_arm_confirm "$want11"; then
     echo "CRON: 11:01 return one-shot ARMED + installation confirmed for $when"

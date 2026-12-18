@@ -4873,8 +4873,8 @@ assert "chf_h3_created_once" "1" "$(CHF_N=$(grep -c 'cron create' "$ROOT/chf-cal
 assert "chf_h3_create_host_flags" "1" "$(CHF_N=$(grep -c 'cron create --name aro-test-chat-return-1101 --timezone Europe/Warsaw --deliver' "$ROOT/chf-calls" 2>/dev/null); echo "${CHF_N:-0}")" "the create invocation carries ONLY host-supported flags for a ONCE schedule (name/timezone/deliver — LIVE FACT C 18.12: the host REJECTS --grace-minutes for 'once' kind, so the flag must be absent)"
 # r3 LIVE FACT B (11:01 delivery failure): 'local' is NOT a valid deliver target on this host
 # — the arm must create the deliver target in the `platform:<chat_id>` form, never bare/local.
-assert "chf_h3_deliver_platform_form" "1" "$(CHF_N=$(grep -c -- '--deliver platform:test-chat' "$ROOT/chf-calls" 2>/dev/null); echo "${CHF_N:-0}")" "deliver target is the platform:<chat_id> form (LIVE FACT B: a bare/local target fails host delivery — repro job 26fdbe2b9c25)"
-assert "chf_h3_deliver_never_local" "0" "$(CHF_N=$(grep -cE -- '--deliver (local|["'\'']local)' "$ROOT/chf-calls" 2>/dev/null); echo "${CHF_N:-0}")" "no bare/local deliver target is ever created"
+assert "chf_h3_deliver_origin_form" "1" "$(CHF_N=$(grep -c -- '--deliver origin' "$ROOT/chf-calls" 2>/dev/null); echo "${CHF_N:-0}")" "deliver target is origin - captured at create from the session env pair (HERMES_SESSION_PLATFORM + HERMES_SESSION_CHAT_ID), the proven working wake form (LIVE FACTS B/D: platform: is metasyntax that never delivers, repro jobs a3821eb7a8de/26fdbe2b9c25)"
+assert "chf_h3_deliver_never_local_or_platform" "0" "$(CHF_N=$(grep -cE -- '--deliver (local|platform:)' "$ROOT/chf-calls" 2>/dev/null); echo "${CHF_N:-0}")" "no bare/local or metasyntax platform: deliver target is ever created"
 assert "chf_h3_probe_once_here_too" "1" "$(CHF_N=$(grep -c 'cron list --json' "$ROOT/chf-calls" 2>/dev/null); echo "${CHF_N:-0}")" "the live-arm path probes the json surface exactly once as well"
 
 # (chf-h4..h6, cron-host-fix r2 M-1) NEGATIVE HOST-mode legs: the fail-closed FAULT verdicts
