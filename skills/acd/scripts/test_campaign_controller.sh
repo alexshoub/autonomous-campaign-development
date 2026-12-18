@@ -4899,7 +4899,7 @@ case "\$*" in
     echo "usage: hermes [-h] [--version] [-z PROMPT] [--provider PROVIDER] [-t TOOLSETS] [--resume SESSION] [--cli] [--dev]" >&2
     exit 2;;
   *"cron list"*)
-$( [ "$render" = "@EMPTY" ] && printf '    exit 0;;\n' || { [ "$render" = "@DEAD" ] && printf '    echo "hermes: cron list backend unavailable" >&2\n    exit 7;;\n' || printf '    cat <<"TBL"\n%s\nTBL\n' "$render"; } )
+$( [ "$render" = "@EMPTY" ] && printf '    exit 0;;\n' || { [ "$render" = "@DEAD" ] && printf '    echo "hermes: cron list backend unavailable" >&2\n    exit 7;;\n' || printf '    cat <<"TBL"\n%s\nTBL\n    ;;\n' "$render"; } )
   *) echo "FATAL: unexpected hermes call: \$*" >&2; exit 2;;
 esac
 NG

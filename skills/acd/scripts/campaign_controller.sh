@@ -569,12 +569,34 @@ CRON_NAME_PREFIX="aro-${CANON_ID}-"
 HERMES_JSON_MODE=""   # ""=undecided | "json"=host `cron list --json` works | "table"=host table only
 PARSE_RC=0   # cron-host-fix r3 H-1/M-2: rc of the LAST listing fetch — 0=ok | 1=format drift (listing content unparsable) | 2=surface failure (the listing COMMAND itself failed; e.g. hermes outage). Class carried OUT of listing $( ) subshells via ONE per-process record file ($CHF_RC_DIR/chf-list-rc.$$): a pipeline stage's variable assignments die with the subshell (r2 H-1 dead-code repro), but bash keeps $$ = the PARENT's pid inside every $() / pipeline subshell, so writers and readers converge on the same file per controller invocation — last fetch wins (the controller lists strictly sequentially). Consumed by reconcile_cron_state (arm-skip on FAULT, class named in the verdict).
 CHF_RC_DIR="${TMPDIR:-/tmp}"   # scratch for the per-process class record (r3 H-1); never a served-dir write
+CHF_RC_DIR="$(cd "$CHF_RC_DIR" 2>/dev/null && pwd -P)" || CHF_RC_DIR="${TMPDIR:-/tmp}"   # r3b M: PHYSICAL path — /tmp is a symlink (/private/tmp) and find does not traverse it at depth 1; mktemp/cat/ln follow links, find must be handed the real dir
+CHF_RC_BASE="chf-list-rc.$$"   # r3b M: record NAME BASE for this invocation ($$ = controller pid in every subshell)
+CHF_RC_START="$(date +%Y-%m-%dT%H:%M:%S 2>/dev/null)" || CHF_RC_START=""   # r3b M: wall-clock start of THIS process (ISO-T, ONE word) — the stale-record cutoff (records older than this are LEAKS from dead runs); BSD find -newermt accepts the string directly
 parse_rc_class() {  # parse_rc_class -> set PARSE_RC from the last fetch record WITHOUT re-fetching
   local rc
   rc=$(cat "$CHF_RC_DIR/chf-list-rc.$$" 2>/dev/null) || rc=""   # || capture: absent record must not abort a set -e caller
+  # r3b M: a record in a world-writable dir is read only when owned by THIS uid — a foreign/planted
+  # file must never steer the fault class (we wrote this file this invocation; anything else is hostile).
+  if [ -n "$rc" ] && [ "$(stat -f %u "$CHF_RC_DIR/chf-list-rc.$$" 2>/dev/null || echo '?')" != "$(id -u)" ]; then rc=""; fi
   case "$rc" in 1|2) PARSE_RC="$rc";; *) PARSE_RC=0;; esac
 }
 parse_rc_clear() { rm -f "$CHF_RC_DIR/chf-list-rc.$$" 2>/dev/null; PARSE_RC=0; }
+chf_rc_write() {  # r3b M: chf_rc_write <class> — persist the fetch class via mktemp INSIDE CHF_RC_DIR (advisory, ALL failure modes || true)
+  # mktemp names the file safely (no predictable pid path, no symlink following, no clobber);
+  # a FAILED record write must never alter the data path (the listing itself is already
+  # emitted/served at every write site — the class record is pure telemetry).
+  local cls="$1" f=""
+  f=$(mktemp "$CHF_RC_DIR/chf-list-rc.XXXXXXXX" 2>/dev/null) || { return 0; }
+  if [ -f "$f" ] && [ "$(stat -f %u "$f" 2>/dev/null || echo '?')" = "$(id -u)" ]; then
+    printf '%s\n' "$cls" > "$f" 2>/dev/null || true
+    rm -f "$CHF_RC_DIR/$CHF_RC_BASE" 2>/dev/null || true
+    ln "$f" "$CHF_RC_DIR/$CHF_RC_BASE" 2>/dev/null || true   # atomically publish under the $$-keyed name readers use
+    rm -f "$f" 2>/dev/null || true
+  else
+    rm -f "$f" 2>/dev/null || true   # hostile/failed create: drop it, never use it
+  fi
+  return 0
+}
 hermes_cron_surface() {  # feature-detect ONCE per invocation; sets HERMES_JSON_MODE globally
   # LIVE FACT A (18.12 11:06 CET repro): this host's hermes has NO --json flag on `cron list`
   # (nor `doctor`) — the probe exits rc 2 with a usage error. Both channels are swallowed here
@@ -588,16 +610,16 @@ cron_list_normalized() {  # -> the cron listing as {"result":{"jobs":[...]}} fro
   if [ -z "$HERMES_JSON_MODE" ]; then
     hermes_cron_surface   # lazy fallback for callers outside reconcile_cron_state (subshell-safe no-op when already detected)
   fi
-  local rcfile="$CHF_RC_DIR/chf-list-rc.$$"
+  local rcfile="$CHF_RC_DIR/$CHF_RC_BASE"
   if [ "$HERMES_JSON_MODE" = "json" ]; then
     local jsontext rc=0
     jsontext=$("$HERMES_BIN" cron list --json 2>/dev/null) || rc=$?   # r3: || capture — under set -e a plain assignment ABORTS on a failed substitution before rc=$? can read it
     if [ "$rc" -ne 0 ]; then
-      echo 2 > "$rcfile"   # json surface itself failed: caller must see the FAULT, never a silent empty survey
+      chf_rc_write 2   # json surface itself failed: caller must see the FAULT, never a silent empty survey
       PARSE_RC=2; return 1
     fi
     printf '%s\n' "$jsontext"
-    echo 0 > "$rcfile"; PARSE_RC=0; return 0
+    chf_rc_write 0; PARSE_RC=0; return 0
   fi
   # r3 H-1: the python table parser runs WITHOUT the upstream pipe (a pipeline stage is a
   # subshell — the r2 PARSE_RC assignments never reached the calling shell, so the class
@@ -608,7 +630,7 @@ cron_list_normalized() {  # -> the cron listing as {"result":{"jobs":[...]}} fro
   local tbl rc=0
   tbl=$("$HERMES_BIN" cron list 2>/dev/null) || rc=$?   # r3: || capture — see json branch above
   if [ $rc -ne 0 ]; then
-    echo 2 > "$rcfile"   # surface failure FIRST: the listing command itself failed (outage/usage) — never reclassified as drift by a downstream rc
+    chf_rc_write 2   # surface failure FIRST: the listing command itself failed (outage/usage) — never reclassified as drift by a downstream rc
     PARSE_RC=2; return 1
   fi
   rc=0
@@ -649,11 +671,11 @@ if lenient and not strict: raise SystemExit(1)        # opener drift: nothing pa
 if any((not r["name"]) for r in recs): raise SystemExit(1)   # field drift: strict record missing its Name line
 print(json.dumps({"result": {"jobs": recs}}))') || rc=$?
   if [ "$rc" -ne 0 ]; then
-    echo 1 > "$rcfile"   # format drift: loud FAULT — never the empty-JSON masquerade
+    chf_rc_write 1   # format drift: loud FAULT — never the empty-JSON masquerade
     PARSE_RC=1; return 1
   fi
   printf '%s\n' "$tbl"
-  echo 0 > "$rcfile"; PARSE_RC=0; return 0
+  chf_rc_write 0; PARSE_RC=0; return 0
 }
 parse_fault_class() {  # parse_fault_class -> 1 (format drift) or 2 (surface failure) for the LAST listing fetch, WITHOUT re-fetching (r3 H-1/M-3: the class survives the listing $( ) subshells via chf-list-rc files; the default mirrors the historical drain-consistent classification: a fault with NO fresh class record = drift)
   parse_rc_class
@@ -1072,6 +1094,14 @@ except Exception:
     set -e; return 0
   fi
   echo "CRON: 11:01 return one-shot NOT present in cron list (list parse: ok)"   # A8 H1: the $3 schedule token is consumed by classification only, never echoed (it may embed spaces); r2 H-1: an empty survey reaching this line is a CLEAN parse (FAULTed surveys exited above)
+  # r3b M stale cleanup: the verdict window is closed — sweep every chf-list-rc.* record owned
+  # by THIS uid with an mtime at-or-before THIS process's start (leaks from dead runs only;
+  # concurrent controllers have their own $$ keys and younger mtimes). BSD -newermt takes the
+  # captured wall-clock string directly — no anchor file to leak. Fail-soft: never a data-path
+  # abort; without a start timestamp (date failure) the sweep is skipped entirely.
+  if [ -n "$CHF_RC_START" ]; then
+    { find "$CHF_RC_DIR" -maxdepth 1 -name 'chf-list-rc.*' -user "$(id -u)" ! -name "$CHF_RC_BASE" ! -newermt "$CHF_RC_START" -delete 2>/dev/null; } || true
+  fi
   if [ "${INSTALL_TEST_MODE:-0}" = "1" ]; then
     echo "CRON: test mode: arm recorded in served marker only (no live cron)"
     # canon-fix r3 H-2: the marker RECORDS the canonical one-shot name it stands for (the
