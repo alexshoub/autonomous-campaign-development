@@ -4870,7 +4870,7 @@ FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
 assert "chf_h3_rc" 0 "$RC" "$(tail -n 3 "$ROOT/chf-h3.out")"
 assert_contains "chf_h3_armed_confirmed_line" "11:01 return one-shot ARMED + installation confirmed" "$(cat "$ROOT/chf-h3.out")" "the HOST-table confirm listing must classify the new one-shot PRESENT — the json-only controller prints arm FAILED/UNCONFIRMED here"
 assert "chf_h3_created_once" "1" "$(CHF_N=$(grep -c 'cron create' "$ROOT/chf-calls" 2>/dev/null); echo "${CHF_N:-0}")" "the live arm fires exactly one cron create"
-assert "chf_h3_create_host_flags" "1" "$(CHF_N=$(grep -c 'cron create --name aro-test-chat-return-1101 --timezone Europe/Warsaw --grace-minutes 5 --deliver' "$ROOT/chf-calls" 2>/dev/null); echo "${CHF_N:-0}")" "the create invocation carries ONLY host-supported flags (name/timezone/grace-minutes/deliver — verified against hermes cron create -h)"
+assert "chf_h3_create_host_flags" "1" "$(CHF_N=$(grep -c 'cron create --name aro-test-chat-return-1101 --timezone Europe/Warsaw --deliver' "$ROOT/chf-calls" 2>/dev/null); echo "${CHF_N:-0}")" "the create invocation carries ONLY host-supported flags for a ONCE schedule (name/timezone/deliver — LIVE FACT C 18.12: the host REJECTS --grace-minutes for 'once' kind, so the flag must be absent)"
 # r3 LIVE FACT B (11:01 delivery failure): 'local' is NOT a valid deliver target on this host
 # — the arm must create the deliver target in the `platform:<chat_id>` form, never bare/local.
 assert "chf_h3_deliver_platform_form" "1" "$(CHF_N=$(grep -c -- '--deliver platform:test-chat' "$ROOT/chf-calls" 2>/dev/null); echo "${CHF_N:-0}")" "deliver target is the platform:<chat_id> form (LIVE FACT B: a bare/local target fails host delivery — repro job 26fdbe2b9c25)"
