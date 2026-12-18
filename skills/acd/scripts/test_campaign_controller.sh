@@ -3440,11 +3440,29 @@ assert "aro_recon_manual_hold_ledger_absent" 1 "$([ -e "$S/send_ledger.jsonl" ] 
 assert "aro_recon_manual_hold_still_paused" "paused" "$(sqlite3 "$FXSTATE" "SELECT json_extract(value,'\$.status') FROM state_meta WHERE key='loop:local-abc';")"
 
 # (20) test-mode reconcile (session surface) records the served cron marker — no live hermes call
+# (r2 H-1 consequence: the fail-closed survey gate needs a CLEAN listing surface — the former
+# loud-fatal fake now FAULTs the cron leg and skips the arm, so this fixture pins a clean,
+# empty HOST-table fake; the marker assert below proves the arm path end to end).
 recon_reset
 INSTR=$(instr_for recontestcron)
 new_fixture "" ""
 seed_state_lifecycle executing
 pin_install_test_mode
+cat > "$BIN/list-hermes-testmode" <<'TM'
+#!/bin/bash
+case "$*" in
+  *"cron list --json"*)
+    echo "usage: hermes [-h] [--version] [-z PROMPT] [--provider PROVIDER] [-t TOOLSETS] [--resume SESSION] [--cli] [--dev]" >&2
+    exit 2;;
+  *"cron list"*)
+    printf '|  Scheduled Jobs (profile: default)\n'
+    exit 0;;
+esac
+echo "FATAL: unexpected hermes call: $*" >&2
+exit 2
+TM
+chmod +x "$BIN/list-hermes-testmode"
+printf "CAMPAIGN_HERMES_BIN='%s'\n" "$BIN/list-hermes-testmode" >> "$S/campaign-chat.env"
 FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
   FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
   SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 recon_env \
@@ -3672,12 +3690,12 @@ FLAG="$ROOT/aro-recon30-removed"
 case "\$*" in
   *"cron list"*)
     if [ -f "\$FLAG" ]; then
-      printf '{"result": {"jobs": [{"id": "j9", "name": "someone-elses-job", "schedule": "0 9 * * *"}]}}\n'
+      printf '{"result": {"jobs": [{"id": "7e1aa4c9d502", "name": "someone-elses-job", "schedule": "0 9 * * *"}]}}\n'
     else
-      printf '{"result": {"jobs": [{"id": "j1", "name": "aro-test-chat-return-1101", "schedule": "$PAST_WHEN"}, {"id": "j9", "name": "someone-elses-job", "schedule": "0 9 * * *"}]}}\n'
+      printf '{"result": {"jobs": [{"id": "3fa09c44b7e1", "name": "aro-test-chat-return-1101", "schedule": "$PAST_WHEN"}, {"id": "7e1aa4c9d502", "name": "someone-elses-job", "schedule": "0 9 * * *"}]}}\n'
     fi
     exit 0;;
-  *"cron remove j1"*) : > "\$FLAG"; printf '{"result": "removed"}\n'; exit 0;;
+  *"cron remove 3fa09c44b7e1"*) : > "\$FLAG"; printf '{"result": "removed"}\n'; exit 0;;
 esac
 echo "FATAL: unexpected hermes call: \$*" >&2
 exit 2
@@ -3709,7 +3727,7 @@ cat > "$BIN/list-hermes-future" <<LH2
 #!/bin/bash
 case "\$*" in
   *"cron list"*)
-    printf '{"result": {"jobs": [{"id": "j2", "name": "aro-test-chat-return-1101", "schedule": "$FUT_WHEN"}]}}\n'
+    printf '{"result": {"jobs": [{"id": "2b71f0c5da84", "name": "aro-test-chat-return-1101", "schedule": "$FUT_WHEN"}]}}\n'
     exit 0;;
 esac
 echo "FATAL: unexpected hermes call: \$*" >&2
@@ -3910,9 +3928,9 @@ printf '%s\n' "\$*" >> "\$CALLS"
 case "\$*" in
   *"cron list"*)
     if [ -f "\$ARMED" ]; then
-      printf '{"result": {"jobs": [{"id": "j4", "name": "aro-test-chat-return-1101", "schedule": "$FUT_SPACE"}, {"id": "j9", "name": "someone-elses-job", "schedule": "0 9 * * *"}]}}\n'
+      printf '{"result": {"jobs": [{"id": "4c8e2f61b097", "name": "aro-test-chat-return-1101", "schedule": "$FUT_SPACE"}, {"id": "7e1aa4c9d502", "name": "someone-elses-job", "schedule": "0 9 * * *"}]}}\n'
     else
-      printf '{"result": {"jobs": [{"id": "j9", "name": "someone-elses-job", "schedule": "0 9 * * *"}]}}\n'
+      printf '{"result": {"jobs": [{"id": "7e1aa4c9d502", "name": "someone-elses-job", "schedule": "0 9 * * *"}]}}\n'
     fi
     exit 0;;
   *"cron create"*) : > "\$ARMED"; printf '{"result": "created"}\n'; exit 0;;
@@ -3947,7 +3965,7 @@ CALLS="$ROOT/aro-recon35b-calls"
 printf '%s\n' "\$*" >> "\$CALLS"
 case "\$*" in
   *"cron list"*)
-    printf '{"result": {"jobs": [{"id": "j5", "name": "aro-test-chat-return-1101", "schedule": "$FUT_SPACE"}, {"id": "j9", "name": "someone-elses-job", "schedule": "0 9 * * *"}]}}\n'
+    printf '{"result": {"jobs": [{"id": "5d9c3a72e148", "name": "aro-test-chat-return-1101", "schedule": "$FUT_SPACE"}, {"id": "7e1aa4c9d502", "name": "someone-elses-job", "schedule": "0 9 * * *"}]}}\n'
     exit 0;;
 esac
 echo "FATAL: unexpected hermes call: \$*" >&2
@@ -4410,7 +4428,7 @@ canon_11fake() {  # canon_11fake <bin-name> <own-id> <sibling-id>
   PAST_WHEN=$(python3 -c 'import datetime; print((datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=2)).isoformat())')
   FUT_WHEN=$(python3 -c 'import datetime; print((datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=3)).isoformat())')
   fake_cron_body "$1" \
-    '[["jf","aro-'"$own"'-return-1101","'"$PAST_WHEN"'"],["js","aro-'"$sib"'-return-1101","'"$FUT_WHEN"'"]]' \
+    '[["a4f3ce91b2d8","aro-'"$own"'-return-1101","'"$PAST_WHEN"'"],["9c01bb47e5a2","aro-'"$sib"'-return-1101","'"$FUT_WHEN"'"]]' \
     "" "" ""
 }
 # cron-host-fix (aro t4): fake-hermes builders gain a HOST mode reproducing the real table
@@ -4432,11 +4450,10 @@ case "\$*" in
   *"cron list"*)
     HOST_FAKE_JOBS='$jobs' python3 -c '
 import os, json
-print("┌" + "─"*28 + "┐")
-print("|  Scheduled Jobs (profile: default)".ljust(29) + "|")
-print("└" + "─"*28 + "┘")
+print("|  Scheduled Jobs (profile: default)")
 for j in json.loads(os.environ["HOST_FAKE_JOBS"]):
     jid, name, sched = j[0], j[1], j[2]
+    jid = (jid * 12)[:12]   # cron-host-fix r2 M-1: HOST-mode fidelity = the documented 12-hex id surface (matches the hand-rolled chf fakes; the old 2-char ids exercised an opener the strict parser could never match)
     print("  %s [active]" % jid)
     print("    Name:      %s" % name)
     print("    Schedule:  %s" % sched)
@@ -4491,7 +4508,7 @@ canon_cron_cell() {  # canon_cron_cell <tag> <chat-pin> <campaign-pin-or-empty> 
   assert_contains "canon_${tag}_identity_ok" "IDENTITY: ok (session surface" "$(cat "$ROOT/canon-$tag.out")"
   assert_contains "canon_${tag}_fired_removed" "fired/expired 11:01 one-shot removed — re-arming" "$(cat "$ROOT/canon-$tag.out")"
   assert_contains "canon_${tag}_rearm_testmode" "test mode: arm recorded in served marker only" "$(cat "$ROOT/canon-$tag.out")"
-  assert "canon_${tag}_no_sibling_remove" "0" "$(grep -c 'cron remove js' "$ROOT/canon-calls" 2>/dev/null)" "the sibling beta job must never be listed for removal (own-prefix filter)"   # M-1: grep -c prints 0 regardless; `|| echo 0` appended a second 0 (double-print, never equal)
+  assert "canon_${tag}_no_sibling_remove" "0" "$(grep -c 'cron remove 9c01bb47e5a2' "$ROOT/canon-calls" 2>/dev/null)" "the sibling beta job must never be listed for removal (own-prefix filter)"   # M-1: grep -c prints 0 regardless; `|| echo 0` appended a second 0 (double-print, never equal). r2 M-1: the seed ids are 12-hex now (HOST-surface fidelity; the old `jf`/`js` seeds never matched the strict hex opener).
   assert "canon_${tag}_remove_own_only" "1" "$(grep -c 'cron remove' "$ROOT/canon-calls" 2>/dev/null)" "exactly ONE removal: own fired one-shot only"   # M-1: same double-print idiom removed
   # H-2 (r3): assert the CONTROLLER-written marker. reconcile_cron_state's test-mode branch
   # records the canonical name it stands for (r3: printf '%s' "$want11"), so the cell-level
@@ -4507,7 +4524,7 @@ canon_cron_cell() {  # canon_cron_cell <tag> <chat-pin> <campaign-pin-or-empty> 
 # never carry the own NAME. What the surface guarantees is asserted instead: (a) the test-mode
 # marker was recorded for THIS campaign's canonical name (marker content pins the want11
 # name `aro-alpha-return-1101`), and (b) the removal targeted a JOB ID resolved from the
-# own-prefix listing (`cron remove jf` = the own fixture job; the sibling `js` is never
+# own-prefix listing (`cron remove a4f3ce91b2d8` = the own fixture job; the sibling `9c01bb47e5a2` is never
 # removed — canon_${tag}_no_sibling_remove). The live `cron create --name` leg is proven
 # separately by the non-test-mode cell (c7) below.
 canon_cron_cell alpha test-chat alpha alpha
@@ -4586,7 +4603,7 @@ CALLS="$ROOT/canon-calls"
 printf '%s\n' "\$*" >> "\$CALLS"
 case "\$*" in
   *"cron list"*)
-    printf '{"result": {"jobs": [{"id": "jx", "name": "aro-alphax-return-1101", "schedule": "$PAST_WHEN"}]}}\n'
+    printf '{"result": {"jobs": [{"id": "6e0d4b83f259", "name": "aro-alphax-return-1101", "schedule": "$PAST_WHEN"}]}}\n'
     exit 0;;
   *"cron remove"*) printf '{"result": "removed"}\n'; exit 0;;
 esac
@@ -4646,9 +4663,9 @@ printf '%s\n' "\$*" >> "\$CALLS"
 case "\$*" in
   *"cron list"*)
     if [ -f "\$ARMED" ]; then
-      printf '{"result": {"jobs": [{"id": "jc", "name": "aro-alpha-return-1101", "schedule": "$FUT_WHEN"}]}}\n'
+      printf '{"result": {"jobs": [{"id": "c77d2e10a934", "name": "aro-alpha-return-1101", "schedule": "$FUT_WHEN"}]}}\n'
     else
-      printf '{"result": {"jobs": [{"id": "jf", "name": "aro-alpha-return-1101", "schedule": "$PAST_WHEN"}, {"id": "js", "name": "aro-beta-return-1101", "schedule": "$FUT_WHEN"}]}}\n'
+      printf '{"result": {"jobs": [{"id": "a4f3ce91b2d8", "name": "aro-alpha-return-1101", "schedule": "$PAST_WHEN"}, {"id": "9c01bb47e5a2", "name": "aro-beta-return-1101", "schedule": "$FUT_WHEN"}]}}\n'
     fi
     exit 0;;
   *"cron remove"*) printf '{"result": "removed"}\n'; exit 0;;
@@ -4699,9 +4716,9 @@ case "\$*" in
       # a fired one-shot would be removed again and the calls log would grow). With the job
       # still listed, note suppression on run 2 is attributable to the MARKER alone: the
       # un-gated r2 emission would have re-printed the note here.
-      printf '{"result": {"jobs": [{"id": "j9", "name": "aro-alpha-return-1101", "schedule": "$FUT_WHEN"}, {"id": "jl2", "name": "aro-aro-return-1101", "schedule": "$FUT_WHEN"}]}}\n'
+      printf '{"result": {"jobs": [{"id": "8f2e5c94a361", "name": "aro-alpha-return-1101", "schedule": "$FUT_WHEN"}, {"id": "b35a6d07c872", "name": "aro-aro-return-1101", "schedule": "$FUT_WHEN"}]}}\n'
     else
-      printf '{"result": {"jobs": [{"id": "jl", "name": "aro-aro-return-1101", "schedule": "$PAST_WHEN"}, {"id": "j9", "name": "aro-alpha-return-1101", "schedule": "$FUT_WHEN"}]}}\n'
+      printf '{"result": {"jobs": [{"id": "b35a6d07c872", "name": "aro-aro-return-1101", "schedule": "$PAST_WHEN"}, {"id": "8f2e5c94a361", "name": "aro-alpha-return-1101", "schedule": "$FUT_WHEN"}]}}\n'
     fi
     exit 0;;
   *"cron remove"*) : > "\$FLAG"; printf '{"result": "removed"}\n'; exit 0;;
@@ -4717,8 +4734,8 @@ FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
   SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 recon_env "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/canon-m3legacy.out" 2>&1; RC=$?
 assert "canon_m3legacy_rc" 0 "$RC" "$(tail -n 3 "$ROOT/canon-m3legacy.out")"
 assert_contains "canon_m3legacy_migration_note" "MIGRATION: legacy-prefix one-shot recognised" "$(cat "$ROOT/canon-m3legacy.out")"
-assert "canon_m3legacy_fired_removed_by_id" "1" "$(grep -c 'cron remove jl' "$ROOT/canon-calls" 2>/dev/null)" "the FIRED legacy one-shot is removed by its own job id through the normal fired leg"
-assert "canon_m3legacy_foreign_alpha_untouched" "0" "$(grep -c 'cron remove j9' "$ROOT/canon-calls" 2>/dev/null)" "the alpha-named job stays FOREIGN even in a no-pin dir — never removed"
+assert "canon_m3legacy_fired_removed_by_id" "1" "$(grep -c 'cron remove b35a6d07c872' "$ROOT/canon-calls" 2>/dev/null)" "the FIRED legacy one-shot is removed by its own job id through the normal fired leg"
+assert "canon_m3legacy_foreign_alpha_untouched" "0" "$(grep -c 'cron remove 8f2e5c94a361' "$ROOT/canon-calls" 2>/dev/null)" "the alpha-named job stays FOREIGN even in a no-pin dir — never removed"
 assert_contains "canon_m3legacy_rearm_new_name" "test mode: arm recorded in served marker only" "$(cat "$ROOT/canon-m3legacy.out")"
 assert "canon_m3legacy_note_lines" "1" "$(grep -c 'MIGRATION: legacy-prefix one-shot recognised' "$ROOT/canon-m3legacy.out")" "exactly ONE MIGRATION note line on the first run"
 # second run (marker present): the MIGRATION note must NOT be re-logged (one-time semantics)
@@ -4787,10 +4804,15 @@ FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
 assert "chf_h1_rc" 0 "$RC" "$(tail -n 3 "$ROOT/chf-h1.out")"
 assert_contains "chf_h1_list_parse_ok" "list parse: ok" "$(cat "$ROOT/chf-h1.out")" "the HOST-table listing must parse ok — the pre-fix controller FAULTs here (22:52 CET live repro)"
 assert_contains "chf_h1_fired_removed_by_id" "fired/expired 11:01 one-shot removed — re-arming" "$(cat "$ROOT/chf-h1.out")" "the FIRED canonical one-shot (ISO schedule from the table) classifies past and is removed by id"
-assert "chf_h1_removed_exact_own" "1" "$(grep -c 'cron remove b4b4b4b4b4b4' "$ROOT/chf-calls" 2>/dev/null)" "removal targets the canonical own job id exactly once"
+assert "chf_h1_removed_exact_own" "1" "$(grep -c 'cron remove b4b4b4b4b4b4' "$ROOT/chf-calls" 2>/dev/null)" "removal targets the canonical own job id exactly once (12-hex HOST-surface id, M-1 fidelity)"
 assert "chf_h1_foreign_untouched" "0" "$(grep -c 'cron remove 9f9f9f9f9f9f' "$ROOT/chf-calls" 2>/dev/null)" "the foreign alpha-class job is never listed for mutation (F4)"
 assert "chf_h1_legacy_future_untouched" "0" "$(grep -c 'cron remove e0e0e0e0e0e0' "$ROOT/chf-calls" 2>/dev/null)" "the FUTURE legacy one-shot stands untouched (cron-expression schedule classifies fail-safe PRESENT)"
 assert_contains "chf_h1_arm_marker_name" "aro-test-chat-return-1101" "$(cat "$S/.cron_1101_armed" 2>/dev/null)" "the test-mode arm records the canonical name after the HOST-table parse"
+# r2 H-2 (repro: OCR 4794): the probe runs BEFORE the removal leg can flip the fake's state:
+# after the reconcile run above the fake serves the POST-removal table (the removal handler
+# touches $FLAG), so the pre-removal needle exists only when the flag is CLEARED first — the
+# former unconditional probe read the wrong branch and could never pass.
+rm -f "$ROOT/chf-removed"
 assert_contains "chf_h1_table_render_shape" "Name:      aro-test-chat-return-1101" "$("$BIN/hermes-hosttable" cron list)" "the fake renders the real host table shape (record line + indented Name lines)"
 
 # (chf-h2, cron-host-fix H2) PROBE ONCE PER INVOCATION: reconcile_cron_state feature-detects
@@ -4800,7 +4822,12 @@ assert_contains "chf_h1_table_render_shape" "Name:      aro-test-chat-return-110
 # this leg the probe count must stay EXACTLY 1 — a per-poll probe would re-fire rc 2 usage
 # probes on every poll (test-side twin of the brief's "no repeated probe" acceptance).
 assert "chf_h2_probe_exactly_once" "1" "$(grep -c 'cron list --json' "$ROOT/chf-calls" 2>/dev/null)" "the --json feature-detect probe fires EXACTLY once per controller invocation"
-assert "chf_h2_table_listings_present" "1" "$([ "$(grep -c 'cron list --json' "$ROOT/chf-calls" 2>/dev/null)" -lt "$(grep -cE 'cron list$|cron list ' "$ROOT/chf-calls" 2>/dev/null || echo 0)" ] && echo 1 || echo 0)" "the fallback listings outnumber the single probe — the table surface carries every poll"
+# r2 M-1 (repro: OCR 4803): count PURE-table lines (`cron list$` — never matches the probe
+# line itself), explicit 0 fallbacks (no `|| echo 0` double-zero), comparison via awk
+# (robust against a missing/empty ledger file).
+CHF_PROBE_N=$(grep -c 'cron list --json' "$ROOT/chf-calls" 2>/dev/null); CHF_PROBE_N=${CHF_PROBE_N:-0}
+CHF_TABLE_N=$(grep -c 'cron list$' "$ROOT/chf-calls" 2>/dev/null); CHF_TABLE_N=${CHF_TABLE_N:-0}
+assert "chf_h2_table_listings_present" "1" "$(awk -v a="$CHF_PROBE_N" -v b="$CHF_TABLE_N" 'BEGIN { print (b > a) ? 1 : 0 }')" "the fallback table listings outnumber the single probe — the table surface carries every poll"
 
 # (chf-h3, cron-host-fix H3) LIVE ARM under HOST mode (no INSTALL_TEST_MODE): listing starts
 # without the own one-shot -> `cron create` fires with the HOST-supported flag set, the
@@ -4845,6 +4872,100 @@ assert_contains "chf_h3_armed_confirmed_line" "11:01 return one-shot ARMED + ins
 assert "chf_h3_created_once" "1" "$(grep -c 'cron create' "$ROOT/chf-calls" 2>/dev/null)" "the live arm fires exactly one cron create"
 assert "chf_h3_create_host_flags" "1" "$(grep -c 'cron create --name aro-test-chat-return-1101 --timezone Europe/Warsaw --grace-minutes 5 --deliver' "$ROOT/chf-calls" 2>/dev/null)" "the create invocation carries ONLY host-supported flags (name/timezone/grace-minutes/deliver — verified against hermes cron create -h)"
 assert "chf_h3_probe_once_here_too" "1" "$(grep -c 'cron list --json' "$ROOT/chf-calls" 2>/dev/null)" "the live-arm path probes the json surface exactly once as well"
+
+# (chf-h4..h6, cron-host-fix r2 M-1) NEGATIVE HOST-mode legs: the fail-closed FAULT verdicts
+# the table fallback must produce — each with NO arm (no marker write, no cron create) and
+# rc 0 (the cron leg is fail-soft by contract: the fault is the verdict, not an abort).
+chf_host_negative() {  # chf_host_negative <tag> <listing-render-fragment|@EMPTY|@DEAD> — one fixture, one reconcile, FAULT-class asserts
+  local tag="$1" render="$2"
+  recon_reset
+  INSTR=$(instr_for "chfhostneg-$tag")
+  new_fixture "" ""
+  seed_state_lifecycle executing test-chat
+  pin_install_test_mode
+  canon_canon_env test-chat ""
+  printf '{"campaign_id": "test-chat", "created_at": "2026-12-16T00:00:00Z"}' > "$S/ownership_stamp.json"
+  printf '{"campaign_id": "test-chat"}' > "$S/cron_identity.json"
+  cat > "$BIN/hermes-chfneg-$tag" <<NG
+#!/bin/bash
+CALLS="$ROOT/chf-calls"
+printf '%s\n' "\$*" >> "\$CALLS"
+case "\$*" in
+  *"cron list --json"*)
+    echo "usage: hermes [-h] [--version] [-z PROMPT] [--provider PROVIDER] [-t TOOLSETS] [--resume SESSION] [--cli] [--dev]" >&2
+    exit 2;;
+  *"cron list"*)
+$( [ "$render" = "@EMPTY" ] && printf '    exit 0;;\n' || { [ "$render" = "@DEAD" ] && printf '    echo "hermes: cron list backend unavailable" >&2\n    exit 7;;\n' || printf '    cat <<%s\n%s\n%s\n' '"TBL"' '"TBL"' "$render"; } )
+  *) echo "FATAL: unexpected hermes call: \$*" >&2; exit 2;;
+esac
+NG
+  chmod +x "$BIN/hermes-chfneg-$tag"
+  printf "CAMPAIGN_HERMES_BIN='%s'\n" "$BIN/hermes-chfneg-$tag" >> "$S/campaign-chat.env"
+  rm -f "$ROOT/chf-calls" "$S/.cron_1101_armed" "$S/.cron_legacy_migration_noted"
+  FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+    FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+    SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 recon_env "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/chf-$tag.out" 2>&1; RC=$?
+  assert "chf_${tag}_rc" 0 "$RC" "$(tail -n 3 "$ROOT/chf-$tag.out")"
+  assert_contains "chf_${tag}_fault_verdict" "cron listing PARSE FAULT" "$(cat "$ROOT/chf-$tag.out")"
+  assert "chf_${tag}_no_arm" "0" "$(grep -c 'test mode: arm recorded' "$ROOT/chf-$tag.out" 2>/dev/null)" "the FAULT verdict must SKIP the 11:01 arm (fail-closed survey)"
+  assert "chf_${tag}_no_create" "0" "$(grep -c 'cron create' "$ROOT/chf-calls" 2>/dev/null)" "no cron create on a FAULTed survey"
+  assert "chf_${tag}_no_marker" "1" "$([ -f "$S/.cron_1101_armed" ] && echo 0 || echo 1)" "the served arm marker must stay ABSENT"
+}
+
+# (chf-h4) MALFORMED LISTING: a record line with NO indented Name/Schedule lines — the
+# strict parser yields an id-only record (empty name) → field-drift FAULT. On the pre-r2
+# controller the same table parses "fine" and the arm proceeds blind.
+chf_host_negative malform '  b4b4b4b4b4b4 [active]
+Name:      aro-test-chat-return-1101
+Schedule:  2026-01-01T20:00:00+00:00'
+
+# (chf-h5) FORMAT DRIFT: uppercase-hex ids + a status token the strict opener never accepts
+# (real-drift repro class from the coordinator finding: "uppercase hex ids, new status token").
+chf_host_negative drift '  B4B4B4B4B4B4 [waiting]
+    Name:      aro-test-chat-return-1101
+    Schedule:  2026-01-01T20:00:00+00:00
+    Next run:  None'
+
+# (chf-h6) DEAD LISTING SURFACE: plain `cron list` itself fails (rc 7, usage on stderr) —
+# the survey must FAULT, never serve the empty masquerade to the arm.
+chf_host_negative dead '@DEAD'
+
+# (chf-h6b) EMPTY LISTING (negative-adjacent CONTROL): a clean, empty table is legitimate —
+# NO FAULT, the standard absent-arm path proceeds (marker recorded in test mode). This pins
+# the boundary the h4-h6 FAULTs depend on: empty is not drift.
+recon_reset
+INSTR=$(instr_for chfhostneg-empty)
+new_fixture "" ""
+seed_state_lifecycle executing test-chat
+pin_install_test_mode
+canon_canon_env test-chat ""
+printf '{"campaign_id": "test-chat", "created_at": "2026-12-16T00:00:00Z"}' > "$S/ownership_stamp.json"
+printf '{"campaign_id": "test-chat"}' > "$S/cron_identity.json"
+cat > "$BIN/hermes-chfneg-empty" <<NE
+#!/bin/bash
+CALLS="$ROOT/chf-calls"
+printf '%s\n' "\$*" >> "\$CALLS"
+case "\$*" in
+  *"cron list --json"*)
+    echo "usage: hermes [-h] [--version] [-z PROMPT] [--provider PROVIDER] [-t TOOLSETS] [--resume SESSION] [--cli] [--dev]" >&2
+    exit 2;;
+  *"cron list"*)
+    printf '|  Scheduled Jobs (profile: default)\n'
+    exit 0;;
+  *"cron create"*) printf '{"result": "created"}\n'; exit 0;;
+esac
+echo "FATAL: unexpected hermes call: \$*" >&2
+exit 2
+NE
+chmod +x "$BIN/hermes-chfneg-empty"
+printf "CAMPAIGN_HERMES_BIN='%s'\n" "$BIN/hermes-chfneg-empty" >> "$S/campaign-chat.env"
+rm -f "$ROOT/chf-calls" "$S/.cron_1101_armed" "$S/.cron_legacy_migration_noted"
+FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+  FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+  SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 recon_env "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/chf-empty.out" 2>&1; RC=$?
+assert "chf_empty_rc" 0 "$RC" "$(tail -n 3 "$ROOT/chf-empty.out")"
+assert_contains "chf_empty_clean_parse" "list parse: ok" "$(cat "$ROOT/chf-empty.out")"
+assert_contains "chf_empty_testmode_arm" "test mode: arm recorded in served marker only" "$(cat "$ROOT/chf-empty.out")"
 
 # (m3-pin, M-3 r2): NEW-REGIME NEGATIVE — the SAME legacy listing against a CAMPAIGN_ID=alpha
 # dir: NO legacy tolerance. The stamp "aro" REFUSES (exit 2) BEFORE any hermes call; even with

@@ -567,41 +567,62 @@ CRON_NAME_PREFIX="aro-${CANON_ID}-"
 # (a fired one-shot surfaces as ABSENT → re-arm). A future hermes that re-adds --json keeps
 # the fast path automatically (prefer --json when supported).
 HERMES_JSON_MODE=""   # ""=undecided | "json"=host `cron list --json` works | "table"=host table only
+PARSE_RC=0   # cron-host-fix r2 H-1: rc of the LAST listing fetch, 0=ok | 1=parse/FAULT | 2=listing command itself failed — consumed by reconcile_cron_state (arm-skip on FAULT); own_cron_jobs feeds it back out of the $( ) subshell
 hermes_cron_surface() {  # feature-detect ONCE per invocation; sets HERMES_JSON_MODE globally
   [ -n "$HERMES_JSON_MODE" ] && return 0
   if "$HERMES_BIN" cron list --json >/dev/null 2>&1; then HERMES_JSON_MODE="json"; else HERMES_JSON_MODE="table"; fi
 }
-cron_list_normalized() {  # -> the cron listing as {"result":{"jobs":[...]}} from EITHER surface
+cron_list_normalized() {  # -> the cron listing as {"result":{"jobs":[...]}} from EITHER surface; sets PARSE_RC (0 ok, 1 parse FAULT, 2 surface failure)
+  PARSE_RC=0
   if [ -z "$HERMES_JSON_MODE" ]; then
     hermes_cron_surface   # lazy fallback for callers outside reconcile_cron_state (subshell-safe no-op when already detected)
   fi
   if [ "$HERMES_JSON_MODE" = "json" ]; then
-    "$HERMES_BIN" cron list --json 2>/dev/null
+    "$HERMES_BIN" cron list --json 2>/dev/null && return 0
+    PARSE_RC=2; return 1   # json surface itself failed: caller must see the FAULT, never a silent empty survey
   else
     "$HERMES_BIN" cron list 2>/dev/null | python3 -c '
 import sys, json, re
+lines = sys.stdin.read().splitlines()
 recs = []
 cur = None
-started = 0
-for ln in sys.stdin.read().splitlines():
-    m = re.match(r"^  ([0-9a-f]+) \[", ln)
-    if m:
-        started += 1
-        if cur is not None: recs.append(cur)
-        cur = {"id": m.group(1), "name": "", "schedule": ""}
-        continue
+strict = 0
+# r2 H-1: LENIENT candidate census, counted separately from the strict parses — a line that
+# LOOKS like a record opener in any plausible dialect (2+ leading spaces, hex id upper or
+# lower, any bracketed status token). The strict opener below stays the ONLY accept path:
+# lenient-only listings (uppercase hex, re-indentation, new status token = format drift)
+# hit the drift FAULT instead of masquerading as an empty survey. Banner/frame lines
+# (box-drawing corners, the "| Scheduled Jobs" header) and blank lines never count.
+lenient = 0
+for ln in lines:
+    if re.match(r"^\s{2,}[0-9a-fA-F]+ \[", ln):
+        lenient += 1
+        m = re.match(r"^  ([0-9a-f]+) \[", ln)
+        if m:
+            strict += 1
+            if cur is not None: recs.append(cur)
+            cur = {"id": m.group(1), "name": "", "schedule": ""}
+            continue
     if cur is None: continue
     m = re.match(r"^    Name:\s+(.*)$", ln)
     if m: cur["name"] = m.group(1).strip(); continue
     m = re.match(r"^    Schedule:\s+(.*)$", ln)
     if m: cur["schedule"] = m.group(1).strip(); continue
 if cur is not None: recs.append(cur)
-if started and not recs:
-    raise SystemExit(1)   # records exist but NONE parsed: format drift must FAULT, never masquerade as an empty listing
+# r2 H-1: BOTH drift classes are reachable now — (a) lenient candidate records but zero
+# strict parses (opener dialect drifted), (b) strict records whose Name/Schedule fields
+# never matched (field grammar drifted; each rec carries id-only empties). A REAL record
+# always produces an indented Name: line, so a record with NO name is a parse failure,
+# never data.
+if lenient and not strict: raise SystemExit(1)        # opener drift: nothing parsed at all
+if any((not r["name"]) for r in recs): raise SystemExit(1)   # field drift: strict record missing its Name line
 print(json.dumps({"result": {"jobs": recs}}))'
+    local prc=$?
+    if [ "$prc" -ne 0 ]; then PARSE_RC=1; return 1; fi   # format drift: loud FAULT — never the empty-JSON masquerade
+    return 0
   fi
 }
-own_cron_jobs() {  # own_cron_jobs -> lines "<id> <name> <schedule>" for OWN jobs only (A8 H1, ocr r5: the $3 schedule token feeds cron_arm_confirm/reconcile_cron_state fired-one-shot classification; names never contain spaces)
+own_cron_jobs() {  # own_cron_jobs -> lines "<id> <name> <schedule>" for OWN jobs only (A8 H1, ocr r5: the $3 schedule token feeds cron_arm_confirm/reconcile_cron_state fired-one-shot classification; names never contain spaces). r2 H-1: the parse rc is announced on STDERR ("PARSE-FAULT"/"PARSE-SURFACE-FAULT") so callers can distinguish an EMPTY survey (legitimately no own jobs) from a FAULTED one — stdout stays the data channel.
   cron_list_normalized | python3 -c '
 import sys, json
 try: d = json.load(sys.stdin)
@@ -612,6 +633,15 @@ for j in jobs:
     name = j.get("name") or ""
     if name.startswith(sys.argv[1]): print("%s %s %s" % (j.get("id", ""), name, j.get("schedule", "")))
 ' "$CRON_NAME_PREFIX"
+  local rc=$?
+  if [ "$rc" -ne 0 ]; then
+    case "$PARSE_RC" in
+      1) echo "PARSE-FAULT: cron listing format drift (or unparsable records) — no own jobs reported" >&2;;
+      *) echo "PARSE-SURFACE-FAULT: cron listing fetch failed — no own jobs reported" >&2;;
+    esac
+    return "$rc"
+  fi
+  return 0
 }
 cron_arm_confirm() {  # cron_arm_confirm <expected-name> -> 0 iff a cron list parse finds it
   # ocr r3 low: EXACT name-field match — a substring match would let a sibling job whose name
@@ -987,7 +1017,15 @@ except Exception:
       echo "CRON: 11:01 return one-shot present ($found)"; set -e; return 0
     fi
   fi
-  echo "CRON: 11:01 return one-shot NOT present in cron list (list parse: $(own_cron_jobs >/dev/null 2>&1 && echo ok || echo FAULT — foreign jobs untouched, verdict below))"   # A8 H1: the $3 schedule token is consumed by classification only, never echoed (it may embed spaces)
+  # r2 H-1/M-1: the survey verdict names its fault class; a FAULTed survey exits fail-closed
+  # BEFORE the presence/arm lines (no listing re-fetch — the verdict is the announcement).
+  PARSE_FAULT=0
+  own_cron_jobs >/dev/null 2>/dev/null || PARSE_FAULT=1
+  if [ "$PARSE_FAULT" = "1" ]; then
+    echo "CRON: cron listing PARSE FAULT — verdict FAULT: survey fail-closed, 11:01 arm SKIPPED, foreign jobs untouched (operator warning, dir 19)"
+    set -e; return 0
+  fi
+  echo "CRON: 11:01 return one-shot NOT present in cron list (list parse: ok)"   # A8 H1: the $3 schedule token is consumed by classification only, never echoed (it may embed spaces); r2 H-1: an empty survey reaching this line is a CLEAN parse (FAULTed surveys exited above)
   if [ "${INSTALL_TEST_MODE:-0}" = "1" ]; then
     echo "CRON: test mode: arm recorded in served marker only (no live cron)"
     # canon-fix r3 H-2: the marker RECORDS the canonical one-shot name it stands for (the
