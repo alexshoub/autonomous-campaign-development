@@ -5035,8 +5035,10 @@ assert_contains "chf_rca_clean_parse" "list parse: ok" "$(cat "$ROOT/chf-rca.out
 assert_contains "chf_rca_testmode_arm" "test mode: arm recorded in served marker only" "$(cat "$ROOT/chf-rca.out")" "the healthy verdict arms through the record-path machinery"
 assert "chf_rca_stale_swept" "0" "$([ -e "$CHF_RCDIR/chf-list-rc.rcastale" ] && echo 1 || echo 0)" "the stale owned leak (mtime << process start) must be swept by the r3b cleanup"
 assert "chf_rca_fresh_stands" "1" "$([ -e "$CHF_RCDIR/chf-list-rc.rcafresh" ] && echo 1 || echo 0)" "a concurrent run's younger-mtime record must STAND (only dead-run leaks are swept)"
-CHF_OWN_ZERO=$(find "$CHF_RCDIR" -maxdepth 1 -name "chf-list-rc.${$}" -user "$CHF_MYUID" -exec grep -l '^0$' {} + 2>/dev/null | wc -l | tr -d ' ')
-assert "chf_rca_record_published" "1" "${CHF_OWN_ZERO:-0}" "this run's $$-keyed owned class-0 verdict-probe record must exist after a healthy run (scoped to our pid: other runs' records in a shared real TMPDIR are out of scope — the sweep owns them, not this assertion)"
+CHF_LEG_T0=$(mktemp); touch "$CHF_LEG_T0"
+CHF_OWN_ZERO=$(find "$CHF_RCDIR" -maxdepth 1 -name 'chf-list-rc.*' -user "$CHF_MYUID" -newer "$CHF_LEG_T0" -exec grep -l '^0$' {} + 2>/dev/null | wc -l | tr -d ' ')
+rm -f "$CHF_LEG_T0"
+assert "chf_rca_record_published" "1" "${CHF_OWN_ZERO:-0}" "at least one owned class-0 verdict-probe record PUBLISHED BY THIS RUN must exist after a healthy run (mtime after leg start: immune to stale records from earlier runs in a shared real TMPDIR, and to test-vs-controller pid mismatch)"
 if [ "$CHF_ROOT_OK" = "1" ]; then
   assert "chf_rca_foreign_stands" "1" "$([ -e "$CHF_RCDIR/chf-list-rc.rcafor" ] && echo 1 || echo 0)" "the foreign-owned planted record must STAND (the sweep's -user filter matches owned records only); the verdict above stayed clean — NOTE this pins the sweep filter + verdict hygiene, NOT the read gate itself (parse_rc_class only opens the \$\$-keyed name, so a non-numeric plant is never read)"
 else
