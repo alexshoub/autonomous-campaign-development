@@ -550,9 +550,145 @@ except Exception: print("")' "$sp" 2>/dev/null
 # LEGACY one-shot (fired/expired removal + one-time MIGRATION note; see reconcile_cron_state
 # and the cron-surface stamp rule) — CAMPAIGN_ID-bearing dirs get no such tolerance.
 CRON_NAME_PREFIX="aro-${CANON_ID}-"
-cron_list_raw() { "$HERMES_BIN" cron list --json 2>/dev/null; }
-own_cron_jobs() {  # own_cron_jobs -> lines "<id> <name> <schedule>" for OWN jobs only (A8 H1, ocr r5: the $3 schedule token feeds cron_arm_confirm/reconcile_cron_state fired-one-shot classification; names never contain spaces)
-  cron_list_raw | python3 -c '
+# cron-host-fix (aro t4 live finding, coordinator reconcile 2026-12-17 22:52 CET): the HOST
+# hermes `cron list` has NO --json flag — `cron list --json` exits rc 2 with a usage error —
+# so the old json-only survey FAULTed on the real host ("list parse: FAULT") and the 11:01
+# return arm stayed UNCONFIRMED (honest dir-19 advance warning). The survey now
+# feature-detects ONCE per controller invocation (HERMES_JSON_MODE cached in the MAIN shell —
+# listing helpers run inside $( ) subshells, where an in-function cache would be lost) and
+# falls back to the HOST table surface, converting it to the SAME JSON shape downstream
+# consumers already parse ({"result":{"jobs":[{id,name,schedule},...]}}): survey,
+# fired/expired classifier and legacy migration are unchanged. Table grammar verified on the
+# real host (`hermes cron list`, 2026-12-17): records open with a 2-space-indented
+# `<12-hex-id> [active|paused|completed]` line followed by 4-space-indented `Name:` /
+# `Schedule:` / `Next run:` (ISO or None) lines; the Schedule text is carried VERBATIM (a
+# one-shot renders as a cron expression like `1 11 18 12 *`) — consumers already classify
+# unparsable schedules fail-safe as PRESENT, and plain `cron list` hides [completed] jobs
+# (a fired one-shot surfaces as ABSENT → re-arm). A future hermes that re-adds --json keeps
+# the fast path automatically (prefer --json when supported).
+HERMES_JSON_MODE=""   # ""=undecided | "json"=host `cron list --json` works | "table"=host table only
+PARSE_RC=0   # cron-host-fix r3 H-1/M-2: rc of the LAST listing fetch — 0=ok | 1=format drift (listing content unparsable) | 2=surface failure (the listing COMMAND itself failed; e.g. hermes outage). Class carried OUT of listing $( ) subshells via ONE per-process record file ($CHF_RC_DIR/chf-list-rc.$$): a pipeline stage's variable assignments die with the subshell (r2 H-1 dead-code repro), but bash keeps $$ = the PARENT's pid inside every $() / pipeline subshell, so writers and readers converge on the same file per controller invocation — last fetch wins (the controller lists strictly sequentially). Consumed by reconcile_cron_state (arm-skip on FAULT, class named in the verdict).
+CHF_RC_DIR="${TMPDIR:-/tmp}"   # scratch for the per-process class record (r3 H-1); never a served-dir write
+CHF_RC_DIR="$(cd "$CHF_RC_DIR" 2>/dev/null && pwd -P)" || CHF_RC_DIR="${TMPDIR:-/tmp}"   # r3b M: PHYSICAL path — /tmp is a symlink (/private/tmp) and find does not traverse it at depth 1; mktemp/cat/ln follow links, find must be handed the real dir
+CHF_RC_BASE="chf-list-rc.$$"   # r3b M: record NAME BASE for this invocation ($$ = controller pid in every subshell)
+CHF_RC_START="$(date +%Y-%m-%dT%H:%M:%S 2>/dev/null)" || CHF_RC_START=""   # r3b M: wall-clock start of THIS process (ISO-T, ONE word) — the stale-record cutoff (records older than this are LEAKS from dead runs); BSD find -newermt accepts the string directly
+chf_stat_uid() {  # r3c M: chf_stat_uid <path> -> owning uid, or "?" on any failure — PORTABLE ownership probe. The r3b check used `stat -f %u` (BSD/macOS-only; GNU coreutils stat has no -f), which broke the gate on the Linux half of the controller's declared support surface (pick_hasher: "sha256sum on Linux"). python3 os.stat is already a hard dependency (line-8 contract) and the test suite standardized this exact pattern for the same portability reason (test_campaign_controller.sh INTENT_PERM leg).
+  python3 -c 'import os,sys
+try: print(os.stat(sys.argv[1]).st_uid)
+except OSError: print("?")' "$1" 2>/dev/null || echo '?'
+}
+parse_rc_class() {  # parse_rc_class -> set PARSE_RC from the last fetch record WITHOUT re-fetching
+  local rc
+  rc=$(cat "$CHF_RC_DIR/chf-list-rc.$$" 2>/dev/null) || rc=""   # || capture: absent record must not abort a set -e caller
+  # r3b M: a record in a world-writable dir is read only when owned by THIS uid — a foreign/planted
+  # file must never steer the fault class (we wrote this file this invocation; anything else is hostile).
+  if [ -n "$rc" ] && [ "$(chf_stat_uid "$CHF_RC_DIR/chf-list-rc.$$")" != "$(id -u)" ]; then rc=""; fi
+  case "$rc" in 1|2) PARSE_RC="$rc";; *) PARSE_RC=0;; esac
+}
+parse_rc_clear() { rm -f "$CHF_RC_DIR/chf-list-rc.$$" 2>/dev/null; PARSE_RC=0; }
+chf_rc_write() {  # r3b M: chf_rc_write <class> — persist the fetch class via mktemp INSIDE CHF_RC_DIR (advisory, ALL failure modes || true)
+  # mktemp names the file safely (no predictable pid path, no symlink following, no clobber);
+  # a FAILED record write must never alter the data path (the listing itself is already
+  # emitted/served at every write site — the class record is pure telemetry).
+  local cls="$1" f=""
+  f=$(mktemp "$CHF_RC_DIR/chf-list-rc.XXXXXXXX" 2>/dev/null) || { return 0; }
+  if [ -f "$f" ] && [ "$(chf_stat_uid "$f")" = "$(id -u)" ]; then
+    printf '%s\n' "$cls" > "$f" 2>/dev/null || true
+    rm -f "$CHF_RC_DIR/$CHF_RC_BASE" 2>/dev/null || true
+    ln "$f" "$CHF_RC_DIR/$CHF_RC_BASE" 2>/dev/null || true   # atomically publish under the $$-keyed name readers use
+    rm -f "$f" 2>/dev/null || true
+  else
+    rm -f "$f" 2>/dev/null || true   # hostile/failed create: drop it, never use it
+  fi
+  return 0
+}
+hermes_cron_surface() {  # feature-detect ONCE per invocation; sets HERMES_JSON_MODE globally
+  # LIVE FACT A (18.12 11:06 CET repro): this host's hermes has NO --json flag on `cron list`
+  # (nor `doctor`) — the probe exits rc 2 with a usage error. Both channels are swallowed here
+  # (the probe NEVER spams stderr), so on the real host the ONE silent probe arms the table
+  # surface, which is then the PRIMARY path for every poll of this run; a future hermes that
+  # re-adds --json keeps the json fast path automatically.
+  [ -n "$HERMES_JSON_MODE" ] && return 0
+  if "$HERMES_BIN" cron list --json >/dev/null 2>&1; then HERMES_JSON_MODE="json"; else HERMES_JSON_MODE="table"; fi
+}
+cron_list_normalized() {  # -> the cron listing as {"result":{"jobs":[...]}} from EITHER surface; classifies the fetch (0 ok, 1 parse FAULT, 2 surface failure) into the per-process record file ($$-keyed — see PARSE_RC comment above)
+  if [ -z "$HERMES_JSON_MODE" ]; then
+    hermes_cron_surface   # lazy fallback for callers outside reconcile_cron_state (subshell-safe no-op when already detected)
+  fi
+  local rcfile="$CHF_RC_DIR/$CHF_RC_BASE"
+  if [ "$HERMES_JSON_MODE" = "json" ]; then
+    local jsontext rc=0
+    jsontext=$("$HERMES_BIN" cron list --json 2>/dev/null) || rc=$?   # r3: || capture — under set -e a plain assignment ABORTS on a failed substitution before rc=$? can read it
+    if [ "$rc" -ne 0 ]; then
+      chf_rc_write 2   # json surface itself failed: caller must see the FAULT, never a silent empty survey
+      PARSE_RC=2; return 1
+    fi
+    printf '%s\n' "$jsontext"
+    chf_rc_write 0; PARSE_RC=0; return 0
+  fi
+  # r3 H-1: the python table parser runs WITHOUT the upstream pipe (a pipeline stage is a
+  # subshell — the r2 PARSE_RC assignments never reached the calling shell, so the class
+  # case in own_cron_jobs was dead code). r3 M-2: the table fetch's own rc is captured
+  # SEPARATELY from the parser's — under `set -euo pipefail` a rightmost-nonzero pipe rc
+  # made a failed listing fetch (host outage, rc 7) masquerade as class 1 "format drift"
+  # instead of class 2 "surface failure". FIRST failing stage names the class now.
+  local tbl rc=0
+  tbl=$("$HERMES_BIN" cron list 2>/dev/null) || rc=$?   # r3: || capture — see json branch above
+  if [ $rc -ne 0 ]; then
+    chf_rc_write 2   # surface failure FIRST: the listing command itself failed (outage/usage) — never reclassified as drift by a downstream rc
+    PARSE_RC=2; return 1
+  fi
+  rc=0
+  tbl=$(printf '%s\n' "$tbl" | python3 -c '
+import sys, json, re
+lines = sys.stdin.read().splitlines()
+recs = []
+cur = None
+strict = 0
+# r2 H-1: LENIENT candidate census, counted separately from the strict parses — a line that
+# LOOKS like a record opener in any plausible dialect (2+ leading spaces, hex id upper or
+# lower, any bracketed status token). The strict opener below stays the ONLY accept path:
+# lenient-only listings (uppercase hex, re-indentation, new status token = format drift)
+# hit the drift FAULT instead of masquerading as an empty survey. Banner/frame lines
+# (box-drawing corners, the "| Scheduled Jobs" header) and blank lines never count.
+lenient = 0
+for ln in lines:
+    if re.match(r"^\s{2,}[0-9a-fA-F]+ \[", ln):
+        lenient += 1
+        m = re.match(r"^  ([0-9a-f]+) \[", ln)
+        if m:
+            strict += 1
+            if cur is not None: recs.append(cur)
+            cur = {"id": m.group(1), "name": "", "schedule": ""}
+            continue
+    if cur is None: continue
+    m = re.match(r"^    Name:\s+(.*)$", ln)
+    if m: cur["name"] = m.group(1).strip(); continue
+    m = re.match(r"^    Schedule:\s+(.*)$", ln)
+    if m: cur["schedule"] = m.group(1).strip(); continue
+if cur is not None: recs.append(cur)
+# r2 H-1: BOTH drift classes are reachable now — (a) lenient candidate records but zero
+# strict parses (opener dialect drifted), (b) strict records whose Name/Schedule fields
+# never matched (field grammar drifted; each rec carries id-only empties). A REAL record
+# always produces an indented Name: line, so a record with NO name is a parse failure,
+# never data.
+if lenient and not strict: raise SystemExit(1)        # opener drift: nothing parsed at all
+if any((not r["name"]) for r in recs): raise SystemExit(1)   # field drift: strict record missing its Name line
+print(json.dumps({"result": {"jobs": recs}}))') || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    chf_rc_write 1   # format drift: loud FAULT — never the empty-JSON masquerade
+    PARSE_RC=1; return 1
+  fi
+  printf '%s\n' "$tbl"
+  chf_rc_write 0; PARSE_RC=0; return 0
+}
+parse_fault_class() {  # parse_fault_class -> 1 (format drift) or 2 (surface failure) for the LAST listing fetch, WITHOUT re-fetching (r3 H-1/M-3: the class survives the listing $( ) subshells via chf-list-rc files; the default mirrors the historical drain-consistent classification: a fault with NO fresh class record = drift)
+  parse_rc_class
+  case "$PARSE_RC" in 2) echo 2;; *) echo 1;; esac
+}
+own_cron_jobs() {  # own_cron_jobs -> lines "<id> <name> <schedule>" for OWN jobs only (A8 H1, ocr r5: the $3 schedule token feeds cron_arm_confirm/reconcile_cron_state fired-one-shot classification; names never contain spaces). r3 H-1/M-3: the fault CLASS is announced on STDERR from the persisted fetch record ("PARSE-FAULT"/"PARSE-SURFACE-FAULT") so callers distinguish an EMPTY survey (legitimately no own jobs) from a FAULTED one AND name the class correctly — stdout stays the data channel.
+  local rows rc=0
+  rows=$(cron_list_normalized | python3 -c '
 import sys, json
 try: d = json.load(sys.stdin)
 except Exception: raise SystemExit(1)
@@ -561,7 +697,16 @@ if jobs is None: raise SystemExit(1)
 for j in jobs:
     name = j.get("name") or ""
     if name.startswith(sys.argv[1]): print("%s %s %s" % (j.get("id", ""), name, j.get("schedule", "")))
-' "$CRON_NAME_PREFIX"
+' "$CRON_NAME_PREFIX") || rc=$?   # r3: || capture — the class announcement below must run even under set -e callers
+  if [ -n "$rows" ]; then printf '%s\n' "$rows"; fi
+  if [ "$rc" -ne 0 ]; then
+    case "$(parse_fault_class)" in
+      1) echo "PARSE-FAULT: cron listing format drift (or unparsable records) — no own jobs reported" >&2;;
+      *) echo "PARSE-SURFACE-FAULT: cron listing fetch failed — no own jobs reported" >&2;;
+    esac
+    return "$rc"
+  fi
+  return 0
 }
 cron_arm_confirm() {  # cron_arm_confirm <expected-name> -> 0 iff a cron list parse finds it
   # ocr r3 low: EXACT name-field match — a substring match would let a sibling job whose name
@@ -845,6 +990,7 @@ reconcile_cron_state() {  # verify/arm the 11:01 return one-shot (dir 19: armed 
   # outcome prints its one-line verdict and returns 0.
   local want11="$CRON_NAME_PREFIX""return-1101" found when JOB_ID
   set +e
+  hermes_cron_surface   # cron-host-fix: feature-detect ONCE per invocation HERE (main shell — listing helpers run in $( ) subshells and cannot carry the cache); a usage-error rc 2 arms the HOST-table fallback for every later poll of this run
   found=$(own_cron_jobs 2>/dev/null | awk -v w="$want11" '$2 == w { print; exit }')   # ocr r3 low: exact name-field match
   # canon-fix M-3 (r2): LEGACY-PREFIX MIGRATION for in-place upgrades. Installs written under
   # the old regime resolved the canonical id through the AMBIENT FALLBACK "aro": this no-pin
@@ -866,7 +1012,7 @@ reconcile_cron_state() {  # verify/arm the 11:01 return one-shot (dir 19: armed 
     # id+name, so a two-field legacy row fed it an EMPTY schedule, fromisoformat('') raised,
     # IS_PAST fell back to 'future' and a FIRED legacy one-shot stayed 'present' forever
     # (dead-wake regression). The note loop/marker builder keep consuming id+name only.
-    LEGACY_TOKEN=$(cron_list_raw 2>/dev/null | python3 -c '
+    LEGACY_TOKEN=$(cron_list_normalized 2>/dev/null | python3 -c '
 import sys, json, re
 try: d = json.load(sys.stdin)
 except Exception: raise SystemExit(0)
@@ -936,7 +1082,31 @@ except Exception:
       echo "CRON: 11:01 return one-shot present ($found)"; set -e; return 0
     fi
   fi
-  echo "CRON: 11:01 return one-shot NOT present in cron list (list parse: $(own_cron_jobs >/dev/null 2>&1 && echo ok || echo FAULT — foreign jobs untouched, verdict below))"   # A8 H1: the $3 schedule token is consumed by classification only, never echoed (it may embed spaces)
+  # r2 H-1/M-1: the survey verdict names its fault class; a FAULTed survey exits fail-closed
+  # BEFORE the presence/arm lines (no listing re-fetch — the verdict is the announcement).
+  # r3 M-3/H-1: the verdict NAMES the class (format drift vs surface failure) — parse_fault_class
+  # recovers the class of the fetch that just FAULTed from the persisted chf-list-rc record
+  # (variable plumbing is subshell-dead by construction; see cron_list_normalized).
+  parse_rc_clear   # r3: an unambiguous window — only THIS verdict probe's fetch class can be read below
+  PARSE_FAULT=0
+  own_cron_jobs >/dev/null 2>/dev/null || PARSE_FAULT=1
+  if [ "$PARSE_FAULT" = "1" ]; then
+    if [ "$(parse_fault_class)" = "2" ]; then
+      echo "CRON: cron listing SURFACE FAULT (listing fetch failed) — verdict FAULT: survey fail-closed, 11:01 arm SKIPPED, foreign jobs untouched (operator warning, dir 19)"
+    else
+      echo "CRON: cron listing PARSE FAULT (format drift) — verdict FAULT: survey fail-closed, 11:01 arm SKIPPED, foreign jobs untouched (operator warning, dir 19)"
+    fi
+    set -e; return 0
+  fi
+  echo "CRON: 11:01 return one-shot NOT present in cron list (list parse: ok)"   # A8 H1: the $3 schedule token is consumed by classification only, never echoed (it may embed spaces); r2 H-1: an empty survey reaching this line is a CLEAN parse (FAULTed surveys exited above)
+  # r3b M stale cleanup: the verdict window is closed — sweep every chf-list-rc.* record owned
+  # by THIS uid with an mtime at-or-before THIS process's start (leaks from dead runs only;
+  # concurrent controllers have their own $$ keys and younger mtimes). BSD -newermt takes the
+  # captured wall-clock string directly — no anchor file to leak. Fail-soft: never a data-path
+  # abort; without a start timestamp (date failure) the sweep is skipped entirely.
+  if [ -n "$CHF_RC_START" ]; then
+    { find "$CHF_RC_DIR" -maxdepth 1 -name 'chf-list-rc.*' -user "$(id -u)" ! -name "$CHF_RC_BASE" ! -newermt "$CHF_RC_START" -delete 2>/dev/null; } || true
+  fi
   if [ "${INSTALL_TEST_MODE:-0}" = "1" ]; then
     echo "CRON: test mode: arm recorded in served marker only (no live cron)"
     # canon-fix r3 H-2: the marker RECORDS the canonical one-shot name it stands for (the
@@ -948,6 +1118,10 @@ except Exception:
   # M8 (ocr r4): an unparsable clock is an operator WARNING and an arm SKIP — never a garbage
   # "unparsable-clock" schedule forwarded to cron create (the leg is fail-soft by contract).
   when=$(window_next_applicable_workday) || { echo "CRON: next-workday clock unparsable — arm SKIPPED (operator warning, dir 19)"; set -e; return 0; }
+  # LIVE FACT B (18.12 11:01 CET repro, job 26fdbe2b9c25): the host DELIVERY FAILED on a
+  # bare/local deliver target ("'local' is not a known cron delivery target"). The arm ALWAYS
+  # creates the deliver target in the `platform:<chat_id>` form below — on this host deliver
+  # targets must be `platform:`-prefixed; never a bare/local form (tests never deliver for real).
   "$HERMES_BIN" cron create --name "$want11" \
     --timezone Europe/Warsaw --grace-minutes 5 --deliver "platform:$OWN_CHAT_ID" \
     "$when" "aro ${CANON_ID} reconcile tick: campaign id ${CANON_ID}" >/dev/null 2>&1
