@@ -28,7 +28,7 @@ ENV_FILE="$SERVED/campaign-chat.env"
 # INSTALL_TEST_MODE / ARO_RECONCILE_SKIP_CRON / SCHED_TZ must also be unset BEFORE sourcing —
 # ambient values must never satisfy or steer a pin (the header invariant); only the served
 # env file may set them.
-[ -f "$ENV_FILE" ] || { echo "FATAL: campaign-chat.env missing: $ENV_FILE" >&2; exit 2; }; unset CAMPAIGN_CHAT_ID ORCA_ASAR_DIR CHAT_SEND_JS ORCA_USER_DATA_PATH ORCA_CLI_PATH ORCA_RUNTIME_ID HERMES_STATE_DB HERMES_CHAT_ID CAMPAIGN_AUTO_PAUSE_TOKEN CAMPAIGN_HERMES_BIN CAMPAIGN_STATE_PATH INSTALL_TEST_MODE ARO_RECONCILE_SKIP_CRON SCHED_TZ ARO_CAMPAIGN_ID 2>/dev/null || true   # canon-fix: ARO_CAMPAIGN_ID is no longer read anywhere — ambient must never steer the canonical id (campaign_env/CRON_NAME_PREFIX/cron-create resolve from the SERVED CAMPAIGN_ID pin, else CAMPAIGN_CHAT_ID)
+[ -f "$ENV_FILE" ] || { echo "FATAL: campaign-chat.env missing: $ENV_FILE" >&2; exit 2; }; unset CAMPAIGN_CHAT_ID ORCA_ASAR_DIR CHAT_SEND_JS ORCA_USER_DATA_PATH ORCA_CLI_PATH ORCA_RUNTIME_ID HERMES_STATE_DB HERMES_CHAT_ID CAMPAIGN_AUTO_PAUSE_TOKEN CAMPAIGN_HERMES_BIN CAMPAIGN_STATE_PATH INSTALL_TEST_MODE ARO_RECONCILE_SKIP_CRON SCHED_TZ ARO_CAMPAIGN_ID ORCA_SESSION_DB 2>/dev/null || true   # canon-fix: ARO_CAMPAIGN_ID is no longer read anywhere — ambient must never steer the canonical id (campaign_env/CRON_NAME_PREFIX/cron-create resolve from the SERVED CAMPAIGN_ID pin, else CAMPAIGN_CHAT_ID)
 # M4 (ocr r4): HERMES_BIN is the sibling ambient leak of CAMPAIGN_HERMES_BIN (the resolution
 # below falls back to it) — unset so a stale ambient binary can never be executed.
 unset HERMES_BIN 2>/dev/null || true
@@ -185,6 +185,14 @@ esac
 # RESOLUTION_PIN: lookups key on sessions.chat_id — CAMPAIGN_CHAT_ID on gateway-routed chats; ACP-bridged chats use the gateway's OWN local-… id (HERMES_CHAT_ID).
 RESOLUTION_CHAT_ID="${HERMES_CHAT_ID:-$CAMPAIGN_CHAT_ID}"
 case "$RESOLUTION_CHAT_ID" in *[!A-Za-z0-9_-]*|"") echo "REFUSED: resolution chat id outside [A-Za-z0-9_-]+"; exit 3;; esac
+# fd r6 NO-BYPASS (operator rule): a BRIDGE SHAPE — the resolution pin differs from the
+# campaign pin (HERMES_CHAT_ID pinned to a different id) — is legitimate ONLY with a
+# provisioned_pair.json (its G1-G3 gate runs below, right after the durable resolution).
+# The legacy fallback stays EXACTLY the single-id gateway-routed shape (resolution ==
+# CAMPAIGN_CHAT_ID): those dirs keep today's behavior byte-identical, no new refusals.
+if [ -n "${HERMES_CHAT_ID:-}" ] && [ "$RESOLUTION_CHAT_ID" != "$CAMPAIGN_CHAT_ID" ] && [ ! -f "$SERVED/provisioned_pair.json" ]; then
+  echo "REFUSED: bridge shape (resolution $RESOLUTION_CHAT_ID != campaign pin $CAMPAIGN_CHAT_ID) without provisioned_pair.json — no send, no write"; exit 3
+fi
 resolve_session_id() {  # assignment SPLIT from local (local out=$(...) masks the sqlite3 exit — same trap as meta_value)
   local out
   out=$(printf ".param init\n.param set :chat '%s'\nSELECT id FROM sessions WHERE chat_id = :chat ORDER BY started_at DESC LIMIT 1;\n" "$RESOLUTION_CHAT_ID" \
@@ -196,6 +204,86 @@ SESSION_ID=$(resolve_session_id)
 # a DB-supplied id outside [A-Za-z0-9_-]+ is second-order injection — refuse (it keys every durable WHERE); the refusal names the id ACTUALLY searched.
 case "$SESSION_ID" in *[!A-Za-z0-9_-]*) echo "REFUSED: resolved session id outside [A-Za-z0-9_-]+"; exit 3;; esac
 [ -n "$SESSION_ID" ] || { echo "REFUSED: no session row resolves chat_id $RESOLUTION_CHAT_ID"; exit 3; }
+
+# --- fd r6 same-chat provisioned-pair gate (G1/G2/G3) ----------------------------
+# When <served>/provisioned_pair.json exists, BOTH ids are re-verified against LIVE
+# independent state BEFORE any mutation/send (F_D_samechat_ADDENDUM; authoritative chain
+# verified live 2026-12-19: orca agent_session_records.adopted_native_id (generated,
+# read here read-only) == gateway sessions.chat_id == route_chat_id). A cross-chat forgery
+# route(A)+send(B) fails structurally: B's orca record carries B's OWN gateway chat, never
+# A. Fail-closed (REFUSED exit 2/3, ZERO writes) on absence/mismatch/ambiguity — fail-soft
+# (L2) is NOT permitted here: a missing record ends availability, not correctness.
+# Legacy dirs WITHOUT the pair file never reach this block (backward compat, base contract).
+ORCA_SESSION_DB="${ORCA_SESSION_DB:-$HOME/Library/Application Support/orca/agent-session-domain.db}"   # served-pin optional (ORCA_SESSION_DB in campaign-chat.env, M4 hygiene: ambient unset before source); default = the live orca store
+pair_gate() {  # pair_gate <pair_json_path> -> sets PAIR_ROUTE_ID; 0 = verified, else FATAL(exit 2)/REFUSED(exit 3)
+  local pf="$1" route="" send="" pair_json="" n probe obs_sid obs_row rrow grow prow
+  PAIR_ROUTE_ID=""
+  printf -v pair_json '%s' "$(cat "$pf" 2>/dev/null)" || { echo "FATAL: pair file unreadable: $pf" >&2; return 2; }
+  [ -n "$pair_json" ] || { echo "FATAL: pair file empty: $pf" >&2; return 2; }
+  route=$(printf '%s' "$pair_json" | python3 -c 'import sys,json
+try: print(str(json.load(sys.stdin).get("route_chat_id") or ""))
+except Exception: raise SystemExit(1)') || { echo "REFUSED: provisioned_pair.json malformed (route_chat_id unreadable)"; return 3; }
+  send=$(printf '%s' "$pair_json" | python3 -c 'import sys,json
+try: print(str(json.load(sys.stdin).get("send_chat_id") or ""))
+except Exception: raise SystemExit(1)') || { echo "REFUSED: provisioned_pair.json malformed (send_chat_id unreadable)"; return 3; }
+  case "$route" in *[!A-Za-z0-9_-]*|"") echo "REFUSED: pair route_chat_id outside [A-Za-z0-9_-]+"; return 3;; esac
+  case "$send"  in *[!A-Za-z0-9_-]*|"") echo "REFUSED: pair send_chat_id outside [A-Za-z0-9_-]+"; return 3;; esac
+  # consistency: the pair must agree with the pins it claims to describe (T4).
+  [ "$route" = "$RESOLUTION_CHAT_ID" ] || { echo "REFUSED: pair route_chat_id $route != resolution pin $RESOLUTION_CHAT_ID"; return 3; }
+  [ "$send" = "$CAMPAIGN_CHAT_ID" ] || { echo "REFUSED: pair send_chat_id $send != campaign pin $CAMPAIGN_CHAT_ID"; return 3; }
+  # G2 route: the gateway sessions row for the route id MUST exist (read-only).
+  local grow n
+  grow=$(printf ".param init\n.param set :chat '%s'\nSELECT id FROM sessions WHERE chat_id = :chat ORDER BY started_at DESC LIMIT 1;\n" "$route" \
+    | sqlite3 "file:${HERMES_STATE_DB}?mode=ro" 2>/dev/null) \
+    || { echo "FATAL: pair gate: gateway sessions read failed" >&2; return 2; }
+  case "$grow" in *[!A-Za-z0-9_-]*|"") echo "REFUSED: pair gate: no gateway sessions row resolves route_chat_id $route (T2: the pair cannot outlive its state)"; return 3;; esac
+  # G1 send: the SEND side of the chain is the observed orca record ADOPTING the route
+  # (generated adopted_native_id == route; the record's session_id is the wrapper session
+  # bound to the addressed send target). Single-id pair (send == route, L1): the chain
+  # degenerates to the gateway-row equality G2 already verified — no orca record involved,
+  # nothing to forge there.
+  local probe=""
+  probe=$(printf '%s' "$pair_json" | python3 -c 'import sys,json
+try:
+    o=json.load(sys.stdin).get("provenance",{}).get("send_probe",{}) or {}
+    print(str(o.get("session_id") or ""))
+except Exception: raise SystemExit(1)') || { echo "REFUSED: provisioned_pair.json malformed (provenance.send_probe unreadable)"; return 3; }
+  case "$probe" in *[!0-9A-Za-z_-]*|"") echo "REFUSED: pair gate: provenance.send_probe.session_id malformed/absent — provisioning did not observe the send session"; return 3;; esac
+  if [ "$send" != "$route" ]; then
+    [ -f "$ORCA_SESSION_DB" ] || { echo "FATAL: pair gate: orca session db missing: $ORCA_SESSION_DB" >&2; return 2; }
+    n=$(printf ".param init\n.param set :sid '%s'\n.param set :route '%s'\nSELECT count(*) FROM agent_session_records WHERE session_id = :sid AND adopted_native_id = :route;\n" "$probe" "$route" \
+      | sqlite3 "file:${ORCA_SESSION_DB}?mode=ro" 2>/dev/null) \
+      || { echo "FATAL: pair gate: orca agent_session_records read failed" >&2; return 2; }
+    case "$n" in 1) ;; 0) echo "REFUSED: pair gate: orca session $probe does not adopt route $route — the same-chat chain does not close (route(A)+send(B) forgery fails here; L2 fail-closed)"; return 3;; *) echo "REFUSED: pair gate: ambiguous same-chat chain for route $route ($n records adopt it)"; return 3;; esac
+  fi
+  # G3 provenance: the pair's recorded observations must still match live state. The
+  # closure fact (probe record adopts route) was re-verified DIRECTLY above; what remains
+  # is the recorded SURFACE of the gateway observation: its row id, still bound to the
+  # route chat. A mismatch/absence is a lie between provisioning time and now -> REFUSED.
+  local obs_sid obs_row prow
+  prow=$(printf '%s' "$pair_json" | python3 -c 'import sys,json
+try:
+    o=json.load(sys.stdin).get("provenance",{}).get("gateway_row_seen",{}) or {}
+    print(str(o.get("chat_id") or "")); print(str(o.get("session_id") or ""))
+except Exception: raise SystemExit(1)') || { echo "REFUSED: provisioned_pair.json malformed (provenance.gateway_row_seen unreadable)"; return 3; }
+  obs_sid=$(printf '%s\n' "$prow" | sed -n 1p); obs_row=$(printf '%s\n' "$prow" | sed -n 2p)
+  case "$obs_sid" in "$route") ;; *) echo "REFUSED: pair gate: provenance gateway row chat_id '$obs_sid' != route_chat_id $route"; return 3;; esac
+  case "$obs_row" in *[!A-Za-z0-9_-]*|"") echo "REFUSED: pair gate: provenance gateway session_id malformed"; return 3;; esac
+  local rrow
+  rrow=$(printf ".param init\n.param set :sid '%s'\n.param set :chat '%s'\nSELECT count(*) FROM sessions WHERE id = :sid AND chat_id = :chat;\n" "$obs_row" "$route" \
+    | sqlite3 "file:${HERMES_STATE_DB}?mode=ro" 2>/dev/null) \
+    || { echo "FATAL: pair gate: gateway sessions row re-verify failed" >&2; return 2; }
+  [ "$rrow" = "1" ] || { echo "REFUSED: pair gate: provenance gateway row (session $obs_row) no longer matches live state"; return 3; }
+  PAIR_ROUTE_ID="$route"
+  return 0
+}
+if [ -f "$SERVED/provisioned_pair.json" ]; then
+  PAIR_ROUTE_ID=""
+  PGRC=0; pair_gate "$SERVED/provisioned_pair.json" || PGRC=$?
+  [ "$PGRC" = 2 ] && { echo "FATAL: provisioned_pair verification fault — fail-closed, no send, no write" >&2; exit 2; }
+  [ "$PGRC" = 0 ] || { echo "VERDICT: pair_refused"; exit 3; }
+  echo "PAIR: verified (route $PAIR_ROUTE_ID = send $CAMPAIGN_CHAT_ID, same-chat closure ok)"
+fi
 
 # meta_value: sqlite3 FAILURE (SQLITE_BUSY on concurrent gateway commits, lock, corruption) exits 2 — a failed read NEVER fails open as "absent" (would skip the foreign-timer guard / fake stop ALREADY); key bound via .param.
 meta_value() {  # meta_value <key> -> raw value or ""
