@@ -336,6 +336,13 @@ hermes_pair_for() {  # hermes_pair_for <resolution_id>
   gw_row="$(printf '%s' "$gw_row" | tail -n 1)"
   [ -n "$gw_row" ] || { echo "FATAL: hermes_pair_for: no gateway sessions row for chat_id $route" >&2; exit 2; }
   [ -n "$probe" ] || { echo "FATAL: hermes_pair_for: no orca record adopts $route" >&2; exit 2; }
+  # r6 round3 Class 1: the controller unsets ambient ORCA_SESSION_DB before sourcing and
+  # defaults the pin to the LIVE orca store (campaign_controller.sh ~:217) — the gate's G1
+  # then re-verifies the probe record against the WRONG store and refuses ("orca session
+  # orca-sess-xyz does not adopt route local-xyz"). Pin THIS fixture's ROOT-wide store
+  # into the served env (idempotent; new_fixture rewrites the file each fixture, the grep
+  # guard keeps repeat calls append-free), so provisioning and the gate read the same records.
+  grep -q '^ORCA_SESSION_DB=' "$S/campaign-chat.env" || printf "ORCA_SESSION_DB='%s'\n" "$FXORCA" >> "$S/campaign-chat.env"
   printf '{"campaign_id": "%s", "route_chat_id": "%s", "send_chat_id": "%s", "provisioned_at": "2026-12-19T00:00:00Z", "provenance": {"gateway_row_seen": {"chat_id": "%s", "session_id": "%s", "platform": "local"}, "send_probe": {"session_id": "%s"}}}\n' \
     "$campaign" "$route" "$campaign" "$route" "$gw_row" "$probe" > "$S/provisioned_pair.json"
 }
@@ -553,6 +560,10 @@ new_fixture "" ""
 sed -i '' "s/CAMPAIGN_CHAT_ID='test-chat'/CAMPAIGN_CHAT_ID='test-chat'\nHERMES_CHAT_ID='local-xyz'/" "$S/campaign-chat.env"
 sqlite3 "$FXSTATE" "INSERT INTO sessions VALUES('local-xyz', 'local-xyz', 1.0);" \
   "INSERT INTO state_meta VALUES('loop:local-xyz', '{\"prompt\": \"p\", \"status\": \"active\", \"interval_seconds\": 60}');"
+# r6 round3 Class 2: re-snapshot AFTER this cell's seeded rows — the guard asserts the
+# REFUSAL mutates nothing, so its baseline must include everything seeded pre-run (the
+# new_fixture-time snapshot pre-dated the INSERTs and made the delta a harness artifact).
+FKSTATE_SNAPSHOT=$(sqlite3 "$FXSTATE" "SELECT key||'='||value FROM state_meta ORDER BY key;")
 LOG="$ROOT/nobypass-log"; rm -f "$LOG"
 FK_NODE_LOG="$LOG" run_cc "$S" status
 assert "nobypass_no_pair_refused_exit3" 3 "$RC" "$OUT"
