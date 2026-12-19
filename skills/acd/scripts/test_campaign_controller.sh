@@ -311,6 +311,35 @@ exit 2
 FH
 chmod +x "$BIN/fake-hermes"
 
+# --- fd r6 round2: ROOT-wide fixture orca store + bridge-pair planter ----------------
+# Bridge-shape fixture cells (HERMES_CHAT_ID pinned != CAMPAIGN_CHAT_ID) need the same
+# live-verified same-chat chain the controller's pair gate re-checks (G1): an orca
+# agent_session_records row whose GENERATED adopted_native_id == the resolution pin.
+# One shared store under $ROOT, opened READ-ONLY by the controller — no live store touched.
+FXORCA="$ROOT/agent-session-domain.db"
+sqlite3 "$FXORCA" "CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, record_json TEXT NOT NULL, adopted_native_id TEXT GENERATED ALWAYS AS (CASE WHEN json_valid(record_json) THEN COALESCE(json_extract(record_json,'\$.providerHandleChain[#-1].handle.nativeId'), json_extract(record_json,'\$.providerHandleChain[#-1].handle.sessionId'), json_extract(record_json,'\$.providerHandleChain[#-1].handle.threadId')) END) VIRTUAL);" \
+  "INSERT INTO agent_session_records VALUES('orca-sess-xyz', '{\"providerHandleChain\": [{\"handle\": {\"nativeId\": \"local-xyz\"}}]}');" \
+  "INSERT INTO agent_session_records VALUES('orca-sess-nomatch', '{\"providerHandleChain\": [{\"handle\": {\"nativeId\": \"local-nomatch\"}}]}');"
+
+# hermes_pair_for <resolution-id> — plant a VALID provisioned_pair.json in $S for the
+# CURRENT fixture: route = resolution pin, send = the served CAMPAIGN_CHAT_ID (the gate's
+# T4), probe = the wrapper record whose adopted_native_id == route (G1), provenance =
+# the fixture's gateway row (G3). Harness-only provisioning: the controller stays
+# consume-only (test_pair_ab.sh's controller_consumes_only guard keeps that contract).
+hermes_pair_for() {  # hermes_pair_for <resolution_id>
+  local route="$1" campaign gw_row probe
+  campaign="$(sed -n "s/^CAMPAIGN_CHAT_ID='\(.*\)'\$/\1/p" "$S/campaign-chat.env")"
+  gw_row=$(printf ".param init\n.param set :chat '%s'\nSELECT id FROM sessions WHERE chat_id = :chat ORDER BY started_at DESC LIMIT 1;\n" "$route" \
+    | sqlite3 "$FXSTATE" 2>/dev/null) || { echo "FATAL: hermes_pair_for: gateway sessions read failed" >&2; exit 2; }
+  probe=$(printf ".param init\n.param set :route '%s'\nSELECT session_id FROM agent_session_records WHERE adopted_native_id = :route;\n" "$route" \
+    | sqlite3 "$FXORCA" 2>/dev/null) || { echo "FATAL: hermes_pair_for: orca records read failed" >&2; exit 2; }
+  gw_row="$(printf '%s' "$gw_row" | tail -n 1)"
+  [ -n "$gw_row" ] || { echo "FATAL: hermes_pair_for: no gateway sessions row for chat_id $route" >&2; exit 2; }
+  [ -n "$probe" ] || { echo "FATAL: hermes_pair_for: no orca record adopts $route" >&2; exit 2; }
+  printf '{"campaign_id": "%s", "route_chat_id": "%s", "send_chat_id": "%s", "provisioned_at": "2026-12-19T00:00:00Z", "provenance": {"gateway_row_seen": {"chat_id": "%s", "session_id": "%s", "platform": "local"}, "send_probe": {"session_id": "%s"}}}\n' \
+    "$campaign" "$route" "$campaign" "$route" "$gw_row" "$probe" > "$S/provisioned_pair.json"
+}
+
 OUT=""; RC=""; FXSTATE=""; S=""; FKSTATE_SNAPSHOT=""
 
 run_cc() {  # run_cc <served> <args...> -> sets globals RC (exit code) and OUT (output).
@@ -508,11 +537,29 @@ sed -i '' "s/CAMPAIGN_CHAT_ID='test-chat'/CAMPAIGN_CHAT_ID='test-chat'\nHERMES_C
 sqlite3 "$FXSTATE" "INSERT INTO sessions VALUES('local-xyz', 'local-xyz', 1.0);" \
   "INSERT INTO state_meta VALUES('loop:local-xyz', '{\"prompt\": \"p\", \"status\": \"active\", \"interval_seconds\": 60}');"
 # fd r6: HERMES_CHAT_ID pin = bridge shape -> the controller now REQUIRES a valid
-# provisioned_pair.json (single-id pair: the gateway row is the closure, L1).
-printf '{"campaign_id": "test-chat", "route_chat_id": "local-xyz", "send_chat_id": "local-xyz", "provisioned_at": "2026-12-19T00:00:00Z", "provenance": {"gateway_row_seen": {"chat_id": "local-xyz", "session_id": "local-xyz", "platform": "local"}}}' > "$S/provisioned_pair.json"
+# provisioned_pair.json (round-2 alignment: a REAL bridge pair — route = resolution pin
+# local-xyz, send = the CAMPAIGN pin test-chat, probe = the wrapper record adopting
+# local-xyz in the ROOT-wide fixture orca store; a single-id pair fails the gate's T4).
+hermes_pair_for local-xyz
 run_cc "$S" status
 assert "hermes_chat_id_resolves_session" 0 "$RC" "$OUT"
 assert "hermes_chat_id_rows_loop_active" "ROWS: loop=active legacy=absent" "$(printf '%s' "$OUT" | grep '^ROWS:')"
+assert_contains "hermes_chat_id_pair_verified" "PAIR: verified (route local-xyz = send test-chat" "$OUT"
+
+# fd r6 NO-BYPASS (operator rule), in-suite negative leg (mirror of test_pair_ab.sh's
+# nobypass case): the SAME bridge shape WITHOUT provisioned_pair.json must REFUSE
+# (exit 3) before any read-path work — zero sends, zero durable writes.
+new_fixture "" ""
+sed -i '' "s/CAMPAIGN_CHAT_ID='test-chat'/CAMPAIGN_CHAT_ID='test-chat'\nHERMES_CHAT_ID='local-xyz'/" "$S/campaign-chat.env"
+sqlite3 "$FXSTATE" "INSERT INTO sessions VALUES('local-xyz', 'local-xyz', 1.0);" \
+  "INSERT INTO state_meta VALUES('loop:local-xyz', '{\"prompt\": \"p\", \"status\": \"active\", \"interval_seconds\": 60}');"
+LOG="$ROOT/nobypass-log"; rm -f "$LOG"
+FK_NODE_LOG="$LOG" run_cc "$S" status
+assert "nobypass_no_pair_refused_exit3" 3 "$RC" "$OUT"
+assert_contains "nobypass_no_pair_reason" "bridge shape" "$OUT"
+assert "nobypass_no_pair_zero_send" "1" "$(send_logged "$LOG")"
+assert "nobypass_no_pair_state_untouched" "same" \
+  "$([ "$(sqlite3 "$FXSTATE" "SELECT key||'='||value FROM state_meta ORDER BY key;")" = "$FKSTATE_SNAPSHOT" ] && echo same || echo changed)"
 
 # MEDIUM-2 regression: the no-row refusal must name the id ACTUALLY searched —
 # the RESOLUTION id (HERMES_CHAT_ID), never the campaign pin.
@@ -1970,8 +2017,9 @@ new_fixture "" ""
 LOG="$ROOT/lig-a12-hermlog"; rm -f "$LOG"
 sed -i '' "s/CAMPAIGN_CHAT_ID='test-chat'/CAMPAIGN_CHAT_ID='test-chat'\nHERMES_CHAT_ID='local-xyz'/" "$S/campaign-chat.env"
 sqlite3 "$FXSTATE" "INSERT INTO sessions VALUES('local-xyz', 'local-xyz', 1.0);" "INSERT INTO gateway_routing(scope, session_key, entry_json, updated_at) VALUES('', 'agent:main:local:dm:local-xyz', '{\"active_turn_started_at\": null, \"active_turn_token\": null}', 1.0);"
-# fd r6: bridge shape requires the pair (single-id; the gateway row is the closure).
-printf '{"campaign_id": "test-chat", "route_chat_id": "local-xyz", "send_chat_id": "local-xyz", "provisioned_at": "2026-12-19T00:00:00Z", "provenance": {"gateway_row_seen": {"chat_id": "local-xyz", "session_id": "local-xyz", "platform": "local"}}}' > "$S/provisioned_pair.json"
+# fd r6: bridge shape requires the pair (round-2: VALID bridge pair via hermes_pair_for —
+# route = local-xyz, send = the campaign pin, probe = the adopting orca wrapper record).
+hermes_pair_for local-xyz
 set_idle_fixture
 FK_SHOW_NOJOURNAL=1 FK_NODE_LOG="$LOG" FK_DB="$FXSTATE" \
 FK_MUTATE_DB="loop:local-xyz|prompt|@WIRE_PROMPT" \
@@ -1981,6 +2029,20 @@ assert "lig_realshape_hermes_id_fallback_send_exit0" 0 "$RC" "$OUT"
 assert "lig_realshape_hermes_id_send_happened" 0 "$(send_logged "$LOG")"
 assert "lig_realshape_hermes_id_row_active" active "$(sqlite3 "$FXSTATE" "SELECT json_extract(value,'\$.status') FROM state_meta WHERE key='loop:local-xyz';")"
 
+# fd r6 NO-BYPASS (operator rule) on the ARming path: the same bridge fixture with the
+# pair file removed -> REFUSED exit 3 BEFORE any send or durable write (in-suite mirror
+# of test_pair_ab.sh's nobypass case; the valid pair above is the positive control).
+rm -f "$S/provisioned_pair.json"
+NSEND_BEFORE=$(wc -l < "$LOG" 2>/dev/null || echo 0)
+FK_SHOW_NOJOURNAL=1 FK_NODE_LOG="$LOG" FK_DB="$FXSTATE" \
+FK_MUTATE_DB="loop:local-xyz|prompt|@WIRE_PROMPT" \
+FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+run_cc "$S" set --idle-gated "$INSTR" 1m
+assert "nobypass_arm_refused_exit3" 3 "$RC" "$OUT"
+assert_contains "nobypass_arm_refused_reason" "bridge shape" "$OUT"
+assert "nobypass_arm_no_new_send" "$NSEND_BEFORE" "$(wc -l < "$LOG" 2>/dev/null || echo 0)"
+assert_contains "nobypass_arm_row_untouched" '"status": "active"' "$(sqlite3 "$FXSTATE" "SELECT value FROM state_meta WHERE key='loop:local-xyz';")"
+
 # ... and WITHOUT the local row the fallback must stay a hold (needle matched nothing)
 INSTR=$(instr_for a12herm2)
 new_fixture "" ""
@@ -1988,9 +2050,11 @@ seed_lease -30
 LOG="$ROOT/lig-a12-herm2log"; rm -f "$LOG"
 sed -i '' "s/CAMPAIGN_CHAT_ID='test-chat'/CAMPAIGN_CHAT_ID='test-chat'\nHERMES_CHAT_ID='local-nomatch'/" "$S/campaign-chat.env"
 sqlite3 "$FXSTATE" "INSERT INTO sessions VALUES('local-nomatch', 'local-nomatch', 1.0);"
-# fd r6: bridge shape requires the pair (single-id) — the cell's intent (S2 fallback hold
-# when the routing row needle matches nothing) stays intact past the pair gate.
-printf '{"campaign_id": "test-chat", "route_chat_id": "local-nomatch", "send_chat_id": "local-nomatch", "provisioned_at": "2026-12-19T00:00:00Z", "provenance": {"gateway_row_seen": {"chat_id": "local-nomatch", "session_id": "local-nomatch", "platform": "local"}}}' > "$S/provisioned_pair.json"
+# fd r6: bridge shape requires the pair (round-2: VALID bridge pair for THIS cell's pin —
+# route = local-nomatch, send = the campaign pin, probe = the record adopting it). The
+# cell's intent — S2 fallback hold when the routing row needle matches nothing — stays
+# intact past the pair gate.
+hermes_pair_for local-nomatch
 seed_route_row   # row exists ONLY for local-abc — local-nomatch has none
 set_idle_fixture
 FK_SHOW_REALSHAPE=1 FK_NODE_LOG="$LOG" run_cc "$S" set --idle-gated "$INSTR" 1m
