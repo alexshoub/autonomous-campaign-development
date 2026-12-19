@@ -2073,13 +2073,20 @@ assert "nobypass_arm_no_new_send" "$NSEND_BEFORE" "$(wc -l < "$LOG" 2>/dev/null 
 # assertion is format-agnostic; wrong/missing/unparseable still FAIL.
 assert "nobypass_arm_row_untouched" active "$(json_field_eq "$(sqlite3 "$FXSTATE" "SELECT value FROM state_meta WHERE key='loop:local-xyz';")" status)"
 
-# micro negative block: the SAME parser, five fixture rows — value/field/format outcomes.
+# micro block: the SAME parser, five fixture rows — value/field/format outcomes, judged
+# through ONE decision wrapper that reproduces the main check's rule verbatim
+# ( [ "$(json_field_eq "$ROW" status)" = "active" ] ). The three negative legs assert
+# `refused`: a passing refusal assertion proves the validator refuses — counted
+# normally by the suite (no exclusion, no masking).
 json_row() { sqlite3 "$FXSTATE" "SELECT '$1'"; }
-assert "json_field_eq_spaced_active_accept" active "$(json_field_eq "$(json_row '{ "prompt": "p", "status": "active", "interval_seconds": 60 }')" status)"
-assert "json_field_eq_compact_active_accept" active "$(json_field_eq "$(json_row '{"prompt":"p","status":"active","interval_seconds":60}')" status)"
-assert "json_field_eq_status_paused_mismatch" active "$(json_field_eq "$(json_row '{"prompt":"p","status":"paused","interval_seconds":60}')" status)"
-assert "json_field_eq_no_status_field_fails" active "$(json_field_eq "$(json_row '{"prompt":"p","interval_seconds":60}')" status)"
-assert "json_field_eq_invalid_json_fails" active "$(json_field_eq "$(json_row 'not-json{')" status)"
+validation_decision() {  # validation_decision <json> -> accepted | refused
+  [ "$(json_field_eq "$1" status)" = "active" ] && echo accepted || echo refused
+}
+assert "json_field_eq_spaced_active_accept" accepted "$(validation_decision "$(json_row '{ "prompt": "p", "status": "active", "interval_seconds": 60 }')")"
+assert "json_field_eq_compact_active_accept" accepted "$(validation_decision "$(json_row '{"prompt":"p","status":"active","interval_seconds":60}')")"
+assert "json_field_eq_status_paused_mismatch" refused "$(validation_decision "$(json_row '{"prompt":"p","status":"paused","interval_seconds":60}')")"
+assert "json_field_eq_no_status_field_fails" refused "$(validation_decision "$(json_row '{"prompt":"p","interval_seconds":60}')")"
+assert "json_field_eq_invalid_json_fails" refused "$(validation_decision "$(json_row 'not-json{')")"
 
 # ... and WITHOUT the local row the fallback must stay a hold (needle matched nothing)
 INSTR=$(instr_for a12herm2)
