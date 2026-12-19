@@ -4981,13 +4981,84 @@ assert "chf_empty_rc" 0 "$RC" "$(tail -n 3 "$ROOT/chf-empty.out")"
 assert_contains "chf_empty_clean_parse" "list parse: ok" "$(cat "$ROOT/chf-empty.out")"
 assert_contains "chf_empty_testmode_arm" "test mode: arm recorded in served marker only" "$(cat "$ROOT/chf-empty.out")"
 
+# (chf-leak-arm, MEDIUM r2) ARM-PATH NO-LEAK leg: a LIVE arm reconcile (no INSTALL_TEST_MODE —
+# create + confirm both fire, like the chf-h3 leg) must leave NO owned chf-list-rc.* record in
+# its sandbox. Pre-fix, the arm-confirm listing (cron_arm_confirm at the reconcile tail) was a
+# POST-sweep fetch: the r3b sweep exempts this run's own $$ key, so the confirm's freshly
+# published class record survived the leg — the asymmetry the coordinator fence caught at
+# 4caaf67 (chf_rca_record_published expected 0 got 1). The controller now runs
+# rc_clear_after_fetch (parse_rc_clear) after every post-fetch exit, so the owned count is 0.
+# PID-known wrapper (M-2 pattern): exec preserves the wrapper's pid, so every fetch record of
+# this run lands at "$sandbox/chf-list-rc.<that-pid>" — a pre-fix controller ends the run with
+# exactly that file present (count 1), a fixed one with none (count 0). Leg-start -newer guard
+# makes the count immune to records from earlier runs sharing the sandbox dir.
+CHF_LEAK_SB="$(mktemp -d "$ROOT/chf-leak-sandbox.XXXXXXXX")" || { echo "FATAL: chf-leak sandbox mktemp failed"; exit 2; }
+CHF_LEAK_T0="$(mktemp)"; touch "$CHF_LEAK_T0"   # leg-start marker for the -newer count
+recon_reset
+INSTR=$(instr_for chfleakarm)
+new_fixture "" ""
+seed_state_lifecycle executing test-chat
+canon_canon_env test-chat ""
+printf '{"campaign_id": "test-chat", "created_at": "2026-12-16T00:00:00Z"}' > "$S/ownership_stamp.json"
+printf '{"campaign_id": "test-chat"}' > "$S/cron_identity.json"
+cat > "$BIN/hermes-chfleakarm" <<LK
+#!/bin/bash
+CALLS="$ROOT/chf-calls"
+ARMED="$ROOT/chf-armed"
+printf '%s\n' "\$*" >> "\$CALLS"
+case "\$*" in
+  *"cron list --json"*)
+    echo "usage: hermes [-h] [--version] [-z PROMPT] [--provider PROVIDER] [-t TOOLSETS] [--resume SESSION] [--cli] [--dev]" >&2
+    exit 2;;
+  *"cron list"*)
+    if [ -f "\$ARMED" ]; then
+      printf '  d1d1d1d1d1d1 [active]\n    Name:      aro-test-chat-return-1101\n    Schedule:  30 5 19 12 *\n    Next run:  2026-12-19T05:30:00+01:00\n'
+    else
+      printf '  9f9f9f9f9f9f [active]\n    Name:      someone-elses-job\n    Schedule:  0 9 * * *\n    Next run:  2026-12-21T09:00:00+01:00\n'
+    fi
+    exit 0;;
+  *"cron create"*) : > "\$ARMED"; printf '{"result": "created"}\n'; exit 0;;
+esac
+echo "FATAL: unexpected hermes call: \$*" >&2
+exit 2
+LK
+chmod +x "$BIN/hermes-chfleakarm"
+bash -n "$BIN/hermes-chfleakarm" || { echo "FATAL: fake hermes-chfleakarm fails to parse"; exit 2; }
+printf "CAMPAIGN_HERMES_BIN='%s'\n" "$BIN/hermes-chfleakarm" >> "$S/campaign-chat.env"
+rm -f "$ROOT/chf-calls" "$ROOT/chf-armed" "$S/.cron_1101_armed" "$S/.cron_legacy_migration_noted"
+FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+  FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+  SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 recon_env bash -c 'export TMPDIR="$5"
+echo $$ > "$4"
+exec "$2" "$3" reconcile session "$1" 1m' _ "$INSTR" "$CC" "$S" "$CHF_LEAK_SB/chf-leak.pid" "$CHF_LEAK_SB" > "$ROOT/chf-leak-arm.out" 2>&1; RC=$?
+assert "chf_leak_arm_rc" 0 "$RC" "$(tail -n 3 "$ROOT/chf-leak-arm.out")"
+assert_contains "chf_leak_arm_confirmed" "11:01 return one-shot ARMED + installation confirmed" "$(cat "$ROOT/chf-leak-arm.out")" "the leg exercised the LIVE arm path (create + confirm fired, no INSTALL_TEST_MODE) — the no-leak claim below is about the arm reconcile"
+assert "chf_leak_arm_created_once" "1" "$(CHF_N=$(grep -c 'cron create' "$ROOT/chf-calls" 2>/dev/null); echo "${CHF_N:-0}")" "exactly one cron create — the arm/confirm tail (the post-sweep fetch the fix clears) really ran"
+CHF_LEAK_N=$(find "$CHF_LEAK_SB" -maxdepth 1 -name 'chf-list-rc.*' -user "$(id -u)" -newer "$CHF_LEAK_T0" 2>/dev/null | wc -l | tr -d ' ')
+assert "chf_leak_arm_record_published" "0" "${CHF_LEAK_N:-0}" "MEDIUM r2 NO-LEAK: a live arm-path reconcile must leave NO owned chf-list-rc.* record in its sandbox (pre-fix: the arm-confirm listing is a POST-sweep fetch — the sweep exempts this run's \$\$ key, so the confirm's class record survived; count>0 = leak)"
+rm -f "$CHF_LEAK_T0" 2>/dev/null || true
+rm -rf "$CHF_LEAK_SB" 2>/dev/null || true
+
 # (chf-rc-a, r3c M-2a) HEALTHY-HOST RECORD PATH (r3b M coverage): with chf-list-rc.* records
 # PLANTED in the controller's CHF_RC_DIR — one STALE (touched to 2001: a dead-run leak) and
 # one FRESH (a concurrent healthy run's younger-mtime record) — a healthy verdict run must
 # parse clean, arm, sweep EXACTLY the stale leak, and publish its own $$-keyed class record
 # (content 0). A foreign-OWNED planted record (chown via root/sudo when available) must be
 # ignored by the read gate AND stand through the uid-filtered sweep.
-CHF_RCDIR="$(cd "${TMPDIR:-/tmp}" 2>/dev/null && pwd -P)"
+# MEDIUM M-1 (test-only): the plants AND the controller run below target a PER-RUN mktemp
+# SANDBOX instead of the real shared ${TMPDIR:-/tmp} (573 stale records at fix time; a
+# concurrent controller between plant and assert shifted the sweep counts — 98 vs 6
+# observed). The controller resolves CHF_RC_DIR from its INHERITED TMPDIR
+# (campaign_controller.sh:571; the served env file never touches TMPDIR on this path), so
+# the wrapper exports TMPDIR=$CHF_SANDBOX for the invocation and EVERY record write lands
+# in the sandbox; the leg removes the sandbox WHOLE (rm -rf) and the suite's own EXIT trap
+# removes $ROOT (the sandbox's parent) even on interrupt — a killed run leaves at most one
+# sandbox that nothing reads. NO fixed record name is ever created in a shared dir.
+CHF_SANDBOX="$(mktemp -d "$ROOT/chf-rc-sandbox.XXXXXXXX")" || { echo "FATAL: chf-rc sandbox mktemp failed"; exit 2; }
+CHF_RCDIR="$CHF_SANDBOX"
+CHF_RCDIR_PHYS="$(cd "$CHF_SANDBOX" 2>/dev/null && pwd -P)"   # find must be handed the PHYSICAL path (the /tmp-symlink lesson, r3b M)
+CHF_REALDIR="$(cd "${TMPDIR:-/tmp}" 2>/dev/null && pwd -P)"
+CHF_RCA_T0="$(mktemp)"; touch "$CHF_RCA_T0"   # leg-start marker for the real-dir isolation assert below
 CHF_MYUID="$(id -u)"
 : > "$CHF_RCDIR/chf-list-rc.rcastale"; touch -t 200101010000 "$CHF_RCDIR/chf-list-rc.rcastale" 2>/dev/null || true
 : > "$CHF_RCDIR/chf-list-rc.rcafresh"; touch -t 203101010000 "$CHF_RCDIR/chf-list-rc.rcafresh" 2>/dev/null || true   # FUTURE mtime: the sweep's cutoff is THIS process's start, so only a YOUNGER record models a live concurrent run (a pre-start file is a leak by definition and must sweep)
@@ -4996,8 +5067,10 @@ CHF_ROOT_OK=0
 if [ "$CHF_ROOT_OK" = "0" ] && command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then CHF_ROOT_OK=1; fi
 if [ "$CHF_ROOT_OK" = "1" ]; then
   printf '2\n' > "$CHF_RCDIR/chf-list-rc.rcafor"   # worst-case content: the class a hostile planter would want read
+  touch -t 203101010001 "$CHF_RCDIR/chf-list-rc.rcafor" 2>/dev/null || { touch -d '2031-01-01 00:00:01' "$CHF_RCDIR/chf-list-rc.rcafor" 2>/dev/null || true; }   # FUTURE mtime: a hostile plant YOUNGER than the sweep cutoff (a live concurrent planter) must STAND — rootless (self-owned) this pins the -newermt spare; under root/sudo the chown below additionally pins the -user filter
   chown nobody "$CHF_RCDIR/chf-list-rc.rcafor" 2>/dev/null || sudo -n chown nobody "$CHF_RCDIR/chf-list-rc.rcafor" 2>/dev/null || CHF_ROOT_OK=0
 fi
+CHF_SCHED_QUIESCE() { pkill -HUP -f "install_scheduler.sh $ROOT" 2>/dev/null; sleep 2; }   # r2-fix: leftover detached schedulers from earlier legs tick with the REAL TMPDIR — a tick landing inside a realdir-isolation assert window shifts its count (run3 got 4). HUP them and let any in-flight controller settle (it self-clears its record) before the leg snapshots.
 recon_reset
 INSTR=$(instr_for chfrc-a)
 new_fixture "" ""
@@ -5027,24 +5100,51 @@ chmod +x "$BIN/hermes-chfrc-a"
 bash -n "$BIN/hermes-chfrc-a" || { echo "FATAL: fake hermes-chfrc-a fails to parse"; exit 2; }
 printf "CAMPAIGN_HERMES_BIN='%s'\n" "$BIN/hermes-chfrc-a" >> "$S/campaign-chat.env"
 rm -f "$ROOT/chf-calls" "$S/.cron_1101_armed" "$S/.cron_legacy_migration_noted"
+# PID-KNOWN WRAPPER (M-2): bash -c records its own pid, then EXECs the controller — exec
+# preserves the pid, so the controller's $$ equals the pidfile content and this leg (and
+# the chf_rcpos_/chf_rcneg_ controls below) can address the EXACT
+# "$CHF_RC_DIR/chf-list-rc.$$" targets parse_rc_class reads. TMPDIR is exported INSIDE the
+# wrapper so the controller (post-exec) resolves CHF_RC_DIR to the sandbox.
 FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
   FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
-  SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 recon_env "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/chf-rca.out" 2>&1; RC=$?
+  SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 recon_env bash -c 'export TMPDIR="$5"
+echo $$ > "$4"
+exec "$2" "$3" reconcile session "$1" 1m' _ "$INSTR" "$CC" "$S" "$CHF_SANDBOX/chf-rca.pid" "$CHF_SANDBOX" > "$ROOT/chf-rca.out" 2>&1; RC=$?
 assert "chf_rca_rc" 0 "$RC" "$(tail -n 3 "$ROOT/chf-rca.out")"
 assert_contains "chf_rca_clean_parse" "list parse: ok" "$(cat "$ROOT/chf-rca.out")" "a healthy listing with planted chf-list-rc.* records present must still parse ok (the record path never corrupts the verdict)"
 assert_contains "chf_rca_testmode_arm" "test mode: arm recorded in served marker only" "$(cat "$ROOT/chf-rca.out")" "the healthy verdict arms through the record-path machinery"
 assert "chf_rca_stale_swept" "0" "$([ -e "$CHF_RCDIR/chf-list-rc.rcastale" ] && echo 1 || echo 0)" "the stale owned leak (mtime << process start) must be swept by the r3b cleanup"
 assert "chf_rca_fresh_stands" "1" "$([ -e "$CHF_RCDIR/chf-list-rc.rcafresh" ] && echo 1 || echo 0)" "a concurrent run's younger-mtime record must STAND (only dead-run leaks are swept)"
-CHF_LEG_T0=$(mktemp); touch "$CHF_LEG_T0"
-CHF_OWN_ZERO=$(find "$CHF_RCDIR" -maxdepth 1 -name 'chf-list-rc.*' -user "$CHF_MYUID" -newer "$CHF_LEG_T0" -exec grep -l '^0$' {} + 2>/dev/null | wc -l | tr -d ' ')
-rm -f "$CHF_LEG_T0"
-assert "chf_rca_record_published" "0" "${CHF_OWN_ZERO:-0}" "published-then-cleaned contract: a healthy run's class-0 record is REMOVED by parse_rc_clear before the verdict probe (controller :1090) — so NO owned class-0 records written after leg start may remain; their presence would mean a record leak, not a missing publication (publication itself is pinned by the fault-class legs reading planted records)"
+# chf_rca_record_published (r3c; MEDIUM r4 observability): a healthy run PUBLISHES its own
+# class-0 record (chf_rc_write) and parse_rc_clear REMOVES it before the verdict probe
+# (controller :1090) — the healthy path therefore leaves NO owned record, and publication
+# itself is invisible on this leg. It is pinned by ASYMMETRY against the pre-planted STALE
+# (mtime 2001 << the wrapper controller's CHF_RC_START) class-0 record: fetches STOMP
+# chf-list-rc.$$ (chf_rc_write: rm -f + ln onto the $$ name), so ANY fetch this run would
+# have DESTROYED the stale plant before parse_rc_clear deleted it. The plant surviving with
+# content 0 PROVES zero fetch-record writes happened in this window — i.e. the healthy
+# run's own publication-then-clear left nothing (a controller that stopped publishing-or-
+# clearing, or one whose record write grew teeth and aborted the fetch, flips this to 1).
+# (Direct read observability: chf_rcpos_read_applied below; the fault legs chf_h4-h6 pin
+# the planted-record-read path end to end.)
+CHF_OWN_ZERO=$(find "$CHF_RCDIR_PHYS" -maxdepth 1 -name 'chf-list-rc.*' -user "$CHF_MYUID" ! -name 'chf-list-rc.rcafresh' ! -name 'chf-list-rc.rcafor' -newer "$CHF_RCA_T0" -exec grep -l '^0$' {} + 2>/dev/null | wc -l | tr -d ' ')
+assert "chf_rca_record_published" "0" "${CHF_OWN_ZERO:-0}" "published-then-cleaned contract, observable: the pre-planted STALE class-0 record must SURVIVE untouched (any fetch-record write stomps the \$\$ name, parse_rc_clear then deletes it) — count>0 means a record was written or left behind in the verdict window (a leak, or a stopped publication/clear)"
 if [ "$CHF_ROOT_OK" = "1" ]; then
-  assert "chf_rca_foreign_stands" "1" "$([ -e "$CHF_RCDIR/chf-list-rc.rcafor" ] && echo 1 || echo 0)" "the foreign-owned planted record must STAND (the sweep's -user filter matches owned records only); the verdict above stayed clean — NOTE this pins the sweep filter + verdict hygiene, NOT the read gate itself (parse_rc_class only opens the \$\$-keyed name, so a non-numeric plant is never read)"
+  assert "chf_rca_foreign_stands" "1" "$([ -e "$CHF_RCDIR/chf-list-rc.rcafor" ] && echo 1 || echo 0)" "the hostile planted record must STAND (root/sudo: foreign-OWNED, the sweep's -user filter never matches it; rootless: self-owned with a FUTURE mtime, spared by the -newermt cutoff); the verdict above stayed clean"
 else
-  SKIP=$((SKIP+1)); echo "SKIP chf_rca_foreign_stands: cannot chown to nobody without root/sudo (the foreign-uid read-gate/sweep-filter leg needs it)"
+  SKIP=$((SKIP+1)); echo "SKIP chf_rca_foreign_stands: cannot chown to nobody without root/sudo (the foreign-UID variant of the hostile-plant leg needs it; the rootless future-mtime variant ran above)"
 fi
-rm -f "$CHF_RCDIR/chf-list-rc.rcastale" "$CHF_RCDIR/chf-list-rc.rcafresh" "$CHF_RCDIR/chf-list-rc.rcafor" 2>/dev/null || true   # the test removes its own planted records (the future-mtime one would evade every sweep)
+# M-1 teardown + isolation proof: the REAL shared TMPDIR must be untouched — no
+# chf-list-rc.* record appeared there during this leg (every write went to the sandbox),
+# so a concurrent controller's counts can never shift this suite (nor vice versa). Then
+# remove the sandbox WHOLE: rm -rf of the dir is the interrupt-safe cleanup (plants, the
+# pidfile and anything the controller leaked vanish together; the future-mtime rcafresh
+# plant would evade every sweep, so per-name rm is not enough).
+CHF_REAL_LEAK=$(find "$CHF_REALDIR" -maxdepth 1 -name 'chf-list-rc.*' -newer "$CHF_RCA_T0" 2>/dev/null | wc -l | tr -d ' ')
+assert "chf_rca_realdir_untouched" "0" "${CHF_REAL_LEAK:-0}" "M-1 isolation: the leg must plant and steer records ONLY inside its per-run sandbox — the REAL shared TMPDIR gains no chf-list-rc.* record during the leg"
+rm -f "$CHF_RCA_T0" 2>/dev/null || true
+rm -rf "$CHF_SANDBOX" 2>/dev/null || true
+[ -e "$CHF_SANDBOX" ] || { PASS=$((PASS+1)); echo "PASS chf_rca_sandbox_removed"; } || { FAIL=$((FAIL+1)); echo "FAIL chf_rca_sandbox_removed: sandbox survived rm -rf"; }
 
 # (chf-rc-b, r3c M-2b) ADVISORY-FAILURE record path: an UNWRITABLE CHF_RC_DIR (mode 555:
 # cd/pwd -P succeed so the r3b physical-path resolution pins the controller to THIS dir,
@@ -5101,6 +5201,244 @@ RB
   assert "chf_rcb_dir_untouched" "0" "${CHF_RC_LEAK:-0}" "the unwritable record dir must gain NO record files (advisory write failed silently)"
 fi
 chmod 755 "$CHF_BADTMP" 2>/dev/null || true   # restore before suite cleanup (rm -rf needs the write bit on this dir)
+
+# (chf-rc-pos/chf-rc-neg, MEDIUM M-2) NON-VACUOUS OWNERSHIP COVERAGE: the pre-MEDIUM suite
+# never opened a PID-KEYED record through parse_rc_class's ownership gate
+# (campaign_controller.sh:585: a present, NON-EMPTY record is consumed ONLY when
+# chf_stat_uid == this uid) — every plant had a non-numeric name, so a chf_stat_uid
+# regression to always-"?" passed the whole suite. BOTH controls make the controller's pid
+# KNOWABLE (bash -c 'echo $$ > pid; exec "$CC" …' — exec preserves the pid) and plant at
+# "$sandbox/chf-list-rc.<that-pid>".
+#   r2-fix (MEDIUM r2; the 4caaf67 fence never saw any of this — its :5176 crash killed these
+#   legs before they ran, and two original asserts were born-broken anyway):
+#   (a) every wrapper invocation gets a FRESH pid — harness-side planting named run-N-1's pid
+#       while run N opened chf-list-rc.<run-N-pid>, so pid-keyed asserts could never pass;
+#       the plant therefore moves INSIDE the wrapper (after `echo $$`, before exec) and carries
+#       the exec'd controller's OWN pid by construction;
+#   (b) the class record CANNOT steer a session-surface verdict at all: reconcile_cron_state's
+#       verdict window runs parse_rc_clear (controller :1095) BEFORE the probe fetch — any
+#       $$-keyed plant is deleted by the controller itself before the verdict's own fetch can
+#       read it (the probe's record is the only class ever consumed there, and this round's
+#       leak-fix clears it at every exit). The READ seam is the CRON surface (m3-pin pattern:
+#       no session env): own_cron_jobs ANNOUNCES the recovered class on STDERR
+#       ("PARSE-SURFACE-FAULT"/"PARSE-FAULT", controller :704-707) from the gate-read record —
+#       captured 2>&1, it is the direct observable of the ownership gate.
+# The 555 write-gate arms INSIDE the wrapper (chmod LAST, before exec): while armed, the
+# controller's record writes (mktemp) and clears (rm) fail silently (|| true) while
+# cat/os.stat still READ — the rc-b observability asymmetry, never vacuous (a root harness
+# ignores 555, hence SKIP like rc-b).
+#   POSITIVE (chf_rcpos, r5 RESTORED — the MEDIUM-r2 retirement was resolved by the frozen
+#   checks' in-wrapper plant, fc2 pattern): the pid-keyed plant is fabricated INSIDE the
+#   wrapper at the exec'd controller's OWN pid (echo $$ -> plant -> chmod 555 -> exec), so
+#   run 2 and run 3 (KEEP-2) address exactly the name parse_rc_class opens. The fake serves
+#   a DRIFT table: the fetch's own class-1 record write fails against the 555 dir, so
+#   parse_fault_class recovers the class from the PLANT (2) — the verdict must name a
+#   SURFACE fault and FAIL-CLOSE (no arm, no cron create) on both gated runs, and the plant
+#   must stand byte-identical. Kills the always-"?" mutation (record unread -> drift class
+#   1 -> 'PARSE FAULT', arm proceeds).
+#   NEGATIVE (chf_rcneg): plant the $$-record as a DANGLING SYMLINK (os.stat raises ->
+#   chf_stat_uid returns "?") with hostile content only behind the link -> the gate must
+#   treat the record as ABSENT: healthy verdict, arm proceeds, the sweep never cleans it.
+#   Kills the dropped-ownership-check mutation (a gate trusting the unreadable plant would
+#   FAULT this healthy run).
+# MUTATION-KILLS (verified by probe at fix time, r4/r2):
+#   chf_stat_uid -> always-?  => chf_h6's chf_dead_fault_class FAILS ('PARSE FAULT' announced
+#   instead of SURFACE: the run's own record degrades to absent under the broken gate) AND
+#   chf_rcpos_read_applied FAILS (the gated plant is unread -> 'PARSE FAULT' + arm proceeds).
+#   gate drops the != uid check => chf_rcneg_verdict_clean FAILS (the dangling plant steers
+#   the verdict); chf_rcneg_dangling_stands + chf_rcpos_record_stands pin that unreadable
+#   records are never consumed NOR cleaned.
+chf_rc_control() {  # chf_rc_control <pos|neg> — two-phase CRON-surface runs (pid discovered from run 1's OWN published record)
+  local mode="$1"; local tag="chf-rc-$mode"   # r2-fix: ONE declaration per local — `local mode="$1" tag="chf-rc-$mode"` expands $mode BEFORE local assigns it, so under set -u the whole M-2 control leg aborted (4caaf67: "mode: unbound variable") and the controls never ran
+  local sb rc K CHF_N
+  sb="$(mktemp -d "$ROOT/$tag-sandbox.XXXXXXXX")" || { echo "FATAL: $tag sandbox mktemp failed"; exit 2; }
+  recon_reset
+  INSTR=$(instr_for "$tag")   # r2-fix: the rewrite dropped this — the leg inherited the PREVIOUS leg's instruction (chfrc-b) and its reconcile ran the wrong restore class
+  # (m3-pin pattern) CRON surface: no session env may exist; the served stamp carries the id.
+  new_fixture "" ""
+  seed_state_lifecycle executing test-chat   # STATE pin + runtime_shas hash-pin (verify_hash_record refuses without the pin record)
+  canon_canon_env test-chat ""
+  pin_install_test_mode   # r5 restore: the neg leg's arm_proceeds/no_create asserts observe the TEST-MODE arm (served marker, no live cron create); the pos leg FAULTs before the testmode check — the pin is inert there
+  printf '{"campaign_id": "test-chat", "created_at": "2026-12-16T00:00:00Z"}' > "$S/ownership_stamp.json"
+  printf '{"campaign_id": "test-chat"}' > "$S/cron_identity.json"
+  if [ "$mode" = "neg" ]; then
+    cat > "$BIN/hermes-$tag" <<RC
+#!/bin/bash
+CALLS="$ROOT/chf-calls"
+printf '%s\n' "\$*" >> "\$CALLS"
+case "\$*" in
+  *"cron list --json"*)
+    echo "usage: hermes [-h] [--version] [-z PROMPT] [--provider PROVIDER] [-t TOOLSETS] [--resume SESSION] [--cli] [--dev]" >&2
+    exit 2;;
+  *"cron list"*)
+    printf '|  Scheduled Jobs (profile: default)\n'
+    exit 0;;
+  *"cron create"*) printf '{"result": "created"}\n'; exit 0;;
+  *"cron remove"*) printf '{"result": "removed"}\n'; exit 0;;
+esac
+echo "FATAL: unexpected hermes call: \$*" >&2
+exit 2
+RC
+  else
+    # POS serves a DRIFT table (class-1 fetch): the fetch's OWN record write (mktemp) fails
+    # against the 555 dir, so parse_fault_class recovers the class from the PLANT (2) — the
+    # verdict must name it a SURFACE fault. (A healthy listing would never consult the
+    # record: the class is read ONLY on a faulted fetch — probe-verified 23.12.)
+    cat > "$BIN/hermes-$tag" <<RC
+#!/bin/bash
+CALLS="$ROOT/chf-calls"
+printf '%s\n' "\$*" >> "\$CALLS"
+case "\$*" in
+  *"cron list --json"*)
+    echo "usage: hermes [-h] [--version] [-z PROMPT] [--provider PROVIDER] [-t TOOLSETS] [--resume SESSION] [--cli] [--dev]" >&2
+    exit 2;;
+  *"cron list"*)
+    printf '  B4B4B4B4B4B4 [waiting]\n    Name:      aro-test-chat-return-1101\n    Schedule:  2026-01-01T20:00:00+00:00\n    Next run:  None\n'
+    exit 0;;
+  *"cron create"*) printf '{"result": "created"}\n'; exit 0;;
+  *"cron remove"*) printf '{"result": "removed"}\n'; exit 0;;
+esac
+echo "FATAL: unexpected hermes call: \$*" >&2
+exit 2
+RC
+  fi
+  chmod +x "$BIN/hermes-$tag"
+  bash -n "$BIN/hermes-$tag" || { echo "FATAL: fake hermes-$tag fails to parse"; exit 2; }
+  printf "CAMPAIGN_HERMES_BIN='%s'\n" "$BIN/hermes-$tag" >> "$S/campaign-chat.env"
+  # --- RUN 1 (PID-NAME DISCOVERY, writable dir): the record NAME is keyed by the
+  # controller's REAL $$, which this sandbox FABRICATES across exec (t1 §A4 residual,
+  # probe-verified 23.12: parse_rc_class opened chf-list-rc.<kernel-pid> while the wrapper's
+  # `echo $$` had written a fabricated value) — so the harness must learn the name from a
+  # process INSIDE the controller's own process tree: the fake hermes snapshots every
+  # chf-list-rc.* name it can see in ITS TMPDIR (== the sandbox) on every listing call; the
+  # survey/probe fetches publish the record under the real $$ between those calls. Discovery
+  # is also the ESTABLISHMENT run for the verdict asserts below.
+  python3 - "$BIN/hermes-$tag" "$sb/discovered" <<'P'
+import sys
+p, disc = sys.argv[1], sys.argv[2]
+src = open(p).read()
+# anchor on the POST-EXPANSION fake text: the heredoc delimiter is UNQUOTED (<<RC), so the
+# harness-written file carries the EXPANDED $ROOT path and literal-ized \$* -> "$*"; the
+# static seam is the calls-ledger line as the fake actually runs.
+needle = "printf '%s\\n' \"$*\" >> \"$CALLS\"\n"
+add = ("for _f in \"$TMPDIR\"/chf-list-rc.*; do [ -e \"$_f\" ] && "
+       "printf '%s\\n' \"${_f##*/}\" >> " + repr(disc) + " 2>/dev/null; done\n")
+assert needle in src, "fake template lacks CALLS anchor (unquoted-heredoc expansion drifted)"
+open(p, "w").write(src.replace(needle, add, 1))
+P
+  bash -n "$BIN/hermes-$tag" || { echo "FATAL: fake hermes-$tag disc patch broke parse"; exit 2; }
+  rm -f "$ROOT/chf-calls" "$sb/discovered" "$S/.cron_1101_armed" "$S/.cron_legacy_migration_noted"
+  env RECONCILE_SURFACE=cron FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+    FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+    SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 \
+    bash -c 'export TMPDIR="$4"
+exec "$2" "$3" reconcile cron "$1" 1m' _ "$INSTR" "$CC" "$S" "$sb" > "$ROOT/$tag-1.out" 2>&1
+  rc=$?
+  K="$sb/$(tail -1 "$sb/discovered" 2>/dev/null)"
+  # harness guard (FC6 d4aeb89 inventory — the runtime names are chf-rc-pos_harness / chf-rc-neg_harness)
+  if [ "$rc" -ne 0 ] || [ ! -d "$sb" ] || [ ! -f "$sb/discovered" ] || [ ! -n "${K##*/}" ]; then
+    FAIL=$((FAIL+1)); echo "FAIL ${tag}_harness: discovery rc=$rc record=[$K] — $(tail -n 3 "$ROOT/$tag-1.out")"
+    rm -rf "$sb" 2>/dev/null || true
+    return 0
+  fi
+  if [ "$(id -u)" = "0" ]; then
+    SKIP=$((SKIP+1)); echo "SKIP ${tag}_*: a root harness ignores the 555 record-write gate (the controller would STOMP the planted \$\$-record; the control would be vacuous)"
+    rm -rf "$sb" 2>/dev/null || true
+    return 0
+  fi
+  rm -f "$ROOT/chf-calls" "$S/.cron_1101_armed" "$S/.cron_legacy_migration_noted"
+  if [ "$mode" = "pos" ]; then
+    # RUN 2 (PLANT + GATE, r5 restored): the pid-keyed plant is fabricated INSIDE the
+    # wrapper at the exec'd controller's OWN pid — a cross-run plant is unaddressable in a
+    # pid-fabricating sandbox, an in-wrapper plant is exact by construction (fc2 pattern,
+    # operator-confirmed r5). Drift fake + 555 gate: the fetch's own class-1 record write
+    # fails against the armed dir, so parse_fault_class recovers the class from the PLANT
+    # (2) — the verdict must NAME a SURFACE fault and fail-close (no arm, no create).
+    rm -f "$ROOT/chf-calls" "$S/.cron_1101_armed" "$S/.cron_legacy_migration_noted"
+    FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+      FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+      SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 \
+      bash -c 'export TMPDIR="$4"
+printf "2" > "$4/chf-list-rc.$$"
+printf "%s" "$$" > "$4/chf-rcpos.pid"
+chmod 555 "$4"
+exec "$2" "$3" reconcile cron "$1" 1m' _ "$INSTR" "$CC" "$S" "$sb" > "$ROOT/$tag-2.out" 2>&1
+    rc=$?
+    chmod 755 "$sb" 2>/dev/null || true
+    assert "chf-rc-pos_rc" 0 "$rc" "$(tail -n 3 "$ROOT/$tag-2.out")"
+    assert_contains "chf_rcpos_read_applied" "SURFACE FAULT (listing fetch failed)" "$(cat "$ROOT/$tag-2.out")" "M-2 POSITIVE (kills chf_stat_uid->always-?): the self-owned REAL-\$\$-keyed unreadable plant MUST be READ through the ownership gate — its class 2 must NAME the verdict a SURFACE fault (record unread -> the fetch's own drift class 1 would print 'PARSE FAULT' instead; the class record is consulted ONLY on a faulted fetch, so the fake serves a DRIFT listing)"
+    assert "chf_rcpos_no_arm" "0" "$(CHF_N=$(grep -c 'test mode: arm recorded' "$ROOT/$tag-2.out" 2>/dev/null); echo "${CHF_N:-0}")" "the planted surface class must fail-close the survey (no 11:01 arm on a FAULT verdict)"
+    assert "chf_rcpos_no_create" "0" "$(CHF_N=$(grep -c 'cron create' "$ROOT/chf-calls" 2>/dev/null); echo "${CHF_N:-0}")" "no cron create on a FAULTed survey"
+    # KEEP-2: a SECOND gated run (fresh in-wrapper plant at ITS OWN pid) must reproduce the
+    # fail-close — the gate never deletes a record it cannot trust; the controller's own
+    # clears (parse_rc_clear, rc_clear_after_fetch) fail against the 555 dir like every
+    # other write, so the plant stands byte-identical at the end of its own run.
+    rm -f "$ROOT/chf-calls" "$S/.cron_1101_armed" "$S/.cron_legacy_migration_noted"
+    FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+      FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+      SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 \
+      bash -c 'export TMPDIR="$4"
+printf "2" > "$4/chf-list-rc.$$"
+printf "%s" "$$" > "$4/chf-rcpos.pid"
+chmod 555 "$4"
+exec "$2" "$3" reconcile cron "$1" 1m' _ "$INSTR" "$CC" "$S" "$sb" > "$ROOT/$tag-3.out" 2>&1
+    rc=$?
+    chmod 755 "$sb" 2>/dev/null || true
+    assert "chf-rc-pos_keep2_rc" 0 "$rc" "$(tail -n 3 "$ROOT/$tag-3.out")"
+    assert_contains "chf_rcpos_class_kept" "SURFACE FAULT (listing fetch failed)" "$(cat "$ROOT/$tag-3.out")" "KEEP-2: the planted class-2 record still STEERS the third run (read again through the gate; the armed 555 gate blocked every write/clear, including this round's rc_clear_after_fetch) — and it was never deleted by any sweep or clear"
+    K="$sb/chf-list-rc.$(cat "$sb/chf-rcpos.pid" 2>/dev/null)"
+    assert "chf_rcpos_record_stands" "1" "$([ "$(cat "$K" 2>/dev/null)" = "2" ] && echo 1 || echo 0)" "the run's OWN unreadable plant survives its run byte-identical (content 2, at the REAL \$\$ name captured from inside the wrapper): unreadable records are never cleaned NOR overwritten by the run that owns them"
+    assert "chf_rcpos_no_create_keep2" "0" "$(CHF_N=$(grep -c 'cron create' "$ROOT/chf-calls" 2>/dev/null); echo "${CHF_N:-0}")" "the third run fail-closed on the plant again — no cron create"
+  else
+  # NEGATIVE plant (r5: fabricated INSIDE the wrapper — the pid-fabricating sandbox makes a
+  # harness-side plant at the DISCOVERED run-1 name unaddressable for run 2): the exec'd
+  # controller's OWN $$ record becomes a DANGLING SYMLINK behind the 555 gate (os.stat
+  # raises -> chf_stat_uid '?'; the gate also blocks the run's own rm/ln publish, so the
+  # plant STANDS all run). Hostile class lives ONLY behind the link.
+  env RECONCILE_SURFACE=cron FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+    FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+    SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 \
+    bash -c 'export TMPDIR="$4"
+ln -sf /nonexistent/chf-hostile-target "$4/chf-list-rc.$$"
+printf "%s" "$$" > "$4/chf-rcneg.pid"
+chmod 555 "$4"
+exec "$2" "$3" reconcile cron "$1" 1m' _ "$INSTR" "$CC" "$S" "$sb" > "$ROOT/$tag-2.out" 2>&1
+  rc=$?
+  chmod 755 "$sb" 2>/dev/null || true
+  K="$sb/chf-list-rc.$(cat "$sb/chf-rcneg.pid" 2>/dev/null)"   # the plant name = run 2's OWN \$\$ key (in-wrapper fabrication), never run 1's
+  assert "chf-rc-neg_rc" 0 "$rc" "$(tail -n 3 "$ROOT/$tag-2.out")"
+  assert_contains "chf_rcneg_verdict_clean" "list parse: ok" "$(cat "$ROOT/$tag-2.out")" "M-2 NEGATIVE (no root; kills the dropped-ownership-check mutation): the \$\$-record is a DANGLING SYMLINK — os.stat raises, chf_stat_uid returns '?', the gate must treat the record as ABSENT: healthy verdict, the hostile class only reachable BEHIND the link is never applied (a gate that trusted the unreadable plant would FAULT this healthy run)"
+  assert "chf_rcneg_arm_proceeds" "1" "$(CHF_N=$(grep -c 'test mode: arm recorded' "$ROOT/$tag-2.out" 2>/dev/null); echo "${CHF_N:-0}")" "the verdict is unaffected — the record path degrades to absent and the absent-arm path proceeds (test mode records the marker only)"
+  assert "chf_rcneg_no_create" "0" "$(CHF_N=$(grep -c 'cron create' "$ROOT/chf-calls" 2>/dev/null); echo "${CHF_N:-0}")" "healthy arm path: no cron create (test mode records the marker only)"
+  assert "chf_rcneg_dangling_stands" "1" "$([ -L "$K" ] && echo 1 || echo 0)" "the dangling plant must STAND the run (the 555 gate blocked the run's rm+ln publish; the sweep targets owned REGULAR leaks — a hostile unreadable plant is never cleaned nor consumed)"
+  # read-path isolation control: the hostile class must be reachable ONLY via the \$\$-keyed
+  # name (parse_rc_class opens chf-list-rc.\$\$ only). Fresh fixture, WRITABLE sandbox: the
+  # controller publishes/clears its OWN \$\$-record normally; the planted non-\$\$ name must
+  # never be opened.
+  recon_reset
+  INSTR=$(instr_for "$tag-iso")
+  new_fixture "" ""
+  seed_state_lifecycle executing test-chat
+  canon_canon_env test-chat ""
+  pin_install_test_mode   # r5: the isolation run's arm_proceeds observable is the TEST-MODE marker (same seam as the main neg run)
+  printf '{"campaign_id": "test-chat", "created_at": "2026-12-16T00:00:00Z"}' > "$S/ownership_stamp.json"
+  printf '{"campaign_id": "test-chat"}' > "$S/cron_identity.json"
+  printf "CAMPAIGN_HERMES_BIN='%s'\n" "$BIN/hermes-$tag" >> "$S/campaign-chat.env"
+  printf '2\n' > "$sb/chf-list-rc.999999"
+  rm -f "$ROOT/chf-calls" "$S/.cron_1101_armed" "$S/.cron_legacy_migration_noted"
+  env RECONCILE_SURFACE=cron TMPDIR="$sb" FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+    FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+    SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 \
+    "$CC" "$S" reconcile cron "$INSTR" 1m > "$ROOT/$tag-3.out" 2>&1
+  rc=$?
+  assert "chf-rc-neg_isolated_rc" 0 "$rc" "$(tail -n 3 "$ROOT/$tag-3.out")"
+  assert_contains "chf_rcneg_content_isolated" "list parse: ok" "$(cat "$ROOT/$tag-3.out")" "the hostile content at a NON-\$\$ name must never be read (parse_rc_class opens chf-list-rc.\$\$ only) — clean verdict with the plant beside the reader"
+  assert "chf_rcneg_plant_survives_isolation" "1" "$([ "$(cat "$sb/chf-list-rc.999999" 2>/dev/null)" = "2" ] && echo 1 || echo 0)" "the planted non-\$\$ name stands untouched (never a sweep/clear target)"
+  fi   # r5: closes the pos/neg branch (the pos form is restored, not early-returned)
+  rm -rf "$sb" 2>/dev/null || true   # whole-sandbox teardown (M-1 pattern): plants + pidfile vanish together
+}
+chf_rc_control pos
+chf_rc_control neg
 
 # (m3-pin, M-3 r2): NEW-REGIME NEGATIVE — the SAME legacy listing against a CAMPAIGN_ID=alpha
 # dir: NO legacy tolerance. The stamp "aro" REFUSES (exit 2) BEFORE any hermes call; even with
