@@ -1,0 +1,351 @@
+#!/usr/bin/env bash
+# test_pair_ab.sh — fd r6 A/B negative validation for the provisioned same-chat pair
+# (F_D_samechat_ADDENDUM mandatory scenario + NO-BYPASS rule + backward compat).
+#
+# Technique: the suite's chf-rc sandbox pattern — hermetic fixture served dirs, a SHARED
+# fixture gateway state.db + a SHARED fixture orca agent-session-domain.db (the live
+# topology: one gateway host, one orca store, two chats), fake orca CLI / fake node
+# (send ledger) / fake hermes, a live stub pid for the runtime pin. NO real database is
+# touched: every store is created under a mktemp root and opened by the controller
+# READ-ONLY, exactly like production.
+#
+# Fixtures (one shared runtime profile rid-ab, live stub pid):
+#   chat A (bridge): campaign aro-chat-a, route gw-chat-a, orca wrapper session
+#                    orca-sess-a whose GENERATED adopted_native_id == gw-chat-a.
+#   chat B (bridge): campaign aro-chat-b, route gw-chat-b, orca wrapper session
+#                    orca-sess-b adopting gw-chat-b.
+#   chat C (legacy): single-id gateway-routed shape, NO pair file — byte-identical legacy.
+#
+# Cases (each prints PASS/FAIL; exit non-zero on any FAIL):
+#   pp_pos / pp_neg / pp_mode   provision_pair.sh: positive provision (0600 file that the
+#                    controller gate accepts), forged send id (non-zero, NO file).
+#   ab1 route(A)+send(B) forged pair -> REFUSED exit 3, verdict pair_refused, ZERO
+#      send-ledger entries, ZERO served-dir writes (before any mutation/send).
+#   ab2 route(B)+send(A) forged pair -> REFUSED likewise.
+#   nobypass bridge shape (route pin != campaign pin) WITHOUT a pair -> REFUSED exit 3.
+#   posctl valid pair -> gate passes AND the full set/send machinery proceeds (exit 0,
+#      exactly one ledger entry addressed to the campaign chat, durable row armed).
+#   par two concurrent reconciles with valid pairs -> each touches only its own state
+#      (own cron arm marker, own output ids, zero row mutations, no restore sends).
+#   legacy single-id gateway-routed shape without pair -> behaves exactly as today
+#      (exit 0 reconcile, no new refusals, no pair lines; plus the send-path identity
+#      check for its chat, which must never consult the pair gate).
+[ "${BASH_VERSINFO[0]:-0}" -ge 4 ] || { echo "FATAL: bash >= 4 required (macOS /bin/bash is 3.2)"; exit 2; }
+set -u
+HERE="$(cd "$(dirname "$0")" && pwd -P)"
+CC="$HERE/campaign_controller.sh"; PP="$HERE/provision_pair.sh"
+[ -f "$CC" ] || { echo "FATAL: controller not found at $CC"; exit 2; }
+[ -f "$PP" ] || { echo "FATAL: provision_pair.sh not found at $PP"; exit 2; }
+command -v sqlite3 >/dev/null 2>&1 || { echo "FATAL: sqlite3 CLI not found"; exit 2; }
+command -v python3 >/dev/null 2>&1 || { echo "FATAL: python3 CLI not found"; exit 2; }
+
+PASS=0; FAIL=0
+AB_ROOT="$(mktemp -d /tmp/pair-ab-test.XXXXXX)"
+AB_BIN="$AB_ROOT/bin"; mkdir -p "$AB_BIN"
+export PATH="$AB_BIN:$PATH"
+
+LIVE_PID=""
+cleanup() {
+  [ -n "$LIVE_PID" ] && kill "$LIVE_PID" 2>/dev/null
+  rm -rf "$AB_ROOT"
+}
+trap cleanup EXIT
+ensure_live_pid() {
+  if [ -z "$LIVE_PID" ] || ! kill -0 "$LIVE_PID" 2>/dev/null; then
+    sleep 3600 </dev/null >/dev/null 2>&1 & LIVE_PID=$!
+  fi
+}
+ensure_live_pid
+
+assert() {  # assert <name> <expected> <actual> [context]
+  local name="$1" expected="$2" actual="$3" ctx="${4:-}"
+  if [ "$expected" = "$actual" ]; then
+    PASS=$((PASS+1)); echo "PASS $name"
+  else
+    FAIL=$((FAIL+1)); echo "FAIL $name: expected [$expected] got [$actual]${ctx:+ — $ctx}"
+  fi
+}
+assert_contains() {
+  local name="$1" needle="$2" haystack="${3:-}"
+  case "$haystack" in
+    *"$needle"*) PASS=$((PASS+1)); echo "PASS $name";;
+    *) FAIL=$((FAIL+1)); echo "FAIL $name: missing [$needle]
+---
+$haystack
+---";;
+  esac
+}
+assert_not_contains() {
+  local name="$1" needle="$2" haystack="${3:-}"
+  case "$haystack" in
+    *"$needle"*) FAIL=$((FAIL+1)); echo "FAIL $name: MUST NOT contain [$needle] but does";;
+    *) PASS=$((PASS+1)); echo "PASS $name";;
+  esac
+}
+ledger_lines() { [ -s "${1:-$AB_LEDGER}" ] && wc -l < "${1:-$AB_LEDGER}" | tr -d ' ' || echo 0; }
+
+# --- shared fixture stores -------------------------------------------------------
+AB_GWDB="$AB_ROOT/gateway-state.db"          # gateway sessions/state_meta (one host, both chats)
+AB_ORCADB="$AB_ROOT/agent-session-domain.db" # orca records (one store, both sessions)
+AB_LEDGER="$AB_ROOT/send-ledger.log"         # EVERY fake-node send lands here (the no-send assert)
+# chat_type rides the fixture because the LIVE gateway schema carries it and the
+# provisioner reads it as the platform observation (read-only).
+sqlite3 "$AB_GWDB" "CREATE TABLE sessions(id TEXT PRIMARY KEY, chat_id TEXT, chat_type TEXT, started_at REAL); CREATE TABLE state_meta(key TEXT PRIMARY KEY, value TEXT); CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT, timestamp REAL NOT NULL); CREATE TABLE session_turn_leases(conversation_id TEXT PRIMARY KEY, holder TEXT NOT NULL, acquired_at REAL NOT NULL, expires_at REAL NOT NULL); CREATE TABLE gateway_routing(scope TEXT NOT NULL DEFAULT '', session_key TEXT NOT NULL, entry_json TEXT NOT NULL, updated_at REAL NOT NULL, PRIMARY KEY (scope, session_key));"
+sqlite3 "$AB_ORCADB" "CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, record_json TEXT NOT NULL, adopted_native_id TEXT GENERATED ALWAYS AS (CASE WHEN json_valid(record_json) THEN COALESCE(json_extract(record_json,'\$.providerHandleChain[#-1].handle.nativeId'), json_extract(record_json,'\$.providerHandleChain[#-1].handle.sessionId'), json_extract(record_json,'\$.providerHandleChain[#-1].handle.threadId')) END) VIRTUAL);"
+# the same-chat chain, planted in ORCA-OWNED state (nativeId = the gateway chat the
+# wrapper session adopted — the authoritative association, never self-declared):
+sqlite3 "$AB_ORCADB" "INSERT INTO agent_session_records VALUES('orca-sess-a', '{\"providerHandleChain\": [{\"handle\": {\"nativeId\": \"gw-chat-a\"}}]}');" \
+                      "INSERT INTO agent_session_records VALUES('orca-sess-b', '{\"providerHandleChain\": [{\"handle\": {\"nativeId\": \"gw-chat-b\"}}]}');"
+# gateway rows: BOTH chats live on the same host (A/B scenario premise)
+sqlite3 "$AB_GWDB" "INSERT INTO sessions VALUES('sess-gw-a', 'gw-chat-a', 'local', 1.0);" \
+                   "INSERT INTO sessions VALUES('sess-gw-b', 'gw-chat-b', 'local', 1.0);" \
+                   "INSERT INTO sessions VALUES('sess-gw-c', 'aro-chat-c', 'local', 1.0);"
+
+# --- fake orca CLI ----------------------------------------------------------------
+cat > "$AB_BIN/orca" <<'FAKE'
+#!/bin/bash
+case "$*" in
+  *"agent show"*) printf '{"_meta": {"runtimeId": "rid-ab"}}\n';;
+  *"agent read"*) printf '{"result": {"entries": [{"text": "%s"}]}}' "${AB_READ_TEXT:-↻ Loop set (every 1m): Run the ACD watch-shift}";;
+  *) echo "FATAL: unexpected fake orca call: $*" >&2; exit 2;;
+esac
+FAKE
+chmod +x "$AB_BIN/orca"
+
+# --- fake hermes (cron surface; test-mode arm records in the served marker only) ----
+cat > "$AB_BIN/hermes-ab" <<'FAKE'
+#!/bin/bash
+case "$*" in
+  *"cron list --json"*) echo "usage: hermes [-h] [--version]" >&2; exit 2;;
+  *"cron list"*) printf '|  Scheduled Jobs (profile: default)\n'; exit 0;;
+  *"cron create"*) printf '{"result": "created"}\n'; exit 0;;
+  *"cron remove"*) printf '{"result": "removed"}\n'; exit 0;;
+esac
+echo "FATAL: unexpected hermes call: $*" >&2
+exit 2
+FAKE
+chmod +x "$AB_BIN/hermes-ab"
+
+# --- fake node (chat-send-campaign.js stand-in): ledger + durable arm row -----------
+cat > "$AB_BIN/node" <<'FAKE'
+#!/bin/bash
+CHAT="$2"; TEXT="${3:-}"
+printf '%s\t%s\n' "$CHAT" "$TEXT" >> "${AB_LEDGER:-/dev/null}"
+[ "$CHAT" = "$CAMPAIGN_CHAT_ID" ] || { echo "REFUSED: target $CHAT != pinned $CAMPAIGN_CHAT_ID" >&2; exit 3; }
+if [ -n "${AB_WDB:-}" ] && [ -n "${AB_WSID:-}" ]; then
+  W="${TEXT#/loop }"; WIRE="${W#* }"; WIRE="${WIRE% --later --forever}"
+  WESC="${WIRE//\'/\'\'}"
+  sqlite3 "$AB_WDB" "INSERT INTO state_meta VALUES('loop:$AB_WSID', json_object('prompt', '$WESC', 'status', 'active', 'mode', 'interval', 'interval_seconds', 60.0)) ON CONFLICT(key) DO UPDATE SET value = excluded.value;" || { echo "FATAL: fixture arm-row write failed" >&2; exit 2; }
+fi
+echo "SENT ok: (fake)"
+FAKE
+chmod +x "$AB_BIN/node"
+
+# --- runtime profile (ONE verified profile; live stub pid) --------------------------
+AB_PROFILE="$AB_ROOT/profile"; mkdir -p "$AB_PROFILE"
+: > "$AB_ROOT/chat-send.js"   # the CHAT_SEND_JS pin target (existence-checked; fake node ignores it)
+printf '{"runtimeId": "rid-ab", "pid": "%d"}' "$LIVE_PID" > "$AB_PROFILE/orca-runtime.json"
+
+# --- chat builder -------------------------------------------------------------------
+# new_ab_chat <dir> <campaign> [route]  — route non-empty = bridge shape (HERMES_CHAT_ID).
+# Every env carries INSTALL_TEST_MODE=1 (the cron leg arms the served marker, never a live
+# cron) and the fixture ORCA_SESSION_DB pin (harness orca store; the controller/provisioner
+# treat it as the optional served-pin override of the live default path).
+new_ab_chat() {
+  local dir="$1" camp="$2" route="${3:-}"
+  local envx="$dir/campaign-chat.env"
+  mkdir -p "$dir"
+  {
+    printf "CAMPAIGN_CHAT_ID='%s'\n" "$camp"
+    printf "ORCA_ASAR_DIR='%s'\n" "$AB_ROOT/no-asar"
+    printf "CHAT_SEND_JS='%s'\n" "$AB_ROOT/chat-send.js"
+    printf "ORCA_USER_DATA_PATH='%s'\n" "$AB_PROFILE"
+    printf "ORCA_CLI_PATH='%s'\n" "$AB_BIN/orca"
+    printf "ORCA_RUNTIME_ID='rid-ab'\n"
+    printf "HERMES_STATE_DB='%s'\n" "$AB_GWDB"
+    printf "CAMPAIGN_HERMES_BIN='%s'\n" "$AB_BIN/hermes-ab"
+    printf "ORCA_SESSION_DB='%s'\n" "$AB_ORCADB"
+    [ -z "$route" ] || printf "HERMES_CHAT_ID='%s'\n" "$route"
+    printf "INSTALL_TEST_MODE='1'\n"
+  } > "$envx"
+}
+instr_for() { local f="$AB_ROOT/instr-$1.md"; printf 'watch the thing\n' > "$f"; printf '%s' "$f"; }
+hashpin_chat() {  # reconcile's drift gate needs the served runtime_shas.json record
+  "$CC" "$1" hash-pin >/dev/null 2>&1 || { echo "FATAL: fixture hash-pin failed for $1"; exit 2; }
+}
+
+run_ab() {  # run_ab <identity-chat> <identity-sid> <served> <args...> -> RC/OUT globals
+  local ichat="$1" isid="$2" served="$3"; shift 3
+  OUT=$(env TMPDIR="$AB_ROOT" \
+    HERMES_SESSION_CHAT_ID="$ichat" HERMES_SESSION_ID="$isid" \
+    AB_LEDGER="$AB_LEDGER" AB_WDB="${AB_WDB:-}" AB_WSID="${AB_WSID:-}" AB_READ_TEXT="${AB_READ_TEXT:-}" \
+    SET_CONFIRM_POLL_N="${SET_CONFIRM_POLL_N:-}" SET_CONFIRM_POLL_SECS="${SET_CONFIRM_POLL_SECS:-}" \
+    "$CC" "$served" "$@" 2>&1)
+  RC=$?
+}
+
+served_mutations() {  # files under $1 newer than marker $2, EXCLUDING the single-flight
+                      # controller.lock (+claim) — the pre-existing per-invocation served
+                      # write, present on EVERY run since r7 M1 (not a pair-gate artifact)
+  find "$1" -type f -newer "$2" ! -name 'controller.lock*' | wc -l | tr -d ' '
+}
+
+A_DIR="$AB_ROOT/chat-a"; B_DIR="$AB_ROOT/chat-b"; C_DIR="$AB_ROOT/chat-c"
+INSTR_A=$(instr_for a); INSTR_B=$(instr_for b); INSTR_C=$(instr_for c)
+
+echo "== provision_pair.sh (the observer the START checklist will call) =="
+new_ab_chat "$A_DIR" aro-chat-a gw-chat-a
+rm -f "$A_DIR/provisioned_pair.json"
+OUT=$("$PP" "$A_DIR" aro-chat-a aro-chat-a 2>&1); RC=$?
+assert "pp_pos_rc" 0 "$RC" "$OUT"
+assert "pp_pos_file_exists" "1" "$([ -f "$A_DIR/provisioned_pair.json" ] && echo 1 || echo 0)"
+assert "pp_pos_mode_0600" "600" "$(stat -f '%Lp' "$A_DIR/provisioned_pair.json" 2>/dev/null)"
+assert_contains "pp_pos_verdict" "PROVISION-PAIR ok" "$OUT"
+# the provisioned file must PASS the controller gate (positive observer->consumer wiring)
+run_ab aro-chat-a sess-gw-a "$A_DIR" status
+assert "pp_pos_controller_gate_pass" 0 "$RC" "$OUT"
+assert_contains "pp_pos_gate_line" "PAIR: verified (route gw-chat-a = send aro-chat-a" "$OUT"
+# forged provisioning run: the ORCA leg does not close (the adopting record is absent) —
+# non-zero, NO file. (Deleting the fixture record = the same observable as a send session
+# that never bound this gateway chat.)
+rm -f "$A_DIR/provisioned_pair.json"
+sqlite3 "$AB_ORCADB" "DELETE FROM agent_session_records WHERE session_id = 'orca-sess-a';"
+OUT=$("$PP" "$A_DIR" aro-chat-a aro-chat-a 2>&1); RC=$?
+case "$RC" in 0) pprc=1;; *) pprc=0;; esac
+assert "pp_neg_nonzero" "0" "$pprc" "rc was $RC"
+assert "pp_neg_no_file" "0" "$([ -f "$A_DIR/provisioned_pair.json" ] && echo 1 || echo 0)"
+assert_contains "pp_neg_reason" "chain does not close" "$OUT"
+sqlite3 "$AB_ORCADB" "INSERT INTO agent_session_records VALUES('orca-sess-a', '{\"providerHandleChain\": [{\"handle\": {\"nativeId\": \"gw-chat-a\"}}]}');"
+# provision_pair refuses to INVENT values: a send id that is not the served campaign pin
+rm -f "$A_DIR/provisioned_pair.json"
+OUT=$("$PP" "$A_DIR" orca-sess-a 2>&1); RC=$?
+case "$RC" in 0) pprc=1;; *) pprc=0;; esac
+assert "pp_pinpin_nonzero" "0" "$pprc" "rc was $RC"
+assert_contains "pp_pinpin_reason" "does not equal the served CAMPAIGN_CHAT_ID pin" "$OUT"
+assert "pp_pinpin_no_file" "0" "$([ -f "$A_DIR/provisioned_pair.json" ] && echo 1 || echo 0)"
+# restore the VALID pair for the scenario legs below (as provisioning would have written it)
+OUT=$("$PP" "$A_DIR" aro-chat-a aro-chat-a 2>&1) || { echo "FATAL: re-provision failed: $OUT"; exit 2; }
+
+echo "== A/B negative scenario (forged pairs are refused BEFORE any mutation/send) =="
+# ab1: Pair X = route(A) + send(B's WRAPPER SESSION), crafted by the validation harness
+# (NOT provisioning): the pair stays pin-consistent (send = A's addressed target), but the
+# orca leg names B's session — B's record adopts gw-chat-B, never gw-chat-a -> G1 fails
+# structurally (the ADDENDUM's route(A)+send(B) forgery, in the two-id chain's terms).
+python3 - "$A_DIR/provisioned_pair.json" <<'PY'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d["route_chat_id"] = "gw-chat-a"
+d["provenance"]["send_probe"] = {"session_id": "orca-sess-b", "observed_at": "2026-12-19T00:00:00Z"}
+json.dump(d, open(p, "w"), indent=1)
+PY
+PB_BEFORE=$(python3 -c 'import hashlib;print(hashlib.sha256(open("'"$A_DIR"'/provisioned_pair.json","rb").read()).hexdigest())')
+touch "$AB_ROOT/.wm"; sleep 0.2
+: > "$AB_LEDGER"; AB_WDB=""; AB_WSID=""
+run_ab aro-chat-a sess-gw-a "$A_DIR" reconcile session "$INSTR_A" 1m
+assert "ab1_refused_exit3" 3 "$RC" "$OUT"
+assert_contains "ab1_verdict" "VERDICT: pair_refused" "$OUT"
+assert_contains "ab1_reason" "does not adopt route gw-chat-a" "$OUT"
+assert "ab1_zero_send" "0" "$(ledger_lines)" "$(cat "$AB_LEDGER" 2>/dev/null)"
+assert "ab1_zero_served_writes" "0" "$(served_mutations "$A_DIR" "$AB_ROOT/.wm")"
+assert "ab1_pair_untouched" "$PB_BEFORE" "$(python3 -c 'import hashlib;print(hashlib.sha256(open("'"$A_DIR"'/provisioned_pair.json","rb").read()).hexdigest())')"
+assert "ab1_no_cron_arm" "0" "$([ -f "$A_DIR/.cron_1101_armed" ] && echo 1 || echo 0)"
+
+# ab2: Pair Y = route(B) + send(A) on A's served dir: the pair contradicts A's pins (T4:
+# route != A's resolution pin, send != A's campaign pin) AND its orca probe names A's
+# session, which adopts gw-chat-a — never the claimed route gw-chat-b.
+python3 - "$A_DIR/provisioned_pair.json" <<'PY'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d["route_chat_id"] = "gw-chat-b"
+d["send_chat_id"] = "aro-chat-a"
+d["provenance"]["gateway_row_seen"] = {"chat_id": "gw-chat-b", "session_id": "sess-gw-b", "platform": "local", "observed_at": "2026-12-19T00:00:00Z"}
+d["provenance"]["send_probe"] = {"session_id": "orca-sess-a", "observed_at": "2026-12-19T00:00:00Z"}
+json.dump(d, open(p, "w"), indent=1)
+PY
+touch "$AB_ROOT/.wm"; sleep 0.2
+run_ab aro-chat-a sess-gw-a "$A_DIR" reconcile session "$INSTR_A" 1m
+assert "ab2_refused_exit3" 3 "$RC" "$OUT"
+assert_contains "ab2_verdict" "VERDICT: pair_refused" "$OUT"
+assert_contains "ab2_reason_t4" "!= resolution pin gw-chat-a" "$OUT"
+assert "ab2_zero_send" "0" "$(ledger_lines)"
+assert "ab2_zero_served_writes" "0" "$(served_mutations "$A_DIR" "$AB_ROOT/.wm")"
+
+echo "== NO-BYPASS (operator rule): bridge shape without a pair file =="
+rm -f "$A_DIR/provisioned_pair.json"
+touch "$AB_ROOT/.wm"; sleep 0.2
+run_ab aro-chat-a sess-gw-a "$A_DIR" reconcile session "$INSTR_A" 1m
+assert "nobypass_refused_exit3" 3 "$RC" "$OUT"
+assert_contains "nobypass_reason" "bridge shape" "$OUT"
+assert "nobypass_zero_send" "0" "$(ledger_lines)"
+assert "nobypass_zero_served_writes" "0" "$(served_mutations "$A_DIR" "$AB_ROOT/.wm")"
+# restore the valid pair (positive control + parallel legs need it)
+OUT=$("$PP" "$A_DIR" aro-chat-a aro-chat-a 2>&1) || { echo "FATAL: re-provision failed: $OUT"; exit 2; }
+
+echo "== positive control: valid pair passes the gate AND the send machinery proceeds =="
+new_ab_chat "$B_DIR" aro-chat-b gw-chat-b
+OUT=$("$PP" "$B_DIR" aro-chat-b aro-chat-b 2>&1) || { echo "FATAL: provision B failed: $OUT"; exit 2; }
+hashpin_chat "$B_DIR"   # AFTER provisioning: the bridge shape refuses hash-pin without the pair file
+# chat B arms through a REAL send: absent loop row -> set -> ledger entry + durable row
+AB_WDB="$AB_GWDB" AB_WSID="sess-gw-b" AB_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+  SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 \
+  run_ab aro-chat-b sess-gw-b "$B_DIR" set "$INSTR_B" 1m
+assert "posctl_exit0" 0 "$RC" "$OUT"
+assert "posctl_one_send" "1" "$(ledger_lines)" "$(cat "$AB_LEDGER" 2>/dev/null)"
+assert_contains "posctl_send_target" "aro-chat-b" "$(cat "$AB_LEDGER")"
+assert_contains "posctl_gate_line" "PAIR: verified (route gw-chat-b = send aro-chat-b" "$OUT"
+assert "posctl_row_active" "active" "$(sqlite3 "$AB_GWDB" "SELECT json_extract(value,'\$.status') FROM state_meta WHERE key='loop:sess-gw-b';")"
+
+echo "== parallel: two valid pairs reconcile concurrently, each touches only its own state =="
+hashpin_chat "$A_DIR"
+sqlite3 "$AB_GWDB" "INSERT INTO state_meta VALUES('loop:sess-gw-a', json_object('prompt', 'Run the ACD watch-shift: read $INSTR_A and follow it exactly (ESTOP check, STATE read first, watcher arm/check, auto-stop)', 'status', 'active', 'mode', 'interval', 'interval_seconds', 1800.0));"
+PRE_ROWS=$(sqlite3 "$AB_GWDB" "SELECT key||'='||value FROM state_meta ORDER BY key;")
+rm -f "$A_DIR/.cron_1101_armed" "$B_DIR/.cron_1101_armed"
+TA="$AB_ROOT/par-a.out"; TB="$AB_ROOT/par-b.out"
+PA_TMP="$AB_ROOT/tmp-a"; PB_TMP="$AB_ROOT/tmp-b"; mkdir -p "$PA_TMP" "$PB_TMP"
+( env TMPDIR="$PA_TMP" HERMES_SESSION_CHAT_ID=aro-chat-a HERMES_SESSION_ID=sess-gw-a \
+    AB_LEDGER="$AB_LEDGER" "$CC" "$A_DIR" reconcile session "$INSTR_A" > "$TA" 2>&1 ) & PA=$!
+( env TMPDIR="$PB_TMP" HERMES_SESSION_CHAT_ID=aro-chat-b HERMES_SESSION_ID=sess-gw-b \
+    AB_LEDGER="$AB_LEDGER" "$CC" "$B_DIR" reconcile session "$INSTR_B" > "$TB" 2>&1 ) & PB=$!
+wait "$PA"; RCA=$?; wait "$PB"; RCB=$?
+assert "par_a_exit0" 0 "$RCA" "$(cat "$TA")"
+assert "par_b_exit0" 0 "$RCB" "$(cat "$TB")"
+assert_contains "par_a_own_pair" "PAIR: verified (route gw-chat-a = send aro-chat-a" "$(cat "$TA")"
+assert_contains "par_b_own_pair" "PAIR: verified (route gw-chat-b = send aro-chat-b" "$(cat "$TB")"
+assert_contains "par_a_own_cron_arm" "aro-aro-chat-a-return-1101" "$(cat "$A_DIR/.cron_1101_armed" 2>/dev/null)"
+assert_contains "par_b_own_cron_arm" "aro-aro-chat-b-return-1101" "$(cat "$B_DIR/.cron_1101_armed" 2>/dev/null)"
+assert_not_contains "par_a_no_foreign_arm" "aro-chat-b" "$(cat "$A_DIR/.cron_1101_armed" 2>/dev/null)"
+assert_not_contains "par_b_no_foreign_arm" "aro-chat-a" "$(cat "$B_DIR/.cron_1101_armed" 2>/dev/null)"
+assert "par_rows_unmutated" "$PRE_ROWS" "$(sqlite3 "$AB_GWDB" "SELECT key||'='||value FROM state_meta ORDER BY key;")" "cross-audit: zero mutations on either row (no-op reconcile)"
+assert "par_no_extra_send" "1" "$(ledger_lines)" "the parallel reconciles classify no-op: no restore sends"
+
+echo "== backward compat: single-id gateway-routed shape without a pair =="
+new_ab_chat "$C_DIR" aro-chat-c ""
+hashpin_chat "$C_DIR"
+sqlite3 "$AB_GWDB" "INSERT INTO state_meta VALUES('loop:sess-gw-c', json_object('prompt', 'Run the ACD watch-shift: read $INSTR_C and follow it exactly (ESTOP check, STATE read first, watcher arm/check, auto-stop)', 'status', 'active', 'mode', 'interval', 'interval_seconds', 1800.0));"
+run_ab aro-chat-c sess-gw-c "$C_DIR" reconcile session "$INSTR_C"
+assert "legacy_exit0" 0 "$RC" "$OUT"
+assert "legacy_verdict" "reconciled" "$(printf '%s\n' "$OUT" | sed -n 's/^VERDICT: //p' | tail -1)"
+assert_not_contains "legacy_no_pair_lines" "PAIR:" "$OUT"
+assert_not_contains "legacy_no_refusal" "REFUSED" "$OUT"
+assert "legacy_zero_send" "1" "$(ledger_lines)" "no-op reconcile: still only the posctl send"
+# the legacy chat's SEND path (status = the "/loop status" wire send, pre-existing
+# behavior) carries the same identity chain — never a pair line, never a refusal, target
+# stays the campaign chat: byte-identical legacy behavior on the send machinery too.
+AB_WDB="$AB_GWDB" AB_WSID="sess-gw-c" AB_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+  SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 \
+  run_ab aro-chat-c sess-gw-c "$C_DIR" status
+assert "legacy_status_exit0" 0 "$RC" "$OUT"
+assert_not_contains "legacy_status_no_pair_lines" "PAIR:" "$OUT"
+assert "legacy_status_send_target" "aro-chat-c" "$(printf '%s' "$(cat "$AB_LEDGER")" | tail -1 | cut -f1)"
+assert "legacy_status_ledger2" "2" "$(ledger_lines)" "the status wire send, addressed to the campaign chat only"
+
+echo "== coverage guard: the controller consumes ONLY (no provisioning writes) =="
+assert_contains "controller_consumes_only" "PAIR: verified" "$(grep -o 'PAIR: verified' "$CC" | head -1)"
+assert_not_contains "controller_never_provisions" "provisioned_pair.json.tmp\|os.replace(tmp, path)" "$(grep 'O_WRONLY' "$CC" || echo 'clean')"
+assert "provisioner_exists" "1" "$([ -x "$PP" ] && echo 1 || echo 0)"
+
+echo "== SUMMARY: PASS=$PASS FAIL=$FAIL =="
+[ "$FAIL" = 0 ] || exit 1
+exit 0

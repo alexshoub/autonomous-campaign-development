@@ -507,6 +507,9 @@ new_fixture "" ""
 sed -i '' "s/CAMPAIGN_CHAT_ID='test-chat'/CAMPAIGN_CHAT_ID='test-chat'\nHERMES_CHAT_ID='local-xyz'/" "$S/campaign-chat.env"
 sqlite3 "$FXSTATE" "INSERT INTO sessions VALUES('local-xyz', 'local-xyz', 1.0);" \
   "INSERT INTO state_meta VALUES('loop:local-xyz', '{\"prompt\": \"p\", \"status\": \"active\", \"interval_seconds\": 60}');"
+# fd r6: HERMES_CHAT_ID pin = bridge shape -> the controller now REQUIRES a valid
+# provisioned_pair.json (single-id pair: the gateway row is the closure, L1).
+printf '{"campaign_id": "test-chat", "route_chat_id": "local-xyz", "send_chat_id": "local-xyz", "provisioned_at": "2026-12-19T00:00:00Z", "provenance": {"gateway_row_seen": {"chat_id": "local-xyz", "session_id": "local-xyz", "platform": "local"}}}' > "$S/provisioned_pair.json"
 run_cc "$S" status
 assert "hermes_chat_id_resolves_session" 0 "$RC" "$OUT"
 assert "hermes_chat_id_rows_loop_active" "ROWS: loop=active legacy=absent" "$(printf '%s' "$OUT" | grep '^ROWS:')"
@@ -518,7 +521,7 @@ sed -i '' "s/CAMPAIGN_CHAT_ID='test-chat'/CAMPAIGN_CHAT_ID='test-chat'\nHERMES_C
 sqlite3 "$FXSTATE" "DELETE FROM sessions WHERE chat_id = 'local-xyz';"
 run_cc "$S" status
 assert "hermes_chat_id_no_row_refused" 3 "$RC" "$OUT"
-assert_contains "refusal_names_resolution_id" "resolves chat_id local-xyz" "$OUT"
+assert_contains "refusal_names_resolution_id" "resolution local-xyz" "$OUT"
 case "$OUT" in
   *"resolves chat_id test-chat"*) FAIL=$((FAIL+1)); echo "FAIL refusal_wrong_id: output still names the campaign pin";;
   *) PASS=$((PASS+1)); echo "PASS refusal_wrong_id";;
@@ -1967,6 +1970,8 @@ new_fixture "" ""
 LOG="$ROOT/lig-a12-hermlog"; rm -f "$LOG"
 sed -i '' "s/CAMPAIGN_CHAT_ID='test-chat'/CAMPAIGN_CHAT_ID='test-chat'\nHERMES_CHAT_ID='local-xyz'/" "$S/campaign-chat.env"
 sqlite3 "$FXSTATE" "INSERT INTO sessions VALUES('local-xyz', 'local-xyz', 1.0);" "INSERT INTO gateway_routing(scope, session_key, entry_json, updated_at) VALUES('', 'agent:main:local:dm:local-xyz', '{\"active_turn_started_at\": null, \"active_turn_token\": null}', 1.0);"
+# fd r6: bridge shape requires the pair (single-id; the gateway row is the closure).
+printf '{"campaign_id": "test-chat", "route_chat_id": "local-xyz", "send_chat_id": "local-xyz", "provisioned_at": "2026-12-19T00:00:00Z", "provenance": {"gateway_row_seen": {"chat_id": "local-xyz", "session_id": "local-xyz", "platform": "local"}}}' > "$S/provisioned_pair.json"
 set_idle_fixture
 FK_SHOW_NOJOURNAL=1 FK_NODE_LOG="$LOG" FK_DB="$FXSTATE" \
 FK_MUTATE_DB="loop:local-xyz|prompt|@WIRE_PROMPT" \
@@ -1983,6 +1988,9 @@ seed_lease -30
 LOG="$ROOT/lig-a12-herm2log"; rm -f "$LOG"
 sed -i '' "s/CAMPAIGN_CHAT_ID='test-chat'/CAMPAIGN_CHAT_ID='test-chat'\nHERMES_CHAT_ID='local-nomatch'/" "$S/campaign-chat.env"
 sqlite3 "$FXSTATE" "INSERT INTO sessions VALUES('local-nomatch', 'local-nomatch', 1.0);"
+# fd r6: bridge shape requires the pair (single-id) — the cell's intent (S2 fallback hold
+# when the routing row needle matches nothing) stays intact past the pair gate.
+printf '{"campaign_id": "test-chat", "route_chat_id": "local-nomatch", "send_chat_id": "local-nomatch", "provisioned_at": "2026-12-19T00:00:00Z", "provenance": {"gateway_row_seen": {"chat_id": "local-nomatch", "session_id": "local-nomatch", "platform": "local"}}}' > "$S/provisioned_pair.json"
 seed_route_row   # row exists ONLY for local-abc — local-nomatch has none
 set_idle_fixture
 FK_SHOW_REALSHAPE=1 FK_NODE_LOG="$LOG" run_cc "$S" set --idle-gated "$INSTR" 1m
