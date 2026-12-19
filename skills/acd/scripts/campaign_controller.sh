@@ -984,6 +984,9 @@ loop_decision() {  # loop_decision <raw-status> -> one-line decision; ACTION:<te
     *) echo "FATAL: unreadable raw status '$st' — fail-closed hold" >&2; exit 2;;
   esac
 }
+rc_clear_after_fetch() {  # r2 leak-fix: post-fetch record removal — run after ANY listing fetch whose result window has closed and no parse_rc_clear/sweep follows (MEDIUM r2: post-sweep fetches republished chf-list-rc.$$ with nothing downstream to remove it — arm/confirm :1135, fired-removal confirm :1075, the FAULT-verdict probe :1092 — a fresh class record LEAKED on every such reconcile; harness 4caaf67 chf_rca_record_published expected 0 got 1). Pure telemetry: rm the $$-keyed record, reset PARSE_RC to the ok default. Advisory like the whole record path (rm -f ... || true): never aborts the fail-soft cron leg. Callers here are single-shell (no subshell), so the rm lands in the real file.
+  parse_rc_clear
+}
 reconcile_cron_state() {  # verify/arm the 11:01 return one-shot (dir 19: armed in advance, idempotent)
   # FAIL-SOFT BY CONTRACT: the cron leg never aborts the reconcile (a cron-leg fault is an
   # operator-warning verdict, not a row-restore refusal). set +e for the whole leg; every
@@ -1073,12 +1076,14 @@ except Exception:
       JOB_ID=$(printf '%s\n' "$found" | awk '{print $1}')
       "$HERMES_BIN" cron remove "$JOB_ID" >/dev/null 2>&1 || true
       if cron_arm_confirm "$want11"; then
+        rc_clear_after_fetch   # r2 leak-fix: this confirm is a post-sweep-window fetch — the sweep below never runs on this exit path
         echo "CRON: stale (fired) 11:01 one-shot removal FAILED — arm SKIPPED (operator warning, dir 19)"
         set -e; return 0
       fi
       echo "CRON: fired/expired 11:01 one-shot removed — re-arming (dir 19: a fired one-shot counts as ABSENT)"
       found=""
     else
+      rc_clear_after_fetch   # r2 leak-fix: the survey fetch published a record — PRESENT exits before the verdict-window clear and sweep ever run
       echo "CRON: 11:01 return one-shot present ($found)"; set -e; return 0
     fi
   fi
@@ -1096,6 +1101,7 @@ except Exception:
     else
       echo "CRON: cron listing PARSE FAULT (format drift) — verdict FAULT: survey fail-closed, 11:01 arm SKIPPED, foreign jobs untouched (operator warning, dir 19)"
     fi
+    rc_clear_after_fetch   # r2 leak-fix: the FAULT-verdict probe fetch published a record — this exit has NO sweep after it (the clear must precede the return, the r3b sweep below never runs on this path)
     set -e; return 0
   fi
   echo "CRON: 11:01 return one-shot NOT present in cron list (list parse: ok)"   # A8 H1: the $3 schedule token is consumed by classification only, never echoed (it may embed spaces); r2 H-1: an empty survey reaching this line is a CLEAN parse (FAULTed surveys exited above)
@@ -1107,17 +1113,22 @@ except Exception:
   if [ -n "$CHF_RC_START" ]; then
     { find "$CHF_RC_DIR" -maxdepth 1 -name 'chf-list-rc.*' -user "$(id -u)" ! -name "$CHF_RC_BASE" ! -newermt "$CHF_RC_START" -delete 2>/dev/null; } || true
   fi
+  # r2 leak-fix note: the sweep EXEMPTS this run's own $$ key (! -name "$CHF_RC_BASE") — any
+  # fetch made AFTER this line republishes that key and NOTHING sweeps it. Every exit path
+  # carrying a post-sweep fetch therefore calls rc_clear_after_fetch (the final arm confirm,
+  # the fired-removal confirm, the FAULT probe, and the remaining early returns).
   if [ "${INSTALL_TEST_MODE:-0}" = "1" ]; then
     echo "CRON: test mode: arm recorded in served marker only (no live cron)"
     # canon-fix r3 H-2: the marker RECORDS the canonical one-shot name it stands for (the
     # test-mode stand-in for the live `cron create --name "$want11"` below, which the tests
     # assert on via the served file) — the old bare truncate (`: >`) left the marker empty.
     printf '%s' "$want11" > "$SERVED/.cron_1101_armed" 2>/dev/null
+    rc_clear_after_fetch   # r2 leak-fix: test-mode path — the verdict probe's fetch record must not survive the leg (4caaf67: chf_rca_record_published got 1 exactly here)
     set -e; return 0
   fi
   # M8 (ocr r4): an unparsable clock is an operator WARNING and an arm SKIP — never a garbage
   # "unparsable-clock" schedule forwarded to cron create (the leg is fail-soft by contract).
-  when=$(window_next_applicable_workday) || { echo "CRON: next-workday clock unparsable — arm SKIPPED (operator warning, dir 19)"; set -e; return 0; }
+  when=$(window_next_applicable_workday) || { rc_clear_after_fetch; echo "CRON: next-workday clock unparsable — arm SKIPPED (operator warning, dir 19)"; set -e; return 0; }   # r2 leak-fix: the verdict probe's record is cleared on this early exit too
   # LIVE FACT B (18.12 11:01 CET repro, job 26fdbe2b9c25): a bare/local deliver target fails host
   # delivery — the preflight rejects 'local' as unknown and platform:chat is metasyntax (LIVE FACT
   # D below), so the arm creates deliver=origin: the origin chat is captured at CREATE time from
@@ -1137,6 +1148,7 @@ except Exception:
   else
     echo "CRON: arm FAILED/UNCONFIRMED — advance operator warning (dir 19)"
   fi
+  rc_clear_after_fetch   # r2 leak-fix (the brief's arm-path site): the arm/confirm listing is the LAST fetch of the reconcile and POST-sweep — the sweep above EXEMPTS $CHF_RC_BASE (never touches this run's own $$ key), so without this clear the confirm's record leaked on EVERY arm-path reconcile
   set -e
   return 0
 }
