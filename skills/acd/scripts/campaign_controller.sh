@@ -1111,7 +1111,35 @@ except Exception:
   # captured wall-clock string directly — no anchor file to leak. Fail-soft: never a data-path
   # abort; without a start timestamp (date failure) the sweep is skipped entirely.
   if [ -n "$CHF_RC_START" ]; then
-    { find "$CHF_RC_DIR" -maxdepth 1 -name 'chf-list-rc.*' -user "$(id -u)" ! -name "$CHF_RC_BASE" ! -newermt "$CHF_RC_START" -delete 2>/dev/null; } || true
+    # I6 (r5, amended after the Codex cross-check): mtime alone does NOT prove the owning
+    # controller exited — a parallel LIVE controller started EARLIER holds older-mtime
+    # records. Sweep eligibility therefore additionally requires the pid embedded in the
+    # record name (chf-list-rc.<pid>) to be DEAD: kill -0 must fail specifically with
+    # "no such process". ANY other probe failure (EPERM ambiguity, probe outage) means
+    # POTENTIALLY LIVE -> the record STANDS. Cheap (one kill per candidate, candidates are
+    # rare) and advisory like the whole sweep (fail-soft: never aborts the data path).
+    chf_sweep_stale() {
+      local f base pid perr
+      while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        base="${f##*/}"
+        [ "$base" != "$CHF_RC_BASE" ] || continue          # never our own key
+        pid="${base#chf-list-rc.}"
+        case "$pid" in
+          ''|*[!0-9]*) rm -f "$f" 2>/dev/null || true; continue;;  # pre-pid-naming legacy leaks: no owning pid exists to probe, mtime-stale alone is sweep-eligible (r3b form; a live controller ALWAYS publishes chf-list-rc.$$)
+        esac
+        # bash's kill -0 returns 1 BOTH for a dead pid (ESRCH, "No such process") and for a
+        # live other-uid pid (EPERM, "Operation not permitted") — the rc alone cannot
+        # distinguish them, so the DIAGNOSTIC string is the discriminator (LC_ALL=C-pinned).
+        perr="$(LC_ALL=C kill -0 "$pid" 2>&1)" && continue # live -> stand
+        case "$perr" in
+          *"No such process"*) ;;                          # dead -> the ONLY sweep-eligible class
+          *) continue;;                                    # EPERM/ambiguity/probe outage = POTENTIALLY LIVE -> stand
+        esac
+        rm -f "$f" 2>/dev/null || true
+      done < <(find "$CHF_RC_DIR" -maxdepth 1 -name 'chf-list-rc.*' -user "$(id -u)" ! -name "$CHF_RC_BASE" ! -newermt "$CHF_RC_START" 2>/dev/null)
+    }
+    chf_sweep_stale
   fi
   # r2 leak-fix note: the sweep EXEMPTS this run's own $$ key (! -name "$CHF_RC_BASE") — any
   # fetch made AFTER this line republishes that key and NOTHING sweeps it. Every exit path
