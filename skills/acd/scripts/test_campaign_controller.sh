@@ -434,10 +434,25 @@ assert_contains() {  # assert_contains <name> <needle> <haystack>
   case "$haystack" in
     *"$needle"*) PASS=$((PASS+1)); echo "PASS $name";;
     *) FAIL=$((FAIL+1)); echo "FAIL $name: missing [$needle]
----
+----
 $haystack
----";;
+----";;
   esac
+}
+
+# r6 round4: structural JSON field read — parse <json>, extract <field>'s value.
+# Format-agnostic BY CONSTRUCTION (the VALUE is compared, never a text needle):
+# spaced and compact JSON both parse; unparseable JSON or a missing field prints
+# nothing, so the caller's assert mismatches and FAILS (parse failure -> empty).
+json_field_eq() {  # json_field_eq <json> <field> -> field value on stdout ("" = fail path)
+  local json="$1" field="$2"
+  python3 - "$json" "$field" <<'PY' 2>/dev/null
+import json, sys
+try:
+    print(json.loads(sys.argv[1])[sys.argv[2]])
+except Exception:
+    pass
+PY
 }
 
 # durable row JSON templates (float interval = loop rows; int = legacy heartbeat rows).
@@ -2052,7 +2067,19 @@ run_cc "$S" set --idle-gated "$INSTR" 1m
 assert "nobypass_arm_refused_exit3" 3 "$RC" "$OUT"
 assert_contains "nobypass_arm_refused_reason" "bridge shape" "$OUT"
 assert "nobypass_arm_no_new_send" "$NSEND_BEFORE" "$(wc -l < "$LOG" 2>/dev/null || echo 0)"
-assert_contains "nobypass_arm_row_untouched" '"status": "active"' "$(sqlite3 "$FXSTATE" "SELECT value FROM state_meta WHERE key='loop:local-xyz';")"
+# r6 round4: structural check (was a '"status": "active"' substring needle that only
+# matched spaced JSON; the controller writes compact JSON — round-3 log proved the row
+# intact). json_field_eq parses state_meta's value and extracts .status, so the VALUE
+# assertion is format-agnostic; wrong/missing/unparseable still FAIL.
+assert "nobypass_arm_row_untouched" active "$(json_field_eq "$(sqlite3 "$FXSTATE" "SELECT value FROM state_meta WHERE key='loop:local-xyz';")" status)"
+
+# micro negative block: the SAME parser, five fixture rows — value/field/format outcomes.
+json_row() { sqlite3 "$FXSTATE" "SELECT '$1'"; }
+assert "json_field_eq_spaced_active_accept" active "$(json_field_eq "$(json_row '{ "prompt": "p", "status": "active", "interval_seconds": 60 }')" status)"
+assert "json_field_eq_compact_active_accept" active "$(json_field_eq "$(json_row '{"prompt":"p","status":"active","interval_seconds":60}')" status)"
+assert "json_field_eq_status_paused_mismatch" active "$(json_field_eq "$(json_row '{"prompt":"p","status":"paused","interval_seconds":60}')" status)"
+assert "json_field_eq_no_status_field_fails" active "$(json_field_eq "$(json_row '{"prompt":"p","interval_seconds":60}')" status)"
+assert "json_field_eq_invalid_json_fails" active "$(json_field_eq "$(json_row 'not-json{')" status)"
 
 # ... and WITHOUT the local row the fallback must stay a hold (needle matched nothing)
 INSTR=$(instr_for a12herm2)
