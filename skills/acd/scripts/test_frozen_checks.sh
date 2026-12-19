@@ -38,6 +38,19 @@ SUITE="$SCRIPT_DIR/test_campaign_controller.sh"
 [ -f "$CC" ] || { echo "FATAL: controller missing: $CC"; exit 2; }
 [ -f "$SUITE" ] || { echo "FATAL: suite missing: $SUITE"; exit 2; }
 
+# Session-env hygiene (coordinator validation of 3410217: the invoking harness exports
+# HERMES_SESSION_*; the cron surface refuses ANY inherited session env — identity_gate
+# 'cron surface must NOT carry session env', campaign_controller.sh :499 — so fc1..fc4
+# controller legs all REFUSED, exit 2, red by artifact). CRON-surface identity here is
+# served-file-borne ONLY (campaign-chat.env + ownership_stamp.json; cron wakes carry NO
+# HERMES_SESSION_*), never env-borne: strip the session vars for EVERY controller
+# invocation (suite fixture hygiene: fixtures reset their knob env at cell start).
+sanitize_session_env() {
+  unset HERMES_SESSION_CHAT_ID HERMES_SESSION_ID HERMES_SESSION_KEY \
+    HERMES_SESSION_SOURCE HERMES_SESSION_SCOPE_ID HERMES_SESSION_PLATFORM 2>/dev/null || true
+}
+sanitize_session_env
+
 ROOT="$(mktemp -d "${TMPDIR:-/tmp}/chf-frozen.XXXXXXXX")" || exit 2
 BIN="$ROOT/bin"; mkdir -p "$BIN"
 REAL_PY="$(command -v python3)" || { echo "FATAL: python3 not found"; exit 2; }
@@ -206,6 +219,7 @@ instr_for() { local f="$ROOT/instr-$1.md"; printf 'watch the thing\n' > "$f"; pr
 WRAPPED_PID=""
 wrap() {  # wrap <served> <sandbox-TMPDIR> <logfile> <instr>  (prefix env: FK_*, FC_ARM_555, PATH)
   local served="$1" sb="$2" log="$3" instr="$4" rc=0
+  sanitize_session_env   # belt: re-strip session vars in case a caller re-exported them
   local disc="$ROOT/disc.$RANDOM.$RANDOM"
   rm -f "$disc"
   env FK_NODE_LOG="${FK_NODE_LOG:-}" FK_READ_TEXT="${FK_READ_TEXT:-}" FK_DB="${FK_DB:-}" \
@@ -423,6 +437,7 @@ fc4_leg() {
   # two concurrent wrapped reconciles (~1s stagger), each with its OWN discovery file
   wrap_disc() {  # wrap_disc <disc> <served> <sb> <log> <instr>
     local disc="$1" served="$2" sb="$3" log="$4" instr="$5" rc=0
+    sanitize_session_env   # belt: the FC4 leg runs in its own ( ... ) & subshell
     env FK_READ_TEXT="${FK_READ_TEXT:-}" SET_CONFIRM_POLL_N="${SET_CONFIRM_POLL_N:-}" SET_CONFIRM_POLL_SECS="${SET_CONFIRM_POLL_SECS:-}" TMPDIR="$sb" \
       bash -c 'printf "%s" "$$" > "$3"
 exec "$1" "$2" reconcile cron "$4" 1m' _ "$CC" "$served" "$disc" "$instr" > "$log" 2>&1 || rc=$?
