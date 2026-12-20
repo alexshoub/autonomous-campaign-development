@@ -6,7 +6,7 @@
 # runtime file $ORCA_USER_DATA_PATH/orca-runtime.json. Before ANY send: target == CAMPAIGN_CHAT_ID (chat-send double-checks);
 # runtime binding (pinned runtimeId == ORCA_RUNTIME_ID, live pid; `orca agent show` _meta.runtimeId == pinned); sqlite3 +
 # python3 present; HERMES_STATE_DB pinned/existing/openable; ALL durable reads READ-ONLY (`file:...?mode=ro`).
-# Usage: campaign_controller.sh <served-dir> set <instruction-path> [interval]|status|pause|resume|stop — interval default 30m (tests may pass 1m); non-set -> the literal /loop <cmd>.
+# Usage: campaign_controller.sh <served-dir> set <instruction-path> [interval]|status|pause|resume|stop — interval default 30m (tests may pass 1m); non-set -> the literal /loop <cmd>. fd r7: `identity-check` — read-only machine identity verdict (no send, no hermes call).
 # Return contract: 0 ok (confirmed; stop confirmed or ALREADY); 3 REFUSED (pin violation, foreign timer, low interval, unusable pin); 1 NO CONFIRMATION (budget burnt); 2 ENVIRONMENT (missing CLI, unusable pins, failed durable read, malformed row, unparsable runtime json).
 # set runs as ONE tracked process: pre-checks -> baseline tail -> send -> poll (native candidate + MANDATORY durable all-field verify) until confirmation
 # or budget; interval compared NUMERICALLY (loop rows float "1800.0", legacy heartbeat rows int "1800"), status active. FAILED DURABLE READS AND
@@ -56,7 +56,15 @@ sqlite3 "file:${HERMES_STATE_DB}?mode=ro" "SELECT count(*) FROM sqlite_master;" 
 # dev/ino match — else FATAL exit 2. r9 RL48 (+r10 T2: EPERM means the claim pid is ALIVE): a fresh lockfile whose .claim side-car names a LIVE pid
 # on a DIFFERENT inode means the old holder still flocks a replaced file -> FATAL exit 2. WHY: two overlapping stops could both see loop=active and
 # both send — the loser falls through to the heartbeat handler and CLEARS a paused legacy heartbeat (R6-1 loss). BEFORE any state read.
-if [ -z "${CONTROLLER_LOCK_FD:-}" ]; then
+# r7fix2 (ocr MEDIUM): identity-check is EXEMPT — it performs NO sends, NO durable writes, NO
+# cron/pause mutations, so a single-flight claim ON its behalf would itself be the served-dir
+# write its "READ-ONLY … NO writes" contract forbids (O_RDWR|O_CREAT + pid claim + .claim
+# side-car exit 2 on a read-only served dir). A verdict command observes in-flight state fine
+# (fail-closed verdicts unchanged) and cannot race a mutating command's row decision, so the
+# exemption is sound; the claim still serializes EVERY mutating command byte-identically and
+# the inner pass still authenticates the ambient fd for every class that took the claim. If
+# identity-check ever grows a send or a mutation, this exemption MUST be re-evaluated.
+if [ "$CMD" != "identity-check" ] && [ -z "${CONTROLLER_LOCK_FD:-}" ]; then  # r7fix2: the verdict skips the claim entirely (see above); every mutating command takes it unchanged
   exec python3 -c 'import fcntl, os, signal, sys
 lp, argv = sys.argv[1], sys.argv[2:]
 try:
@@ -116,6 +124,10 @@ trap 'kill -TERM "${SEND_PID:-}" "${WATCHDOG_PID:-}" 2>/dev/null || true; [ -n "
 trap 'kill -TERM "${SEND_PID:-}" "${WATCHDOG_PID:-}" 2>/dev/null || true; [ -n "${LEDGER:-}" ] && patch_ledger "signal-terminated" 2>/dev/null || true; rm -f "$SERVED/controller.lock.claim" 2>/dev/null || true; exit 130' INT
 trap 'kill -TERM "${SEND_PID:-}" "${WATCHDOG_PID:-}" 2>/dev/null || true; [ -n "${LEDGER:-}" ] && patch_ledger "signal-terminated" 2>/dev/null || true; rm -f "$SERVED/controller.lock.claim" 2>/dev/null || true; exit 129' HUP
 # inner pass: the ambient fd must prove it IS this run's held lock (r9 RH1)
+# r7fix2: the ambient-fd auth authenticates the single-flight claim's exec-passed fd — a path
+# identity-check never takes (no claim, no exec), so the verdict command skips this block too;
+# every mutating command authenticates exactly as before.
+if [ "$CMD" != "identity-check" ]; then
 python3 -c 'import os, sys, fcntl
 lp, fdn, mypid = sys.argv[1], int(os.environ.get("CONTROLLER_LOCK_FD", "")), sys.argv[2]
 fresh = os.open(lp, os.O_RDONLY)
@@ -133,6 +145,7 @@ case "$AUTHRC" in
   4) echo "FATAL: CONTROLLER_LOCK_FD=$CONTROLLER_LOCK_FD does not hold the lock (ambient fake fd)" >&2; exit 2;;
   *) echo "FATAL: lock fd authentication failed (rc $AUTHRC)" >&2; exit 2;;
 esac; unset CONTROLLER_LOCK_FD  # single process from here (fd var would leak into children)
+fi  # r7fix2: end of the non-verdict-only lock machinery (claim gate at the top, auth gate here — mutating commands take both unchanged)
 
 # --- chat-id + runtime binding verification (every invocation, ONE profile) ---
 LIVE_RT="$ORCA_USER_DATA_PATH/orca-runtime.json"
@@ -283,6 +296,48 @@ if [ -f "$SERVED/provisioned_pair.json" ]; then
   [ "$PGRC" = 2 ] && { echo "FATAL: provisioned_pair verification fault — fail-closed, no send, no write" >&2; exit 2; }
   [ "$PGRC" = 0 ] || { echo "VERDICT: pair_refused"; exit 3; }
   echo "PAIR: verified (route $PAIR_ROUTE_ID = send $CAMPAIGN_CHAT_ID, same-chat closure ok)"
+fi
+
+# --- fd r7 FD-BRIDGE-IDENTITY: pair-bound row ownership ---------------------------
+# After PAIR verified (G1-G3 green above), the route-keyed loop/heartbeat row is the
+# campaign's OWN for EVERY consumer that classifies or keys rows by session id
+# (reconcile foreign check, set foreign-row refusal, pause, status ROWS, restore, stop).
+# The sessions lookups run against RESOLUTION_CHAT_ID (= the verified pair route on a
+# bridge), so row state_meta keys resolve under loop:<route-session>; a row stamped with
+# route.chat_id == the verified route is the same-chat pair-bound row — OWN, not foreign.
+# WITHOUT a verified pair, ownership stays the legacy single-pin rule, byte-identical:
+# F4 refusals remain for genuinely foreign rows, bridge-without-pair keeps refusing at
+# identity, single-id gateway-routed chats never consult any of this.
+row_ownership_chat_id() {  # -> the chat id a route.chat_id-bearing row is OWN for ("" = none)
+  if [ -n "${PAIR_ROUTE_ID:-}" ]; then printf '%s' "$PAIR_ROUTE_ID"
+  else printf '%s' "$OWN_CHAT_ID"; fi
+}
+row_is_pair_bound_own() {  # row_is_pair_bound_own <row_route_chat_id> -> 0 iff pair-bound OWN
+  [ -n "${PAIR_ROUTE_ID:-}" ] || return 1
+  [ -n "$1" ] || return 1
+  [ "$1" = "$PAIR_ROUTE_ID" ] || return 1   # the row must be stamped with THE verified route itself
+  return 0
+}
+
+# `identity-check` (fd r7): READ-ONLY machine verdict on the surface identity binding —
+# the SAME gate code set/reconcile run (runtime pins + orca show + bridge/pair gates
+# above; ZERO duplicated logic), NO writes, NO send, NO hermes/node invocation. Verdicts:
+#   IDENTITY: ok (pair-bound surface route <route> = send <send>)  exit 0 — a VERIFIED
+#     pair binds the surface (this bridge shape's route id == the send pin);
+#   IDENTITY: none                                                 exit 0 — the
+#     single-id gateway-routed shape (resolution == campaign pin; no pair needed);
+#   IDENTITY: refused …                                            exit 3 — bridge
+#     shape without/bad pair: the exact verdicts set/reconcile produce at identity
+#     (VERDICT pair_refused + the gate's own refusal reason).
+if [ "$CMD" = "identity-check" ]; then
+  if [ -z "${HERMES_CHAT_ID:-}" ] || [ "$RESOLUTION_CHAT_ID" = "$CAMPAIGN_CHAT_ID" ]; then
+    echo "IDENTITY: none"; exit 0
+  fi
+  if [ -n "${PAIR_ROUTE_ID:-}" ]; then
+    echo "IDENTITY: ok (pair-bound surface route $PAIR_ROUTE_ID = send $CAMPAIGN_CHAT_ID)"; exit 0
+  fi
+  echo "VERDICT: pair_refused"
+  echo "IDENTITY: refused: bridge shape resolution $RESOLUTION_CHAT_ID != campaign pin $CAMPAIGN_CHAT_ID without a verified provisioned_pair.json — the set/reconcile identity verdict"; exit 3
 fi
 
 # meta_value: sqlite3 FAILURE (SQLITE_BUSY on concurrent gateway commits, lock, corruption) exits 2 — a failed read NEVER fails open as "absent" (would skip the foreign-timer guard / fake stop ALREADY); key bound via .param.
@@ -948,14 +1003,20 @@ cmd_reconcile() {
     # here with the fail-closed verdict instead of a silent exit-2 shell abort.
     rrc=0; read_own_row loop || rrc=$?
     [ "$rrc" = 2 ] && { echo "FATAL: malformed own loop row — fail-closed hold" >&2; exit 2; }
-    if [ -n "$ROUTE_CHAT_ID" ] && [ "$ROUTE_CHAT_ID" != "$OWN_CHAT_ID" ]; then
-      # L10 (ocr r4): the foreign-row exit runs the cron leg too — dir 19 arms/verifies the
-      # 11:01 return one-shot at EVERY lifecycle seam; the leg is fail-soft and only ever
-      # touches own-prefixed jobs (F4), so a foreign-row campaign never skips the operator arm.
-      if [ "${ARO_RECONCILE_SKIP_CRON:-0}" != "1" ]; then
-        reconcile_cron_state
+    if [ -n "$ROUTE_CHAT_ID" ]; then
+      if row_is_pair_bound_own "$ROUTE_CHAT_ID"; then
+        echo "ROW: own (pair-bound route.chat_id $ROUTE_CHAT_ID = verified pair route = send $CAMPAIGN_CHAT_ID) — pair-bound ownership (F4 unchanged)"
+      elif [ -n "$OWN_CHAT_ID" ] && [ "$ROUTE_CHAT_ID" = "$OWN_CHAT_ID" ]; then
+        :   # legacy own row: falls through to the decision table unchanged
+      else
+        # L10 (ocr r4): the foreign-row exit runs the cron leg too — dir 19 arms/verifies the
+        # 11:01 return one-shot at EVERY lifecycle seam; the leg is fail-soft and only ever
+        # touches own-prefixed jobs (F4), so a foreign-row campaign never skips the operator arm.
+        if [ "${ARO_RECONCILE_SKIP_CRON:-0}" != "1" ]; then
+          reconcile_cron_state
+        fi
+        echo "ROW: foreign (route.chat_id $ROUTE_CHAT_ID != own $OWN_CHAT_ID) — read-only fact, never modified (F4)"; echo "VERDICT: reconciled"; exit 0
       fi
-      echo "ROW: foreign (route.chat_id $ROUTE_CHAT_ID != own $OWN_CHAT_ID) — read-only fact, never modified (F4)"; echo "VERDICT: reconciled"; exit 0
     fi
   fi
   ROW_ST=$(row_raw_status loop) || { echo "FATAL: raw status read failed (reconcile)" >&2; exit 2; }
@@ -1398,7 +1459,7 @@ case "$CMD" in
     esac
     WIRE_PROMPT="Run the ACD watch-shift: read $INSTR and follow it exactly (ESTOP check, STATE read first, watcher arm/check, auto-stop)";;
   hash-pin) cmd_hash_pin; exit 0;;
-  *) echo "REFUSED: command '$CMD' not whitelisted (set|status|pause|resume|stop|reconcile|hash-pin)"; exit 3;;
+  *) echo "REFUSED: command '$CMD' not whitelisted (set|status|pause|resume|stop|reconcile|hash-pin|identity-check)"; exit 3;;
 esac
 [ "$CMD" != "set" ] || case "$SET_MODE" in legacy|after-idle|idle-gated) ;; *) echo "REFUSED: unusable set mode '$SET_MODE'"; exit 3;; esac
 WIRE_PROMPT="Run the ACD watch-shift: read $INSTR and follow it exactly (ESTOP check, STATE read first, watcher arm/check, auto-stop)"  # EXACT key for check_loop_row (a substring once let a prefix misclassify)
@@ -1407,7 +1468,9 @@ WIRE_PROMPT="Run the ACD watch-shift: read $INSTR and follow it exactly (ESTOP c
 # check_loop_row's EXACT key matches for both the pre-check and the confirmation poll.
 # ONLY set/reconcile need SECS — status/pause/resume/stop must NOT parse the (empty) INTERVAL
 # or they would exit 3 before running (the ROWS regression this guard fixes).
-if [ "$CMD" = "set" ] || [ "$CMD" = "reconcile" ]; then
+# fd r7: on the reconcile restore path ONLY the `set` action needs SECS (the resume wire text
+# is "/loop resume" — a defaulted tick arg must not refuse a schedule-pause resume restore).
+if [ "$CMD" = "set" ] || { [ "$CMD" = "reconcile" ] && [ "${ARO_RESTORE_ACTION:-}" = "set" ]; }; then
   [ -n "$SECS" ] || SECS=$(parse_interval_secs "$INTERVAL") || SECS="BAD"
   [ "$SECS" != "BAD" ] || { echo "REFUSED: unusable interval '$INTERVAL'"; exit 3; }
 fi
@@ -1442,7 +1505,25 @@ if [ "$CMD" = "set" ]; then  # FOREIGN live loop is never silently replaced (loo
     # reaches it (its dispatch arm is `reconcile`, classified by the decision table before any
     # send), so the flag-gated re-arm branch here was dead (ocr r1 low) — the strict foreign-row
     # refusal is unconditional again.
-    echo "REFUSED: foreign loop:<$SESSION_ID> timer is $LOOP_ST (prompt/interval differ) — left in place"; exit 3
+    # fd r7 pair-bound ownership: on a VERIFIED pair the row keyed by the route session is the
+    # campaign's OWN same-chat row — an active pair-bound row with a drifting prompt/interval is
+    # the reconcile-replace class, never the foreign-refusal class; F4 stays for genuinely
+    # foreign rows (no pair relation) and every non-pair shape is byte-identical.
+    OWNROW_ROUTE=""
+    if [ -f "$SERVED/provisioned_pair.json" ]; then
+      ROUTE_CHAT_ID=""
+      read_own_row loop >/dev/null 2>&1 || true   # malformed route/row -> OWNROW_ROUTE stays "" -> NOT pair-bound -> legacy refusal
+      OWNROW_ROUTE="$ROUTE_CHAT_ID"
+    fi
+    PB_OWN=0
+    [ "$LOOP_ST" = "active" ] && row_is_pair_bound_own "$OWNROW_ROUTE" && PB_OWN=1
+    if [ "$PB_OWN" = "1" ]; then
+      echo "NOTE: pair-bound own loop:<$SESSION_ID> row is $LOOP_ST with a drifting prompt/interval (route.chat_id $OWNROW_ROUTE = verified pair route) — replace is the reconcile/restore class, send withheld on plain set"
+      echo "VERDICT: already"   # machine-readable terminal token (VERDICT emission contract)
+      exit 0
+    else
+      echo "REFUSED: foreign loop:<$SESSION_ID> timer is $LOOP_ST (prompt/interval differ) — left in place"; exit 3
+    fi
   fi
   # --- idle-gated: the decision table gates EVERY send; busy refuses exit 3 immediately ---
   if [ "$SET_MODE" = "idle-gated" ]; then

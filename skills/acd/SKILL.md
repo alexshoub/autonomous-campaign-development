@@ -309,7 +309,12 @@ gateway), immediately after kickoff and BEFORE declaring the session autonomous:
      skills/acd/templates/chatkind_loop_instruction.md > <served-dir>/chatkind_loop_instruction.md
    ```
    (`{prefix}` becomes the campaign prefix, `<served>` the served dir path; the
-   template carries the same note.)
+   template carries the same note.) Identity binding contract: the surface
+   binding is accepted when `campaign_controller.sh <served-dir> identity-check`
+   exits 0 with `IDENTITY: ok` (pair-verified bridge surface); exit 0
+   `IDENTITY: none` = single-id gateway-routed shape, proceed as today; exit 3
+   `IDENTITY: refused` = the IDENTITY-REFUSED verdict as today. ESTOP-first
+   ordering unchanged; an unknown/absent pair on a bridge shape still refuses.
 3. Arm the backup loop DEFERRED - prepare the install parameters at START
    (served dir + instruction copy from step 2), then arm via `set --after-idle`;
    NEVER an immediate send (a busy coordinator turn makes the gateway refuse a

@@ -135,7 +135,8 @@ printf '%s\t%s\n' "$CHAT" "$TEXT" >> "${AB_LEDGER:-/dev/null}"
 if [ -n "${AB_WDB:-}" ] && [ -n "${AB_WSID:-}" ]; then
   W="${TEXT#/loop }"; WIRE="${W#* }"; WIRE="${WIRE% --later --forever}"
   WESC="${WIRE//\'/\'\'}"
-  sqlite3 "$AB_WDB" "INSERT INTO state_meta VALUES('loop:$AB_WSID', json_object('prompt', '$WESC', 'status', 'active', 'mode', 'interval', 'interval_seconds', 60.0)) ON CONFLICT(key) DO UPDATE SET value = excluded.value;" || { echo "FATAL: fixture arm-row write failed" >&2; exit 2; }
+  WST="${AB_WSTATUS:-active}"   # fd r7 (additive): pause polls need the durable row to LAND paused; default unchanged
+  sqlite3 "$AB_WDB" "INSERT INTO state_meta VALUES('loop:$AB_WSID', json_object('prompt', '$WESC', 'status', '$WST', 'mode', 'interval', 'interval_seconds', 60.0)) ON CONFLICT(key) DO UPDATE SET value = excluded.value;" || { echo "FATAL: fixture arm-row write failed" >&2; exit 2; }
 fi
 echo "SENT ok: (fake)"
 FAKE
@@ -178,7 +179,7 @@ run_ab() {  # run_ab <identity-chat> <identity-sid> <served> <args...> -> RC/OUT
   local ichat="$1" isid="$2" served="$3"; shift 3
   OUT=$(env TMPDIR="$AB_ROOT" \
     HERMES_SESSION_CHAT_ID="$ichat" HERMES_SESSION_ID="$isid" \
-    AB_LEDGER="$AB_LEDGER" AB_WDB="${AB_WDB:-}" AB_WSID="${AB_WSID:-}" AB_READ_TEXT="${AB_READ_TEXT:-}" \
+    AB_LEDGER="$AB_LEDGER" AB_WDB="${AB_WDB:-}" AB_WSID="${AB_WSID:-}" AB_READ_TEXT="${AB_READ_TEXT:-}" AB_WSTATUS="${AB_WSTATUS:-}" \
     SET_CONFIRM_POLL_N="${SET_CONFIRM_POLL_N:-}" SET_CONFIRM_POLL_SECS="${SET_CONFIRM_POLL_SECS:-}" \
     "$CC" "$served" "$@" 2>&1)
   RC=$?
@@ -340,6 +341,138 @@ assert "legacy_status_exit0" 0 "$RC" "$OUT"
 assert_not_contains "legacy_status_no_pair_lines" "PAIR:" "$OUT"
 assert "legacy_status_send_target" "aro-chat-c" "$(printf '%s' "$(cat "$AB_LEDGER")" | tail -1 | cut -f1)"
 assert "legacy_status_ledger2" "2" "$(ledger_lines)" "the status wire send, addressed to the campaign chat only"
+
+echo "== fd r7 pair-bound ownership + identity-check (additive; F4 unchanged) =="
+# idchk_a: bridge + VERIFIED pair -> IDENTITY: ok, exit 0 (read-only)
+run_ab aro-chat-a sess-gw-a "$A_DIR" identity-check
+assert "idchk_a_exit0" 0 "$RC" "$OUT"
+assert_contains "idchk_a_ok" "IDENTITY: ok (pair-bound surface route gw-chat-a = send aro-chat-a)" "$OUT"
+# idchk_b: same verdict on the B bridge fixture
+run_ab aro-chat-b sess-gw-b "$B_DIR" identity-check
+assert "idchk_b_exit0" 0 "$RC" "$OUT"
+assert_contains "idchk_b_ok" "IDENTITY: ok (pair-bound surface route gw-chat-b = send aro-chat-b)" "$OUT"
+# idchk_none: single-id gateway-routed shape (no pair) -> IDENTITY: none, exit 0
+run_ab aro-chat-c sess-gw-c "$C_DIR" identity-check
+assert "idchk_none_exit0" 0 "$RC" "$OUT"
+assert_contains "idchk_none_none" "IDENTITY: none" "$OUT"
+assert_not_contains "idchk_none_no_ok" "IDENTITY: ok" "$OUT"
+# idchk_refused: bridge shape WITHOUT a pair -> exit 3 (the set/reconcile identity verdict)
+rm -f "$B_DIR/provisioned_pair.json"
+run_ab aro-chat-b sess-gw-b "$B_DIR" identity-check
+assert "idchk_missing_exit3" 3 "$RC" "$OUT"
+assert_contains "idchk_missing_refused" "REFUSED: bridge shape" "$OUT"
+assert_not_contains "idchk_missing_verdict" "VERDICT: pair_refused" "$OUT"   # no-pair bridge refuses BEFORE the pair gate (no-pair verdict differs from forged-pair's)
+# idchk_badpair: FORGED pair (probe session adopts a DIFFERENT route) -> exit 3 (G1-G3)
+printf '{"campaign_id": "aro-chat-b", "route_chat_id": "gw-chat-b", "send_chat_id": "aro-chat-b", "provisioned_at": "2026-12-20T00:00:00Z", "provenance": {"gateway_row_seen": {"chat_id": "gw-chat-b", "session_id": "sess-gw-b", "platform": "local"}, "send_probe": {"session_id": "orca-sess-a"}}}\n' > "$B_DIR/provisioned_pair.json"
+run_ab aro-chat-b sess-gw-b "$B_DIR" identity-check
+assert "idchk_badpair_exit3" 3 "$RC" "$OUT"
+assert_contains "idchk_badpair_refused" "does not adopt route gw-chat-b" "$OUT"
+assert "idchk_badpair_verdict" "pair_refused" "$(printf '%s\n' "$OUT" | sed -n 's/^VERDICT: //p' | tail -1)"
+OUT=$("$PP" "$B_DIR" aro-chat-b aro-chat-b 2>&1) || { echo "FATAL: re-provision B failed: $OUT"; exit 2; }   # restore the valid pair
+# idchk_ro (r7fix2 ocr MEDIUM): identity-check performs ZERO served-dir writes — the
+# single-flight claim is exempted for the verdict (no controller.lock O_RDWR|O_CREAT, no pid
+# claim, no .claim side-car), proven two ways: zero files newer than the marker on a WRITABLE
+# dir, and the FULL verified-pair verdict with exit 0 on a READ-ONLY (555) served dir where
+# any O_CREAT write would FATAL exit 2.
+touch "$AB_ROOT/.wm8"; sleep 0.2
+run_ab aro-chat-b sess-gw-b "$B_DIR" identity-check
+assert "idchk_writable_exit0" 0 "$RC" "$OUT"
+assert "idchk_zero_served_writes" "0" "$(served_mutations "$B_DIR" "$AB_ROOT/.wm8")" "verdict run on a writable dir must not create lock artifacts"
+chmod 555 "$B_DIR"
+run_ab aro-chat-b sess-gw-b "$B_DIR" identity-check
+RC_RO=$RC; OUT_RO="$OUT"; chmod 755 "$B_DIR"
+assert "idchk_readonly_served_exit0" 0 "$RC_RO" "$OUT_RO"
+assert_contains "idchk_readonly_served_ok" "IDENTITY: ok (pair-bound surface route gw-chat-b = send aro-chat-b)" "$OUT_RO"
+
+# frow_bridge: route-STAMPED loop row on the pair's route -> OWN (pair-bound), not foreign.
+# Complete no-op row (exact prompt + interval) so the OWN classification line is the
+# observable (the row classifies as own BEFORE the decision table). Zero sends, zero row
+# mutation, zero served-dir writes (F4 intact).
+hashpin_chat "$B_DIR"
+rm -f "$B_DIR/.cron_1101_armed"
+B_WIRE="Run the ACD watch-shift: read $INSTR_B and follow it exactly (ESTOP check, STATE read first, watcher arm/check, auto-stop)"
+sqlite3 "$AB_GWDB" "INSERT INTO state_meta VALUES('loop:sess-gw-b', json_object('prompt', '$B_WIRE', 'status', 'active', 'mode', 'interval', 'interval_seconds', 60.0, 'route', json_object('chat_id', 'gw-chat-b'))) ON CONFLICT(key) DO UPDATE SET value = excluded.value;"
+FB_ROW_BEFORE=$(sqlite3 "$AB_GWDB" "SELECT value FROM state_meta WHERE key='loop:sess-gw-b';")
+touch "$AB_ROOT/.wm7"; sleep 0.2
+PRE_LEDGER=$(ledger_lines)
+run_ab aro-chat-b sess-gw-b "$B_DIR" reconcile session "$INSTR_B"
+assert "frow_bridge_exit0" 0 "$RC" "$OUT"
+assert_contains "frow_bridge_own_line" "ROW: own (pair-bound route.chat_id gw-chat-b = verified pair route = send aro-chat-b)" "$OUT"
+assert_contains "frow_bridge_verdict" "VERDICT: reconciled" "$OUT"
+assert "frow_bridge_row_bit_identical" "$FB_ROW_BEFORE" "$(sqlite3 "$AB_GWDB" "SELECT value FROM state_meta WHERE key='loop:sess-gw-b';")"
+assert "frow_bridge_no_send" "$PRE_LEDGER" "$(ledger_lines)" "pair-bound no-op reconcile: no restore send"
+FB_NEW=$(served_mutations "$B_DIR" "$AB_ROOT/.wm7")
+case "$FB_NEW" in 0|1) assert "frow_bridge_zero_served_writes" ok ok "own-row verdict writes at most the cron-arm marker (got $FB_NEW)";; *) assert "frow_bridge_zero_served_writes" "<=1" "$FB_NEW" "read-only own-row verdict wrote extra served files";; esac
+
+# setdrift: PLAIN set over an ACTIVE pair-bound row with a drifted prompt — the
+# reconcile-replace class, never the foreign-refusal refusal (exit 0, no send).
+sqlite3 "$AB_GWDB" "INSERT INTO state_meta VALUES('loop:sess-gw-b', json_object('prompt', 'drifted prompt', 'status', 'active', 'mode', 'interval', 'interval_seconds', 60.0, 'route', json_object('chat_id', 'gw-chat-b'))) ON CONFLICT(key) DO UPDATE SET value = excluded.value;"
+PRE_LEDGER=$(ledger_lines)
+AB_WDB="" AB_WSID="" SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 \
+  run_ab aro-chat-b sess-gw-b "$B_DIR" set "$INSTR_B" 1m
+assert "setdrift_exit0" 0 "$RC" "$OUT"
+assert_contains "setdrift_already" "VERDICT: already" "$OUT"
+assert_contains "setdrift_pair_bound_note" "pair-bound own loop:<sess-gw-b>" "$OUT"
+assert_not_contains "setdrift_no_refusal" "REFUSED: foreign loop:" "$OUT"
+# the same drift, replaced through the reconcile seam: active+wrong -> the durable
+# configuration is replaced ONCE via the bounded send+confirm path (VERDICT restored).
+PRE_LEDGER_2=$(ledger_lines)
+AB_WDB="$AB_GWDB" AB_WSID="sess-gw-b" AB_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+  SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 \
+  run_ab aro-chat-b sess-gw-b "$B_DIR" reconcile session "$INSTR_B"
+assert "setdrift_replace_exit0" 0 "$RC" "$OUT"
+assert_contains "setdrift_replace_verdict" "VERDICT: restored" "$OUT"
+assert "setdrift_replace_one_send" "$((PRE_LEDGER_2 + 1))" "$(ledger_lines)" "exactly the replace send"
+assert "setdrift_replace_prompt_fixed" "$B_WIRE" "$(sqlite3 "$AB_GWDB" "SELECT json_extract(value,'\$.prompt') FROM state_meta WHERE key='loop:sess-gw-b';")"
+
+# frow_foreign: a GENUINELY foreign row (route with NO pair relation) keeps the legacy
+# F4 read-only refusal-classification on the bridge fixture too.
+sqlite3 "$AB_GWDB" "INSERT INTO state_meta VALUES('loop:sess-gw-b', json_object('prompt', 'someone else shift', 'status', 'active', 'mode', 'interval', 'interval_seconds', 300.0, 'route', json_object('chat_id', 'other-chat'))) ON CONFLICT(key) DO UPDATE SET value = excluded.value;"
+FF_ROW_BEFORE=$(sqlite3 "$AB_GWDB" "SELECT value FROM state_meta WHERE key='loop:sess-gw-b';")
+PRE_LEDGER=$(ledger_lines)
+run_ab aro-chat-b sess-gw-b "$B_DIR" reconcile session "$INSTR_B"
+assert "frow_foreign_exit0" 0 "$RC" "$OUT"
+assert_contains "frow_foreign_line" "ROW: foreign (route.chat_id other-chat != own aro-chat-b) — read-only fact, never modified (F4)" "$OUT"
+assert "frow_foreign_bit_identical" "$FF_ROW_BEFORE" "$(sqlite3 "$AB_GWDB" "SELECT value FROM state_meta WHERE key='loop:sess-gw-b';")"
+assert "frow_foreign_no_send" "$PRE_LEDGER" "$(ledger_lines)"
+
+# pairown_pause: pause over the pair-bound row — ownership + confirm + origin marker.
+sqlite3 "$AB_GWDB" "INSERT INTO state_meta VALUES('loop:sess-gw-b', json_object('prompt', '$B_WIRE', 'status', 'active', 'mode', 'interval', 'interval_seconds', 60.0, 'route', json_object('chat_id', 'gw-chat-b'))) ON CONFLICT(key) DO UPDATE SET value = excluded.value;"
+printf '{"campaign": {"name": "aro-chat-b"}, "lifecycle": "executing"}' > "$AB_ROOT/state-b.json"
+printf "CAMPAIGN_STATE_PATH='%s'\n" "$AB_ROOT/state-b.json" >> "$B_DIR/campaign-chat.env"
+AB_WDB="$AB_GWDB" AB_WSID="sess-gw-b" AB_READ_TEXT='⏸ Loop paused (mode interval)' AB_WSTATUS=paused \
+  SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 \
+  run_ab aro-chat-b sess-gw-b "$B_DIR" pause
+assert "pairown_pause_exit0" 0 "$RC" "$OUT"
+assert_contains "pairown_pause_durable" "pause ok: durable loop:<sess-gw-b> status=paused" "$OUT"
+assert_contains "pairown_pause_origin" "PAUSE-ORIGIN: recorded (manual, operator-pause" "$OUT"
+assert "pairown_pause_row_paused" "paused" "$(sqlite3 "$AB_GWDB" "SELECT json_extract(value,'\$.status') FROM state_meta WHERE key='loop:sess-gw-b';")"
+# pairown_status: status markup on the bridge fixture — pair-verified + pair-bound ROWS
+# (fresh ACTIVE row: the pause leg's fake-node poll earlier wrote the confirm tick text,
+# and this run's baseline already contains it — the fresh-row INSERT re-arms cleanly).
+sqlite3 "$AB_GWDB" "INSERT INTO state_meta VALUES('loop:sess-gw-b', json_object('prompt', '$B_WIRE', 'status', 'active', 'mode', 'interval', 'interval_seconds', 60.0, 'route', json_object('chat_id', 'gw-chat-b'))) ON CONFLICT(key) DO UPDATE SET value = excluded.value;"
+AB_WDB="$AB_GWDB" AB_WSID="sess-gw-b" SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 \
+  run_ab aro-chat-b sess-gw-b "$B_DIR" status
+assert "pairown_status_exit0" 0 "$RC" "$OUT"
+assert "pairown_status_rows" "ROWS: loop=active legacy=absent" "$(printf '%s\n' "$OUT" | grep '^ROWS:')"
+assert_contains "pairown_status_gate" "PAIR: verified (route gw-chat-b = send aro-chat-b" "$OUT"
+
+# pairown_restore: auto-paused pair-bound row + STATE executing -> reconcile RESUMES
+# through the same bounded send+confirm machinery (exit 0, VERDICT restored, row active).
+# NOTE: the resume restore keys on B_WIRE — re-seed the pair-bound row (the pause leg's
+# fake-node confirm write clobbers the prompt with the wire token), so the decision is
+# the schedule-pause class -> resume ONCE (exactly the pair-bound resume path).
+printf '{"loop_row": "loop:sess-gw-b", "actor": "auto", "cause": "window-auto-stop", "timestamp": 1.0, "lifecycle_at_pause": "executing"}\n' > "$B_DIR/pause_origin.json"
+sqlite3 "$AB_GWDB" "INSERT INTO state_meta VALUES('loop:sess-gw-b', json_object('prompt', '$B_WIRE', 'status', 'paused', 'mode', 'interval', 'interval_seconds', 60.0, 'route', json_object('chat_id', 'gw-chat-b'))) ON CONFLICT(key) DO UPDATE SET value = excluded.value;"
+PRE_LEDGER=$(ledger_lines)
+AB_WDB="$AB_GWDB" AB_WSID="sess-gw-b" AB_READ_TEXT='▶ Loop resumed' AB_WSTATUS=active \
+  SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 \
+  run_ab aro-chat-b sess-gw-b "$B_DIR" reconcile session "$INSTR_B"
+assert "pairown_restore_exit0" 0 "$RC" "$OUT"
+assert_contains "pairown_restore_own_line" "ROW: own (pair-bound route.chat_id gw-chat-b" "$OUT"
+assert_contains "pairown_restore_verdict" "VERDICT: restored" "$OUT"
+assert "pairown_restore_row_active" "active" "$(sqlite3 "$AB_GWDB" "SELECT json_extract(value,'\$.status') FROM state_meta WHERE key='loop:sess-gw-b';")"
+assert "pairown_restore_one_send" "$((PRE_LEDGER + 1))" "$(ledger_lines)" "exactly the resume send"
 
 echo "== coverage guard: the controller consumes ONLY (no provisioning writes) =="
 assert_contains "controller_consumes_only" "PAIR: verified" "$(grep -o 'PAIR: verified' "$CC" | head -1)"
