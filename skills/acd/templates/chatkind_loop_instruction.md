@@ -29,6 +29,20 @@ PAUSED-BY-ESTOP
 
 Determine the wake surface and verify the full identity chain for THAT surface:
 
+- Identity binding (the controller's machine verdict — run it FIRST through the
+  pinned controller when the wake surface is a bridge/portal surface):
+
+```
+$CAMPAIGN_CONTROLLER_BIN <served> identity-check
+```
+
+  Exit 0 with `IDENTITY: ok (pair-bound surface route … = send …)` = the surface
+  session is pair-verified (provisioned_pair.json, gate G1-G3 green): the
+  route-keyed loop/heartbeat row is the campaign's OWN (pair-bound) for
+  reconcile/restore/pause/status — proceed. Exit 0 with `IDENTITY: none` =
+  single-id gateway-routed shape: proceed as today. Exit 3 `IDENTITY: refused`
+  = bridge shape without/bad pair: refuse exactly as the existing
+  IDENTITY-REFUSED verdict below.
 - Session-surface wake: the calling session env chat id
   (`HERMES_SESSION_CHAT_ID` / `HERMES_CHAT_ID`) must equal the served
   `CAMPAIGN_CHAT_ID` pin, which must equal the `chat_id` in
@@ -45,7 +59,9 @@ Determine the wake surface and verify the full identity chain for THAT surface:
   `aro` legacy stamp on the cron surface; a dir WITH a `CAMPAIGN_ID` pin gets
   none of that tolerance.
 - ANY mismatch or missing mandatory identity -> refuse: no controller call, no
-  window duty, no send; reply EXACTLY one line and stop:
+  window duty, no send; reply EXACTLY one line and stop. A bridge surface whose
+  `identity-check` exited 3 refuses here too — an unknown/absent pair on a
+  bridge shape ALWAYS refuses (never weakened):
 
 ```
 IDENTITY-REFUSED | surface <session|cron>
