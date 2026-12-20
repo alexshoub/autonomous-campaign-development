@@ -384,6 +384,67 @@ RC_RO=$RC; OUT_RO="$OUT"; chmod 755 "$B_DIR"
 assert "idchk_readonly_served_exit0" 0 "$RC_RO" "$OUT_RO"
 assert_contains "idchk_readonly_served_ok" "IDENTITY: ok (pair-bound surface route gw-chat-b = send aro-chat-b)" "$OUT_RO"
 
+echo "== r7fix3 FD-BRIDGE-IDENTITY residual: session env chat = pair ROUTE leg (live bridge caller shape) =="
+# The suite legs above run reconcile with session env UNSET (= the served pin vacuously);
+# the LIVE gateway bridge caller carries HERMES_SESSION_CHAT_ID = the pair's ROUTE leg
+# (provisioned_pair binds route local-… = send pin). benv* legs run that exact shape.
+# benv_bridge (positive): pair present + G1-G3 VERIFIED (PAIR_ROUTE_ID is set fail-closed
+# before any dispatch) + env chat == the pair's route -> identity_gate session PROCEEDS
+# (reconcile runs past the caller check; the route-keyed row is OWN pair-bound); every
+# remaining check (env id four-way binding, STATE id) unchanged. No-op own-row reconcile:
+# zero sends, at most the cron-arm marker.
+BR_WIRE="Run the ACD watch-shift: read $INSTR_B and follow it exactly (ESTOP check, STATE read first, watcher arm/check, auto-stop)"
+sqlite3 "$AB_GWDB" "INSERT INTO state_meta VALUES('loop:sess-gw-b', json_object('prompt', '$BR_WIRE', 'status', 'active', 'mode', 'interval', 'interval_seconds', 60.0, 'route', json_object('chat_id', 'gw-chat-b'))) ON CONFLICT(key) DO UPDATE SET value = excluded.value;"
+BENV_ROW_BEFORE=$(sqlite3 "$AB_GWDB" "SELECT value FROM state_meta WHERE key='loop:sess-gw-b';")
+PRE_LEDGER=$(ledger_lines)
+touch "$AB_ROOT/.wm-benv"; sleep 0.2
+run_ab gw-chat-b sess-gw-b "$B_DIR" reconcile session "$INSTR_B"
+assert "benv_bridge_exit0" 0 "$RC" "$OUT"
+assert_contains "benv_bridge_identity_ok" "IDENTITY: ok (session surface, chat aro-chat-b)" "$OUT"
+assert_contains "benv_bridge_own_row" "ROW: own (pair-bound route.chat_id gw-chat-b = verified pair route = send aro-chat-b)" "$OUT"
+assert_contains "benv_bridge_verdict" "VERDICT: reconciled" "$OUT"
+assert "benv_bridge_row_bit_identical" "$BENV_ROW_BEFORE" "$(sqlite3 "$AB_GWDB" "SELECT value FROM state_meta WHERE key='loop:sess-gw-b';")"
+assert "benv_bridge_no_send" "$PRE_LEDGER" "$(ledger_lines)"
+BENV_NEW=$(served_mutations "$B_DIR" "$AB_ROOT/.wm-benv")
+case "$BENV_NEW" in 0|1) assert "benv_bridge_zero_served_writes" ok ok "own-row verdict writes at most the cron-arm marker (got $BENV_NEW)";; *) assert "benv_bridge_zero_served_writes" "<=1" "$BENV_NEW" "read-only own-row verdict wrote extra served files";; esac
+
+# benv_nopair (negative): route env chat + NO pair file -> the pre-existing NO-BYPASS
+# refusal fires in the main shell BEFORE identity_gate: byte-identical, exit 3.
+rm -f "$B_DIR/provisioned_pair.json"
+touch "$AB_ROOT/.wm-benv"; sleep 0.2
+PRE_LEDGER=$(ledger_lines)
+run_ab gw-chat-b sess-gw-b "$B_DIR" reconcile session "$INSTR_B"
+assert "benv_nopair_exit3" 3 "$RC" "$OUT"
+assert "benv_nopair_refusal_byte_identical" "REFUSED: bridge shape (resolution gw-chat-b != campaign pin aro-chat-b) without provisioned_pair.json — no send, no write" "$(printf '%s\n' "$OUT" | grep '^REFUSED: bridge shape')"
+assert "benv_nopair_zero_send" "$PRE_LEDGER" "$(ledger_lines)"
+assert "benv_nopair_zero_served_writes" "0" "$(served_mutations "$B_DIR" "$AB_ROOT/.wm-benv")"
+
+# benv_forgedpair (negative): route env chat + FORGED pair -> the G1-G3 pair gate
+# fail-closes BEFORE any dispatch (exit 3, pair_refused); the identity gate never runs.
+printf '{"campaign_id": "aro-chat-b", "route_chat_id": "gw-chat-b", "send_chat_id": "aro-chat-b", "provisioned_at": "2026-12-20T00:00:00Z", "provenance": {"gateway_row_seen": {"chat_id": "gw-chat-b", "session_id": "sess-gw-b", "platform": "local"}, "send_probe": {"session_id": "orca-sess-a"}}}\n' > "$B_DIR/provisioned_pair.json"
+touch "$AB_ROOT/.wm-benv"; sleep 0.2
+PRE_LEDGER=$(ledger_lines)
+run_ab gw-chat-b sess-gw-b "$B_DIR" reconcile session "$INSTR_B"
+assert "benv_forgedpair_exit3" 3 "$RC" "$OUT"
+assert_contains "benv_forgedpair_verdict" "VERDICT: pair_refused" "$OUT"
+assert_contains "benv_forgedpair_reason" "does not adopt route gw-chat-b" "$OUT"
+assert_not_contains "benv_forgedpair_no_gate_refusal" "REFUSED: session env chat" "$OUT"
+assert "benv_forgedpair_zero_send" "$PRE_LEDGER" "$(ledger_lines)"
+assert "benv_forgedpair_zero_served_writes" "0" "$(served_mutations "$B_DIR" "$AB_ROOT/.wm-benv")"
+OUT=$("$PP" "$B_DIR" aro-chat-b aro-chat-b 2>&1) || { echo "FATAL: re-provision B failed: $OUT"; exit 2; }   # restore the valid pair
+
+# benv_thirid (negative): env chat = a THIRD id (neither pin nor route) with the VALID
+# pair present -> the pair-bound exception must NOT fire: route != env chat falls through
+# to the pin-equality refusal, byte-identical (single-id semantics unchanged).
+touch "$AB_ROOT/.wm-benv"; sleep 0.2
+PRE_LEDGER=$(ledger_lines)
+run_ab third-chat-xyz sess-gw-b "$B_DIR" reconcile session "$INSTR_B"
+assert "benv_thirid_exit2" 2 "$RC" "$OUT"
+assert "benv_thirid_refusal_byte_identical" "REFUSED: session env chat third-chat-xyz != served pin aro-chat-b — no send, no write" "$(printf '%s\n' "$OUT" | grep '^REFUSED: session env chat')"
+assert_contains "benv_thirid_pair_verified_upstream" "PAIR: verified (route gw-chat-b = send aro-chat-b" "$OUT"
+assert "benv_thirid_zero_send" "$PRE_LEDGER" "$(ledger_lines)"
+assert "benv_thirid_zero_served_writes" "0" "$(served_mutations "$B_DIR" "$AB_ROOT/.wm-benv")"
+
 # frow_bridge: route-STAMPED loop row on the pair's route -> OWN (pair-bound), not foreign.
 # Complete no-op row (exact prompt + interval) so the OWN classification line is the
 # observable (the row classifies as own BEFORE the decision table). Zero sends, zero row
