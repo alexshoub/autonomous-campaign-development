@@ -27,10 +27,16 @@ PAUSED-BY-ESTOP
 
 ## Step 0.25 - identity binding (before ANY controller call, window duty, or send)
 
-Determine the wake surface and verify the full identity chain for THAT surface:
+Determine the wake surface and verify the full identity chain for THAT surface.
+ALWAYS re-read THIS file fresh at the start of every tick: an identity rule
+remembered from an earlier tick's context is void - the served file is the only
+authority, and a provisioned pair changes which rule applies.
 
-- Identity binding (the controller's machine verdict — run it FIRST through the
-  pinned controller when the wake surface is a bridge/portal surface):
+- Bridge/portal surface (DECIDES FIRST, before any pin comparison): when the
+  calling session id is a gateway route that differs from the served
+  `CAMPAIGN_CHAT_ID` pin AND `<served>/provisioned_pair.json` exists, this is a
+  PAIR-BOUND BRIDGE surface - do NOT refuse on the raw pin mismatch; run the
+  controller's machine verdict first:
 
 ```
 $CAMPAIGN_CONTROLLER_BIN <served> identity-check
