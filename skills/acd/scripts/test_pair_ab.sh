@@ -535,6 +535,85 @@ assert_contains "pairown_restore_verdict" "VERDICT: restored" "$OUT"
 assert "pairown_restore_row_active" "active" "$(sqlite3 "$AB_GWDB" "SELECT json_extract(value,'\$.status') FROM state_meta WHERE key='loop:sess-gw-b';")"
 assert "pairown_restore_one_send" "$((PRE_LEDGER + 1))" "$(ledger_lines)" "exactly the resume send"
 
+echo "== fd r8 caller-turn-lease guard: plain set under the OWN active turn refuses BEFORE the send =="
+# w1.1 (mandatory leg 1): lease on the OWN session + plain set -> REFUSED exit 3 with the
+# --after-idle hint, NO send attempted, durable state untouched.
+sqlite3 "$AB_GWDB" "DELETE FROM session_turn_leases;"
+sqlite3 "$AB_GWDB" "INSERT INTO session_turn_leases VALUES('sess-gw-b', 'pid=1:turn=sess-gw-b:platform=acp', 1.0, $(python3 -c 'import time;print(time.time()+600)'));"
+sqlite3 "$AB_GWDB" "INSERT INTO state_meta VALUES('loop:sess-gw-b', json_object('prompt', '$B_WIRE', 'status', 'active', 'mode', 'interval', 'interval_seconds', 60.0, 'route', json_object('chat_id', 'gw-chat-b'))) ON CONFLICT(key) DO UPDATE SET value = excluded.value;"
+W11_ROW_BEFORE=$(sqlite3 "$AB_GWDB" "SELECT value FROM state_meta WHERE key='loop:sess-gw-b';")
+touch "$AB_ROOT/.wm-w11"; sleep 0.2
+PRE_LEDGER=$(ledger_lines)
+run_ab aro-chat-b sess-gw-b "$B_DIR" set "$INSTR_B" 1m
+assert "w11_caller_lease_refused_exit3" 3 "$RC" "$OUT"
+assert_contains "w11_after_idle_hint" "REFUSED: confirm-wait cannot run under the caller turn lease — use --after-idle" "$OUT"
+assert "w11_no_send_attempted" "$PRE_LEDGER" "$(ledger_lines)" "the caller-turn-lease refusal must never reach the send path (no ledger ATTEMPT line)"
+assert "w11_row_untouched" "$W11_ROW_BEFORE" "$(sqlite3 "$AB_GWDB" "SELECT value FROM state_meta WHERE key='loop:sess-gw-b';")"
+assert "w11_zero_served_writes" "0" "$(served_mutations "$B_DIR" "$AB_ROOT/.wm-w11")" "refusal fires before any served-dir write (intent untouched)"
+# w1.2 (mandatory leg 2): --after-idle under the SAME (still-active) lease -> unchanged
+# arming behavior: exit 0, intent written, detached scheduler spawned, NO send from the
+# arming invocation. (The arm must never be blocked by the new guard; the detached
+# scheduler's own install attempts run outside this process's lease context.)
+# The loop row is SHARED gw-db state keyed loop:sess-gw-b (it survived the leg-1 refusal
+# untouched — w11_row_untouched proved that); the ALREADY short-circuit (send withheld,
+# the r7 pair-bound ownership class) is row-driven, NOT dir-driven. Clear it so the arm
+# proceeds (the later legs reseed what they need).
+sqlite3 "$AB_GWDB" "DELETE FROM state_meta WHERE key='loop:sess-gw-b';"
+sqlite3 "$AB_GWDB" "DELETE FROM session_turn_leases;"
+sqlite3 "$AB_GWDB" "INSERT INTO session_turn_leases VALUES('sess-gw-b', 'pid=1:turn=sess-gw-b:platform=acp', 1.0, $(python3 -c 'import time;print(time.time()+600)'));"
+sqlite3 "$AB_GWDB" "INSERT INTO session_turn_leases VALUES('sess-gw-a', 'pid=1:turn=sess-gw-a:platform=acp', 1.0, $(python3 -c 'import time;print(time.time()+600)'));"
+LOGW12="$AB_ROOT/lig-w12log"; : > "$LOGW12"
+PRE_LEDGER_3=$(ledger_lines)
+AB_LEDGER="$AB_LEDGER" INSTALL_ATTEMPTS=8 INSTALL_POLL_SECS=1 INSTALL_BUDGET_SECS=30 \
+  env TMPDIR="$AB_ROOT" HERMES_SESSION_CHAT_ID=aro-chat-b HERMES_SESSION_ID=sess-gw-b \
+  AB_WDB="$AB_GWDB" AB_WSID="sess-gw-b" AB_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+  SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 \
+  "$CC" "$B_DIR" set --after-idle 60 "$INSTR_B" 1m > "$AB_ROOT/w12.out" 2>&1
+RC=$?; OUT=$(cat "$AB_ROOT/w12.out")
+assert "w12_after_idle_armed_under_lease_exit0" 0 "$RC" "$OUT"
+assert_contains "w12_armed_line" "ARMED: receipt $B_DIR/install_receipt.json" "$OUT"
+assert "w12_armed_no_send" "$PRE_LEDGER_3" "$(ledger_lines)" "ARMED never sends from the arming invocation"
+assert "w12_intent_written" "1" "$([ -f "$B_DIR/install_intent.json" ] && echo 1 || echo 0)"
+W12_SPID=$(pgrep -f "install_scheduler.sh $B_DIR$" | head -n 1)
+[ -n "$W12_SPID" ] && assert "w12_detached_scheduler_spawned" 0 0 || assert "w12_detached_scheduler_spawned" 0 1 "no detached scheduler process for $B_DIR"
+[ -n "$W12_SPID" ] && kill -HUP "$W12_SPID" 2>/dev/null; sleep 0.5   # stop the scheduler (interrupted receipt may land; irrelevant here)
+# w1.3 (mandatory leg 3): the existing refused-agent-running verdict stays byte-identical.
+# The caller is the DETACHED scheduler's gated-child shape (`set --idle-gated`, session
+# env = the RESOLUTION route, no caller-turn claim of its own); the lease is held by
+# ANOTHER party (the coordinator's turn on sess-gw-b) with a SECOND foreign session's row
+# coexisting — the verdict keys on the resolved session's OWN row only. Byte-identical
+# S1/VERDICT/REFUSED emission; the r8 caller-turn-lease hint must NOT appear.
+run_ab gw-chat-b sess-gw-b "$B_DIR" set --idle-gated "$INSTR_B" 1m
+assert "w13_other_lease_exit3" 3 "$RC" "$OUT"
+assert "w13_verdict_byte_identical" "S1: busy
+VERDICT: busy-refused
+REFUSED: Agent is running (lease/session busy)" "$(printf '%s\n' "$OUT" | grep -E '^(VERDICT: busy-refused|S1: busy|REFUSED: Agent is running)' | sed 's/$//')"
+assert_not_contains "w13_no_caller_lease_hint" "caller turn lease" "$OUT"
+# w1.4 (mandatory leg 4): NO lease (idle) + plain set -> proceeds to the send stage exactly
+# as today. Row-ABSENT start (a drifted pair-bound ACTIVE row is the r7 pair-bound ownership
+# class: NOTE + VERDICT already, send withheld — that byte-identical verdict is leg w14b).
+sqlite3 "$AB_GWDB" "DELETE FROM session_turn_leases;"
+sqlite3 "$AB_GWDB" "DELETE FROM state_meta WHERE key='loop:sess-gw-b';"
+PRE_LEDGER=$(ledger_lines)
+AB_WDB="$AB_GWDB" AB_WSID="sess-gw-b" AB_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+  SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 \
+  run_ab aro-chat-b sess-gw-b "$B_DIR" set "$INSTR_B" 1m
+assert "w14_idle_set_exit0" 0 "$RC" "$OUT"
+assert_contains "w14_installed_verdict" "VERDICT: installed" "$OUT"
+assert "w14_send_stage_reached" "$((PRE_LEDGER + 1))" "$(ledger_lines)" "no-lease plain set proceeds to the send stage exactly as today"
+assert "w14_row_installed" "active" "$(sqlite3 "$AB_GWDB" "SELECT json_extract(value,'\$.status') FROM state_meta WHERE key='loop:sess-gw-b';")"
+# w14b: the drifted pair-bound row verdict is byte-identical to pre-r8 (guard never fires
+# there — the row pre-check precedes nothing the guard touches, and SET_MODE legacy with
+# no lease row reaches the same NOTE/already short-circuit as before).
+sqlite3 "$AB_GWDB" "INSERT INTO state_meta VALUES('loop:sess-gw-b', json_object('prompt', 'drifted prompt', 'status', 'active', 'mode', 'interval', 'interval_seconds', 60.0, 'route', json_object('chat_id', 'gw-chat-b'))) ON CONFLICT(key) DO UPDATE SET value = excluded.value;"
+PRE_LEDGER=$(ledger_lines)
+AB_WDB="" AB_WSID="" SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 \
+  run_ab aro-chat-b sess-gw-b "$B_DIR" set "$INSTR_B" 1m
+assert "w14b_drift_pair_bound_exit0" 0 "$RC" "$OUT"
+assert_contains "w14b_note_byte_identical" "NOTE: pair-bound own loop:<sess-gw-b> row is active with a drifting prompt/interval (route.chat_id gw-chat-b = verified pair route) — replace is the reconcile/restore class, send withheld on plain set" "$OUT"
+assert_contains "w14b_already_verdict" "VERDICT: already" "$OUT"
+assert "w14b_no_send" "$PRE_LEDGER" "$(ledger_lines)"
+
 echo "== coverage guard: the controller consumes ONLY (no provisioning writes) =="
 assert_contains "controller_consumes_only" "PAIR: verified" "$(grep -o 'PAIR: verified' "$CC" | head -1)"
 assert_not_contains "controller_never_provisions" "provisioned_pair.json.tmp\|os.replace(tmp, path)" "$(grep 'O_WRONLY' "$CC" || echo 'clean')"

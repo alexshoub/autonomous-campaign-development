@@ -1509,6 +1509,28 @@ done
 
 # --- set step 0: durable pre-check BEFORE any send ------------------------------
 if [ "$CMD" = "set" ]; then  # FOREIGN live loop is never silently replaced (loops.py set() replaces per-session -> send withheld)
+  # FD-INSTALLED-CONFIRM r8: a PLAIN set invoked from the coordinator's OWN active turn
+  # would pass the lease check (self-exemption), initiate the native send, then block in
+  # the confirm-wait poll — the turn lifecycle kills the shell (~10 s budget) before any
+  # confirmation. Detect the caller-turn lease FIRST (SAME lease/session state the
+  # refused-agent-running check uses: the session_turn_leases row keyed by the resolved
+  # SESSION_ID — no new identity sources), and refuse BEFORE the send with the
+  # --after-idle hint. Guard must NOT block: (a) the detached scheduler's own
+  # --idle-gated install attempts (they run in their own process context with NO session
+  # env; when the lease is held by ANOTHER party the existing refused-agent-running path
+  # stays byte-identical below), (b) script-mode cron recovery (cron surface carries NO
+  # session env, so no caller turn can exist), (c) external operator control from an idle
+  # context (no lease row = idle), (d) --after-idle / --idle-gated arms (they never enter
+  # this synchronous send path). Read failure = ENVIRONMENT exit 2 (never fail-open),
+  # mirroring lease_state's contract. Fired BEFORE any durable read/write and BEFORE the
+  # send-ledger ATTEMPT line: no send initiated, pre-existing intent untouched.
+  if [ "$SET_MODE" = "legacy" ]; then
+    S1_SELF=$(lease_state "$SESSION_ID"); S1_SELF_RC=$?
+    [ "$S1_SELF_RC" -eq 2 ] && exit 2            # lease read failure = ENVIRONMENT, never "idle"
+    if [ "$S1_SELF" = "busy" ]; then
+      echo "REFUSED: confirm-wait cannot run under the caller turn lease — use --after-idle (deferred scheduler confirms detached)"; exit 3
+    fi
+  fi
   if check_loop_row "$WIRE_PROMPT" "$SECS" active; then
     echo "ALREADY: own suitable loop:<$SESSION_ID> timer exists (prompt/interval/active match) — reuse, no send"
     echo "VERDICT: already"   # A5/OCR fix 8: machine-readable final-line token for the scheduler
