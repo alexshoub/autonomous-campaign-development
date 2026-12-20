@@ -38,9 +38,18 @@ authority, and a provisioned pair changes which rule applies.
   PAIR-BOUND BRIDGE surface - do NOT refuse on the raw pin mismatch; run the
   controller's machine verdict first:
 
+```bash
+set -a; source <served>/campaign-chat.env; set +a
+"$CAMPAIGN_CONTROLLER_BIN" <served> identity-check
 ```
-$CAMPAIGN_CONTROLLER_BIN <served> identity-check
-```
+
+  STALE-COPY GUARD: the ONLY valid controller binary is the literal value of
+  `$CAMPAIGN_CONTROLLER_BIN` from `<served>/campaign-chat.env`, expanded with
+  `source` + `set -a` as above. ANY other controller path - including
+  anything under `~/.hermes-next/tools/orca-chat/` - is the STALE INSTALLED
+  COPY (pre-r7, no identity-check); invoking it is a contract violation and
+  its verdicts are void. If a command you are about to run contains a
+  controller path you did not copy from the env pin, STOP and re-source.
 
   Exit 0 with `IDENTITY: ok (pair-bound surface route … = send …)` = the surface
   session is pair-verified (provisioned_pair.json, gate G1-G3 green): the
