@@ -56,7 +56,15 @@ sqlite3 "file:${HERMES_STATE_DB}?mode=ro" "SELECT count(*) FROM sqlite_master;" 
 # dev/ino match — else FATAL exit 2. r9 RL48 (+r10 T2: EPERM means the claim pid is ALIVE): a fresh lockfile whose .claim side-car names a LIVE pid
 # on a DIFFERENT inode means the old holder still flocks a replaced file -> FATAL exit 2. WHY: two overlapping stops could both see loop=active and
 # both send — the loser falls through to the heartbeat handler and CLEARS a paused legacy heartbeat (R6-1 loss). BEFORE any state read.
-if [ -z "${CONTROLLER_LOCK_FD:-}" ]; then
+# r7fix2 (ocr MEDIUM): identity-check is EXEMPT — it performs NO sends, NO durable writes, NO
+# cron/pause mutations, so a single-flight claim ON its behalf would itself be the served-dir
+# write its "READ-ONLY … NO writes" contract forbids (O_RDWR|O_CREAT + pid claim + .claim
+# side-car exit 2 on a read-only served dir). A verdict command observes in-flight state fine
+# (fail-closed verdicts unchanged) and cannot race a mutating command's row decision, so the
+# exemption is sound; the claim still serializes EVERY mutating command byte-identically and
+# the inner pass still authenticates the ambient fd for every class that took the claim. If
+# identity-check ever grows a send or a mutation, this exemption MUST be re-evaluated.
+if [ "$CMD" != "identity-check" ] && [ -z "${CONTROLLER_LOCK_FD:-}" ]; then  # r7fix2: the verdict skips the claim entirely (see above); every mutating command takes it unchanged
   exec python3 -c 'import fcntl, os, signal, sys
 lp, argv = sys.argv[1], sys.argv[2:]
 try:
@@ -116,6 +124,10 @@ trap 'kill -TERM "${SEND_PID:-}" "${WATCHDOG_PID:-}" 2>/dev/null || true; [ -n "
 trap 'kill -TERM "${SEND_PID:-}" "${WATCHDOG_PID:-}" 2>/dev/null || true; [ -n "${LEDGER:-}" ] && patch_ledger "signal-terminated" 2>/dev/null || true; rm -f "$SERVED/controller.lock.claim" 2>/dev/null || true; exit 130' INT
 trap 'kill -TERM "${SEND_PID:-}" "${WATCHDOG_PID:-}" 2>/dev/null || true; [ -n "${LEDGER:-}" ] && patch_ledger "signal-terminated" 2>/dev/null || true; rm -f "$SERVED/controller.lock.claim" 2>/dev/null || true; exit 129' HUP
 # inner pass: the ambient fd must prove it IS this run's held lock (r9 RH1)
+# r7fix2: the ambient-fd auth authenticates the single-flight claim's exec-passed fd — a path
+# identity-check never takes (no claim, no exec), so the verdict command skips this block too;
+# every mutating command authenticates exactly as before.
+if [ "$CMD" != "identity-check" ]; then
 python3 -c 'import os, sys, fcntl
 lp, fdn, mypid = sys.argv[1], int(os.environ.get("CONTROLLER_LOCK_FD", "")), sys.argv[2]
 fresh = os.open(lp, os.O_RDONLY)
@@ -133,6 +145,7 @@ case "$AUTHRC" in
   4) echo "FATAL: CONTROLLER_LOCK_FD=$CONTROLLER_LOCK_FD does not hold the lock (ambient fake fd)" >&2; exit 2;;
   *) echo "FATAL: lock fd authentication failed (rc $AUTHRC)" >&2; exit 2;;
 esac; unset CONTROLLER_LOCK_FD  # single process from here (fd var would leak into children)
+fi  # r7fix2: end of the non-verdict-only lock machinery (claim gate at the top, auth gate here — mutating commands take both unchanged)
 
 # --- chat-id + runtime binding verification (every invocation, ONE profile) ---
 LIVE_RT="$ORCA_USER_DATA_PATH/orca-runtime.json"

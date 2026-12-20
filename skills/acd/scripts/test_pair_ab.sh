@@ -369,6 +369,20 @@ assert "idchk_badpair_exit3" 3 "$RC" "$OUT"
 assert_contains "idchk_badpair_refused" "does not adopt route gw-chat-b" "$OUT"
 assert "idchk_badpair_verdict" "pair_refused" "$(printf '%s\n' "$OUT" | sed -n 's/^VERDICT: //p' | tail -1)"
 OUT=$("$PP" "$B_DIR" aro-chat-b aro-chat-b 2>&1) || { echo "FATAL: re-provision B failed: $OUT"; exit 2; }   # restore the valid pair
+# idchk_ro (r7fix2 ocr MEDIUM): identity-check performs ZERO served-dir writes — the
+# single-flight claim is exempted for the verdict (no controller.lock O_RDWR|O_CREAT, no pid
+# claim, no .claim side-car), proven two ways: zero files newer than the marker on a WRITABLE
+# dir, and the FULL verified-pair verdict with exit 0 on a READ-ONLY (555) served dir where
+# any O_CREAT write would FATAL exit 2.
+touch "$AB_ROOT/.wm8"; sleep 0.2
+run_ab aro-chat-b sess-gw-b "$B_DIR" identity-check
+assert "idchk_writable_exit0" 0 "$RC" "$OUT"
+assert "idchk_zero_served_writes" "0" "$(served_mutations "$B_DIR" "$AB_ROOT/.wm8")" "verdict run on a writable dir must not create lock artifacts"
+chmod 555 "$B_DIR"
+run_ab aro-chat-b sess-gw-b "$B_DIR" identity-check
+RC_RO=$RC; OUT_RO="$OUT"; chmod 755 "$B_DIR"
+assert "idchk_readonly_served_exit0" 0 "$RC_RO" "$OUT_RO"
+assert_contains "idchk_readonly_served_ok" "IDENTITY: ok (pair-bound surface route gw-chat-b = send aro-chat-b)" "$OUT_RO"
 
 # frow_bridge: route-STAMPED loop row on the pair's route -> OWN (pair-bound), not foreign.
 # Complete no-op row (exact prompt + interval) so the OWN classification line is the
