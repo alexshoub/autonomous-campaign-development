@@ -626,7 +626,25 @@ identity_gate() {
     session)
       env_chat="${HERMES_SESSION_CHAT_ID:-}"; env_id="${HERMES_SESSION_ID:-}"
       [ -n "$env_chat" ] || { echo "REFUSED: session surface identity missing (HERMES_SESSION_CHAT_ID unset) — no send, no write"; exit 2; }
-      [ "$env_chat" = "$CAMPAIGN_CHAT_ID" ] || { echo "REFUSED: session env chat $env_chat != served pin $CAMPAIGN_CHAT_ID — no send, no write"; exit 2; }
+      # r7fix3 (FD-BRIDGE-IDENTITY residual, live finding aro-t4-ac5test 2026-12-20): on the
+      # real gateway bridge surface the caller session env chat IS the pair's ROUTE leg
+      # (provisioned_pair.json binds route local-… = send pin; identity-check already accepts
+      # that shape) — but this gate refused it on pin equality alone, BEFORE any pair
+      # consideration, so reconcile refused a caller the pair gate had verified. Pair-bound
+      # bridge exception: when <served>/provisioned_pair.json exists AND the pair gate
+      # verified with its route leg == the caller env chat, the caller is the PAIR-BOUND
+      # BRIDGE surface — proceed. The gate itself is the SAME main-shell G1-G3 code above
+      # (ZERO duplicated logic): it fail-closes absent/failed/forged pairs BEFORE any
+      # command dispatch, so a nonempty PAIR_ROUTE_ID here IS a verified gate; route !=
+      # env chat falls through to the refusal below. The route-keyed row is OWN pair-bound
+      # (row_is_pair_bound_own); every remaining check keeps its order and byte-identical
+      # text (env id four-way binding, STATE campaign id, ownership stamp). No pair file or
+      # single-id surfaces: the pin-equality refusal exactly as before.
+      if [ "$env_chat" = "$CAMPAIGN_CHAT_ID" ]; then :
+      elif [ -f "$SERVED/provisioned_pair.json" ] && [ -n "${PAIR_ROUTE_ID:-}" ] && [ "$env_chat" = "$PAIR_ROUTE_ID" ]; then :
+      else
+        echo "REFUSED: session env chat $env_chat != served pin $CAMPAIGN_CHAT_ID — no send, no write"; exit 2
+      fi
       # ocr r2 low: enforce the FOUR-WAY binding on the session id too (dir 13/20) — a present
       # env HERMES_SESSION_ID must equal the DB-resolved SESSION_ID (chat_id lookup); a stale
       # env id from ANOTHER session would otherwise pass the chat check alone.
