@@ -133,7 +133,7 @@ CHAT="$2"; TEXT="${3:-}"
 printf '%s\t%s\n' "$CHAT" "$TEXT" >> "${AB_LEDGER:-/dev/null}"
 [ "$CHAT" = "$CAMPAIGN_CHAT_ID" ] || { echo "REFUSED: target $CHAT != pinned $CAMPAIGN_CHAT_ID" >&2; exit 3; }
 if [ -n "${AB_WDB:-}" ] && [ -n "${AB_WSID:-}" ]; then
-  W="${TEXT#/loop }"; WIRE="${W#* }"; WIRE="${WIRE% --later --forever}"
+  W="${TEXT#/loop }"; WIRE="${W#* }"; WIRE="${WIRE% --later --forever}"; WIRE="${WIRE% --forever}"   # f123 F3: restore template drops --later — strip "--later --forever" FIRST, then bare "--forever" (order matters: bare-first leaves a dangling --later)
   WESC="${WIRE//\'/\'\'}"
   WST="${AB_WSTATUS:-active}"   # fd r7 (additive): pause polls need the durable row to LAND paused; default unchanged
   sqlite3 "$AB_WDB" "INSERT INTO state_meta VALUES('loop:$AB_WSID', json_object('prompt', '$WESC', 'status', '$WST', 'mode', 'interval', 'interval_seconds', 60.0)) ON CONFLICT(key) DO UPDATE SET value = excluded.value;" || { echo "FATAL: fixture arm-row write failed" >&2; exit 2; }

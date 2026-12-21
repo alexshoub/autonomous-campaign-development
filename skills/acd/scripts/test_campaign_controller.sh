@@ -203,11 +203,14 @@ printf '%s\t%s\n' "$CHAT" "$TEXT" >> "${FK_NODE_LOG:-/dev/null}"
 if [ -n "${FK_MUTATE_DB:-}" ] && [ -n "${FK_DB:-}" ]; then
   MKEY="${FK_MUTATE_DB%%|*}"; MREST="${FK_MUTATE_DB#*|}"; MFIELD="${MREST%%|*}"; MVAL="${MREST#*|}"
   if [ "$MFIELD" = "prompt" ] && [ "$MVAL" = "@WIRE_PROMPT" ]; then
-    W="${TEXT#/loop }"; WIRE="${W#* }"; WIRE="${WIRE% --later --forever}"
+    W="${TEXT#/loop }"; WIRE="${W#* }"; WIRE="${WIRE% --later --forever}"; WIRE="${WIRE% --forever}"   # f123 F3: the restore template drops --later (immediate first tick) — strip "--later --forever" FIRST, then bare "--forever" (order matters: bare-first leaves a dangling --later)
     WESC="${WIRE//\'/\'\'}"   # SQL literal escaping (single quotes doubled)
     # M1/M3 (ocr r2): the write carries the ACTUAL wire interval (the first token of the
     # remainder IS the interval; convert m/h/s forms to seconds like parse_interval_secs) —
     # fixtures asserting durable-interval re-arms must see the real value, not a hardcoded 60.
+    # f123 F3: W strips the flags BEFORE the WINT token check, so the interval token still
+    # validates identically for --later and --later-less sends (the F3 flag change is
+    # invisible here by construction).
     # ocr r3 low: validate the token — unhandled forms (compound/fractional/plain-seconds/
     # unknown unit) fail the fixture LOUDLY instead of asserting a wrong interval_seconds.
     WINT="${W%% *}"; case "$WINT" in
@@ -4099,8 +4102,408 @@ assert "aro_spaceform_present_no_create" 0 "$(grep -c 'cron create' "$ROOT/aro-r
 assert "aro_spaceform_present_no_remove" 0 "$(grep -c 'cron remove' "$ROOT/aro-recon35b-calls")" "a PRESENT future one-shot must not be removed"
 assert "aro_spaceform_present_no_marker" 0 "$([ -f "$S/.cron_1101_armed" ] && echo 1 || echo 0)" "the armed operator return stands — no re-arm marker"
 
+# ============================== f123 F2: once-display cron parsing (shared cron_when_class) ==============================
+# Contract (aro_brief_f123 F2): ONE shared normalization/parse classifier used by BOTH
+# consumers (cron_arm_confirm + the reconcile_cron_state fired/expired cleanup), accepting
+# every real host `cron list` display form; cron-expression/recurring schedules are NEVER
+# date-classified; unparseable stays fail-safe "future" + the loud diagnostic line; and the
+# ACCELERATED CHAIN PROOF (fake clock injected via ARO_NOW_EPOCH) runs TWO full
+# fire->cleanup->next-workday-arm cycles consecutively (Sat/Sun crossing) with no real
+# waiting. The classifier-level legs replay cron_when_class DIRECTLY (source the controller,
+# call the function); the consumer-level legs drive full reconciles through hermes fakes.
+F2_CC="$CC"
+f2_classify() {  # f2_classify <now-epoch> <schedule-token> -> past|future|recurring|expr (stdout); stderr -> global F2_ERR
+  # extract ONLY the classifier function from the controller source (the controller's
+  # top-level code must NOT execute on source) and call it in a clean subshell with
+  # NOW_EPOCH = the fake-clock instant. Channels stay SEPARATE: the class is stdout,
+  # the loud diagnostic rides F2_ERR (f2_unparseable_loud_line asserts it).
+  local nowep="$1" tok="$2"
+  sed -n '/^cron_when_class() {/,/^}/p' "$F2_CC" > "$ROOT/f2-cwc.sh"
+  [ -s "$ROOT/f2-cwc.sh" ] || { echo "CLASSIFIER-EXTRACT-FAILED"; return 0; }
+  F2_ERR=""
+  bash -c 'NOW_EPOCH="$1"; source "$3"; cron_when_class "$2"' _ "$nowep" "$tok" "$ROOT/f2-cwc.sh" 2> "$ROOT/f2-err"
+  F2_ERR="$(cat "$ROOT/f2-err" 2>/dev/null)"
+}
+
+# (f2-1) classifier-level legs: EVERY real host display form, fixed fake-clock nows.
+# Epochs (Europe/Warsaw): Mon 2026-12-21 12:00+01:00 = 1797850800 (fake now); a FIRED
+# Fri 2026-12-18 11:01+01:00 one-shot = 1797588060; future Tue 2026-12-22 11:01+01:00 =
+# 1797933660; DST (July, +02:00): Sun 2026-07-19 11:01+02:00 = 1784451660 is PAST for a
+# Mon 2026-07-20 12:00+02:00 now = 1784541600. Europe/Warsaw zoneinfo must resolve the NAIVE
+# forms against THESE dates (a +01:00-year error would misclassify every July leg).
+F2_NOW_MON=1797850800
+F2_FRI_FIRE=1797588060
+F2_TUE_FUT=1797933660
+F2_JUL_SUN=1784451660
+F2_JUL_MON=1784541600
+assert "f2_display_form_past" "past" "$(f2_classify "$F2_NOW_MON" "once at 2026-12-18 11:01")" "host display form 'once at YYYY-MM-DD HH:MM' (the LIVE defect form) classifies a fired one-shot PAST -> fired-cleanup alive again"
+assert "f2_display_form_future" "future" "$(f2_classify "$F2_NOW_MON" "once at 2026-12-22 11:01")" "a future display-form one-shot stays future (never deleted)"
+assert "f2_naive_hhmm_past" "past" "$(f2_classify "$F2_NOW_MON" "2026-12-18 11:01")" "naive 'YYYY-MM-DD HH:MM' (TypeError->future before) parses, Europe/Warsaw semantics, past"
+assert "f2_naive_hhmmss_future" "future" "$(f2_classify "$F2_NOW_MON" "2026-12-22 11:01:00")" "naive with seconds parses"
+assert "f2_bare_iso_offset_past" "past" "$(f2_classify "$F2_NOW_MON" "2026-12-18T11:01:00+01:00")" "bare ISO with offset (the a9b form) unchanged"
+assert "f2_bare_iso_nooffset_past" "past" "$(f2_classify "$F2_NOW_MON" "2026-12-18T11:01:00")" "bare ISO without offset reads Europe/Warsaw (host pinned zone), not the process zone"
+assert "f2_dst_summer_naive_past" "past" "$(f2_classify "$F2_JUL_MON" "2026-07-19 11:01")" "a naive July stamp resolves +02:00 (DST-correct, not +01:00): Sun 11:01 CEST < Mon 12:00 CEST"
+# OCR r7: the vacuous-pass repair. The CLASS alone cannot discriminate the branch (the old
+# fail-closed future fell out of the ValueError, not an offset-aware parse), so the leg
+# immediately path-pins: a space form WITH trailing explicit offset must take the PARSE
+# branch — i.e. NO 'CRON: unparseable schedule form' diagnostic on this leg's stderr
+# (f2-err still holds THIS leg's stderr: no classify call has run in between).
+assert "f2_dst_summer_offset_future" "future" "$(f2_classify "$F2_JUL_SUN" "2026-07-20 11:01+02:00")" "space form + trailing explicit offset is OFFSET-AWARE exact through DST (Sun 11:01+02:00 < Mon 12:00+02:00), not fail-closed"
+assert "f2_dst_summer_offset_no_failclosed" "0" "$(grep -c 'CRON: unparseable schedule form' "$ROOT/f2-err" 2>/dev/null)" "the offset space form took the parse branch — the fail-closed branch would have emitted the loud diagnostic here"
+# OCR r7: a genuinely unparseable token must STILL fail closed to future WITH the loud line —
+# offset-SHAPED garbage proves the new offset branch never loosened the fail-closed edge.
+assert "f2_offset_garbage_failclosed" "future" "$(f2_classify "$F2_JUL_MON" "2026-07-20 11:01+ZZ:zz")" "offset-shaped garbage still fails CLOSED to future (never delete on parse failure)"
+assert_contains "f2_offset_garbage_loud_line" "CRON: unparseable schedule form" "$(cat "$ROOT/f2-err" 2>/dev/null)" "the offset-branch failure is LOUD on stderr, never silent"
+assert "f2_cron_expression_expr" "expr" "$(f2_classify "$F2_NOW_MON" "30 11 21 12 *")" "a 5-field cron expression is NEVER date-classified (never fired-cleanup'd as a date)"
+assert "f2_cron_expression_canonical_star" "expr" "$(f2_classify "$F2_NOW_MON" "0 5 * * *")" "canonical star expression ('0 5 * * *') is expression-class — never date-classified, never cleaned via a fail-closed accident"
+assert "f2_interval_recurring" "recurring" "$(f2_classify "$F2_NOW_MON" "30m")" "a bare duration is a RECURRING interval (host contract), never a date"
+assert "f2_every_recurring" "recurring" "$(f2_classify "$F2_NOW_MON" "every 360m")" "'every …' display form is recurring"
+assert "f2_in_once_form" "recurring" "$(f2_classify "$F2_NOW_MON" "in 30m")" "'in 30m' (one-shot-by-duration) is not a wall-clock date; treated recurring (never date-cleaned)"
+assert "f2_unparseable_future" "future" "$(f2_classify "$F2_NOW_MON" "gibberish ??")" "fail-closed: unparseable == future (never delete on parse failure)"
+# f2_classify runs in a $( ) subshell — its F2_ERR assignment dies there; the err FILE survives.
+assert_contains "f2_unparseable_loud_line" "CRON: unparseable schedule form" "$(cat "$ROOT/f2-err" 2>/dev/null)" "the failure is LOUD on stderr, never silent"
+
+# (f2-2) ACCELERATED CHAIN PROOF — TWO consecutive full fire->cleanup->next-workday-arm
+# cycles across a weekend, driven by ARO_NOW_EPOCH (fake clock), a canned `hermes` stub
+# listing, INSTALL_TEST_MODE pinning (no live cron), a restore-row fixture (the reconcile
+# also restores the loop — the chain proof runs the WHOLE reconcile, cron leg included).
+# Cycle 1: now = Fri 18.12 11:05 -> the FIRED Fri job ("once at 2026-12-18 11:01") is
+#   removed and the next applicable workday armed = MONDAY 21.12 (weekend skipped);
+#   fixture advance: now = Mon 21.12 11:05 -> cycle 2: the fired Mon job is removed and
+#   TUESDAY 22.12 armed. Duplicates impossible: the stub's name-keyed listing is
+#   replaced by the arm (armed-flag form, c7 pattern); foreign jobs untouched throughout.
+f2_chain_cell() {  # f2_chain_cell <tag> <now-epoch> <fired-display> <armed-flag> -> runs one reconcile
+  # NO canon_canon_env here: that helper is defined LATER in this file (canon section), and
+  # bash resolves functions at EXECUTION time — the chain proof runs before it exists. The
+  # no-pin canonical id falls back to the served CAMPAIGN_CHAT_ID ('test-chat') that
+  # new_fixture already wrote; nothing to append (the helper's call was append-only anyway).
+  local tag="$1" nowep="$2" fired="$3" armed="$4"
+  recon_reset
+  local instr; instr="$(instr_for "f2chain-$tag")"
+  new_fixture "" ""
+  seed_state_lifecycle executing
+  # NO INSTALL_TEST_MODE pin: the chain proof asserts the LIVE arm path (cron create + the
+  # arm-date verdict computed on the fake clock) — the test-mode marker path never prints
+  # "ARMED + installation confirmed for <date>".
+  printf '{"campaign_id": "test-chat", "created_at": "2026-12-16T00:00:00Z"}' > "$S/ownership_stamp.json"
+  printf '{"campaign_id": "test-chat"}' > "$S/cron_identity.json"
+  cat > "$BIN/hermes-f2chain-$tag" <<CH
+#!/bin/bash
+CALLS="$ROOT/f2chain-calls-$tag"
+ARMED="$armed"
+printf '%s\n' "\$*" >> "\$CALLS"
+case "\$*" in
+  *"cron list"*)   # ANY cron list invocation (json probe included) gets the JSON payload — the controller's feature-detect arms json mode, same surface shape as the canon fakes
+    if [ -f "\$ARMED" ]; then
+      printf '{"result": {"jobs": [{"id": "aaaaaaaaaaaa", "name": "aro-test-chat-return-1101", "schedule": "once at 2027-01-04 11:30"}, {"id": "cccccccccccc", "name": "someone-elses-job", "schedule": "30 11 21 12 *"}]}}\n'
+    else
+      printf '{"result": {"jobs": [{"id": "bbbbbbbbbbbb", "name": "aro-test-chat-return-1101", "schedule": "$fired"}, {"id": "cccccccccccc", "name": "someone-elses-job", "schedule": "30 11 21 12 *"}]}}\n'
+    fi
+    exit 0;;
+  *"cron create"*) : > "\$ARMED"; printf '{"result": "created"}\n'; exit 0;;   # LIVE arm leg: the create flips the listing to the armed (future display) form — cron_arm_confirm then classifies PRESENT (the f2-3 parity proof)
+  *"cron remove"*) printf '{"result": "removed"}\n'; exit 0;;
+esac
+echo "FATAL: unexpected hermes call: \$*" >&2
+exit 2
+CH
+  chmod +x "$BIN/hermes-f2chain-$tag"
+  printf "CAMPAIGN_HERMES_BIN='%s'\n" "$BIN/hermes-f2chain-$tag" >> "$S/campaign-chat.env"
+  rm -f "$ROOT/f2chain-calls-$tag" "$armed"
+  FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+    FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+    SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 \
+    recon_env env ARO_NOW_EPOCH="$nowep" "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/f2chain-$tag.out" 2>&1
+  RC=$?
+}
+# CYCLE 1: Fri fire, cleanup + Monday arm (fake now = Fri 2026-12-18 11:05:00+01:00 = 1797588300)
+f2_chain_cell cyc1 1797588300 "once at 2026-12-18 11:01" "$ROOT/f2chain-armed-cyc1"
+assert "f2_chain_cyc1_rc" 0 "$RC" "$(cat "$ROOT/f2chain-cyc1.out")"
+assert_contains "f2_chain_cyc1_removed" "fired/expired 11:01 one-shot removed" "$(cat "$ROOT/f2chain-cyc1.out")" "CYCLE 1: the Fri-fired display-form one-shot is classed PAST (shared classifier, fake clock) and removed"
+assert_contains "f2_chain_cyc1_armed_monday" "ARMED + installation confirmed for 2026-12-21T11:01:00+01:00" "$(cat "$ROOT/f2chain-cyc1.out")" "CYCLE 1: next applicable workday = MONDAY (the weekend Sat+Sun is skipped) — computed on the SAME fake clock"
+assert "f2_chain_cyc1_foreign_untouched" "0" "$(grep -c 'cron remove cccccccccccc' "$ROOT/f2chain-calls-cyc1" 2>/dev/null)" "CYCLE 1: the foreign cron-expression job is never touched"
+assert "f2_chain_cyc1_create_once" "1" "$(grep -c 'cron create' "$ROOT/f2chain-calls-cyc1" 2>/dev/null)" "CYCLE 1: exactly one live cron create (the re-arm)"
+# CYCLE 2: the armed Monday job FIRED (display form); fake now = Mon 2026-12-21 11:05:00+01:00
+# = 1797847500. The stub's listing flips to the fired-Monday form (armed flag absent, new
+# fired display); cleanup arms the NEXT workday = Tuesday. Assert the chain STATE after each cycle.
+f2_chain_cell cyc2 1797847500 "once at 2026-12-21 11:01" "$ROOT/f2chain-armed-cyc2"
+assert "f2_chain_cyc2_rc" 0 "$RC" "$(cat "$ROOT/f2chain-cyc2.out")"
+assert_contains "f2_chain_cyc2_removed" "fired/expired 11:01 one-shot removed" "$(cat "$ROOT/f2chain-cyc2.out")" "CYCLE 2: the Monday-fired one-shot (the job cycle 1 armed, now display-form fired) is cleaned — the chain advances"
+assert_contains "f2_chain_cyc2_armed_tuesday" "ARMED + installation confirmed for 2026-12-22T11:01:00+01:00" "$(cat "$ROOT/f2chain-cyc2.out")" "CYCLE 2: next applicable workday = TUESDAY — two consecutive fire->cleanup->arm cycles completed with no real waiting"
+assert "f2_chain_cyc2_foreign_untouched" "0" "$(grep -c 'cron remove cccccccccccc' "$ROOT/f2chain-calls-cyc2" 2>/dev/null)" "CYCLE 2: foreign jobs still untouched"
+assert "f2_chain_no_duplicate_names" "1" "$(grep -c 'cron remove bbbbbbbbbbbb' "$ROOT/f2chain-calls-cyc2" 2>/dev/null)" "CYCLE 2: exactly one removal of the fired job (no duplicate one-shots on re-arm)"
+
+# (f2-3) consumer parity: cron_arm_confirm returns PRESENT (rc 0) for the display form while
+# the schedule is future — proven end-to-end by cyc1's confirm (the armed flag flips the
+# listing to a display-form FUTURE one-shot which cron_arm_confirm must accept as present,
+# or the verdict would be "arm FAILED/UNCONFIRMED"). Explicit guard: the cyc1 verdict line
+# above IS that assert (installation confirmed).
+
+# ============================== f123 F1: watcher re-arm (controller-side) ==============================
+# Contract (aro_brief_f123 F1): the reconcile WATCHER leg ARMS a dead/absent watcher through
+# the served arm_watcher_wrapper.sh (the START-time arm form: resolver -> watcher.env ->
+# exec bounded_watcher.sh); refuses a live mismatched pid without killing (F4); ESTOP and
+# operator pause refuse the arm; concurrent reconciles arm exactly once (single-flight lock);
+# pid/stamp written + re-verified with the SAME age-match logic; healthy verdict unchanged.
+# Fixture watcher-wrapper: a FAKE wrapper that honors the real contract surface the
+# controller consumes — writes watcher.pid + watcher.started (epoch) and lingers; the fake
+# bounded_watcher.sh is a bounded sleeper (SLICE_BUDGET knob), never a real Orca call.
+F1_WRAP=""
+f1_wrap_install() {  # f1_wrap_install <served> [delay-secs]
+  local sdir="$1" delay="${2:-0}"
+  cat > "$sdir/arm_watcher_wrapper.sh" <<WRAP
+#!/bin/bash
+# f123 F1 fixture: the START-time arm form minimized to its controller-consumed surface.
+echo \$\$ > "$sdir/watcher.pid"
+printf '%s' "\$(date +%s)" > "$sdir/watcher.started"
+echo "\$\$" >> "$ROOT/f1-armed-pids"
+sleep ${delay:-0} &
+sleep 3600
+WRAP
+  chmod +x "$sdir/arm_watcher_wrapper.sh"
+}
+f1_fixture() {  # f1_fixture — fresh fixture + STATE pin + hash-pin (reconcile's drift gate)
+  recon_reset
+  INSTR=$(instr_for f1)
+  new_fixture "" ""
+  seed_state_lifecycle executing
+}
+f1_run() {  # f1_run <extra-env...> — one reconcile (row absent -> restore send is NOT needed: keep the seeded row active-correct via stub, set SET_CONFIRM_POLL_N=1)
+  FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+    FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+    SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 \
+    recon_env "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/f1-out" 2>&1
+  RC=$?
+}
+f1_wp() {  # recompute the exact wire prompt for the CURRENT $INSTR (f1_fixture regenerates the instruction file per leg — the seed must always match the wire key)
+  WP="Run the ACD watch-shift: read $INSTR and follow it exactly (ESTOP check, STATE read first, watcher arm/check, auto-stop)"
+  WESC="${WP//\'/\'\'}"
+}
+
+# (i) dead-pidfile -> armed once, pid/stamp written, second reconcile sees ok (no second arm)
+f1_fixture
+f1_wp
+f1_wrap_install "$S"
+printf '999999\n' > "$S/watcher.pid"       # stale record: pid is dead (999999 unassigned in fixtures)
+printf '1766058060\n' > "$S/watcher.started"
+sqlite3 "$FXSTATE" "INSERT INTO state_meta VALUES('loop:local-abc', json('{\"prompt\": \"p\", \"status\": \"active\", \"mode\": \"interval\", \"interval_seconds\": 60.0, \"ticks_fired\": 0, \"max_ticks\": 0}'));"
+sqlite3 "$FXSTATE" "UPDATE state_meta SET value = json_set(value, '\$.prompt', json_quote('$WESC')) WHERE key = 'loop:local-abc';"
+rm -f "$ROOT/f1-armed-pids"
+f1_run
+assert "f1_deadpid_armed_rc" 0 "$RC" "$(cat "$ROOT/f1-out")"
+assert_contains "f1_deadpid_armed_line" "WATCHER: armed (pid" "$(cat "$ROOT/f1-out")"
+F1_PID=$(cat "$S/watcher.pid" 2>/dev/null)
+case "$F1_PID" in ''|999999|*[!0-9]*) assert "f1_deadpid_pid_replaced" 0 1 "watcher.pid must carry the NEW armed pid (got '$F1_PID')";; *) assert "f1_deadpid_pid_replaced" 0 0;; esac
+F1_STAMP=$(cat "$S/watcher.started" 2>/dev/null)
+case "$F1_STAMP" in ''|1766058060|*[!0-9]*) assert "f1_deadpid_stamp_written" 0 1 "watcher.started must be refreshed to the arm-time epoch (got '$F1_STAMP')";; *) assert "f1_deadpid_stamp_written" 0 0;; esac
+F1_ARMS=$(wc -l < "$ROOT/f1-armed-pids" 2>/dev/null | tr -d ' '); F1_ARMS="${F1_ARMS:-0}"
+assert "f1_deadpid_armed_once" "1" "$F1_ARMS" "exactly ONE arm fired for the dead pidfile"
+# second reconcile: the armed watcher is age-matched -> ok verdict, NO second arm
+f1_run
+assert "f1_second_ok_rc" 0 "$RC" "$(cat "$ROOT/f1-out")"
+assert_contains "f1_second_ok_line" "WATCHER: ok (pid $F1_PID, age-match)" "$(cat "$ROOT/f1-out")" "the healthy verdict text is UNCHANGED (brief F1(e))"
+assert "f1_second_no_second_arm" "1" "$(wc -l < "$ROOT/f1-armed-pids" 2>/dev/null | tr -d ' ')" "the second reconcile saw ok — NO duplicate arm"
+kill "$F1_PID" 2>/dev/null || true
+
+# (ii) live-MISMATCHED pid -> REFUSED no-kill, no pidfile overwrite
+f1_fixture
+f1_wp
+f1_wrap_install "$S"
+ensure_live_pid
+printf '%s\n' "$SLEEP_PID" > "$S/watcher.pid"   # LIVE pid, ages wildly mismatched (recycled/foreign class)
+printf '1000\n' > "$S/watcher.started"
+: > "$ROOT/f1-armed-pids"
+f1_run
+assert "f1_livemismatch_refused_rc" 0 "$RC" "$(cat "$ROOT/f1-out")"
+# Accept EITHER unmatched-live verdict: wmatch=0 -> arm REFUSED live-pid-mismatch;
+# wmatch=2 (etimes/record unreadable on this host) -> the fail-safe UNKNOWN FYI. BOTH are
+# no-kill/no-overwrite/no-arm — that triple is the binding F4 assert below.
+case "$(grep '^WATCHER:' "$ROOT/f1-out" | head -1)" in
+  "WATCHER: arm REFUSED live-pid-mismatch"*|"WATCHER: alive (pid"*) assert "f1_livemismatch_line" 0 0 "live unmatched pid: refused-or-FYI, never armed-over";;
+  *) assert "f1_livemismatch_line" "refused|fyi" "$(grep '^WATCHER:' "$ROOT/f1-out" | head -1)";;
+esac
+assert "f1_livemismatch_no_kill" "1" "$(kill -0 "$SLEEP_PID" 2>/dev/null && echo 1 || echo 0)" "the live mismatched pid is NEVER killed (F4)"
+assert "f1_livemismatch_no_overwrite" "$SLEEP_PID" "$(cat "$S/watcher.pid" 2>/dev/null)" "the pidfile is NOT overwritten — ownership belongs elsewhere"
+assert "f1_livemismatch_no_arm" "0" "$(F1_N=$(wc -l < "$ROOT/f1-armed-pids" 2>/dev/null); echo "${F1_N:-0}" | tr -d ' ')" "no arm fired against a live foreign owner"
+
+# (iii) arm under ESTOP -> refused
+f1_fixture
+f1_wp
+f1_wrap_install "$S"
+printf '999999\n' > "$S/watcher.pid"; printf '1766058060\n' > "$S/watcher.started"
+sqlite3 "$FXSTATE" "INSERT INTO state_meta VALUES('loop:local-abc', json('{\"prompt\": \"p\", \"status\": \"active\", \"mode\": \"interval\", \"interval_seconds\": 60.0}'));"
+sqlite3 "$FXSTATE" "UPDATE state_meta SET value = json_set(value, '\$.prompt', json_quote('$WESC')) WHERE key = 'loop:local-abc';"
+F1_ESTOP="$ROOT/f1-estop-home"; mkdir -p "$F1_ESTOP/.hermes"; : > "$F1_ESTOP/.hermes/ESTOP"
+rm -f "$ROOT/f1-armed-pids"
+# Pin BOTH HOME and HERMES_HOME: the sentinel resolution prefers $HERMES_HOME/ESTOP and a
+# harness/gateway shell may carry HERMES_HOME globally (the estop must be found regardless).
+recon_env env HOME="$F1_ESTOP" HERMES_HOME="$F1_ESTOP/.hermes" FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 \
+  "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/f1-estop.out" 2>&1
+RC=$?
+assert "f1_estop_refused_rc" 0 "$RC" "$(cat "$ROOT/f1-estop.out")"
+assert_contains "f1_estop_refused_line" "WATCHER: arm REFUSED estop" "$(cat "$ROOT/f1-estop.out")"
+assert "f1_estop_no_arm" "0" "$(F1_N=$(wc -l < "$ROOT/f1-armed-pids" 2>/dev/null); echo "${F1_N:-0}" | tr -d ' ')" "ESTOP forbids arming monitoring (no watcher process under ESTOP; the arms ledger may not even exist)"
+
+# (iv) arm during operator pause -> refused
+f1_fixture
+f1_wp
+f1_wrap_install "$S"
+printf '999999\n' > "$S/watcher.pid"; printf '1766058060\n' > "$S/watcher.started"
+sqlite3 "$FXSTATE" "INSERT INTO state_meta VALUES('loop:local-abc', json('{\"prompt\": \"p\", \"status\": \"active\", \"mode\": \"interval\", \"interval_seconds\": 60.0}'));"
+sqlite3 "$FXSTATE" "UPDATE state_meta SET value = json_set(value, '\$.prompt', json_quote('$WESC')) WHERE key = 'loop:local-abc';"
+F1_ST=$(ls "$ROOT"/aro-state-*.json 2>/dev/null | tail -1)
+python3 - "$F1_ST" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+d["pause"] = {"active": True, "actor": "operator", "reason": "operator-pause", "paused_tasks": []}
+json.dump(d, open(sys.argv[1], "w"))
+PY
+rm -f "$ROOT/f1-armed-pids"
+f1_run
+assert "f1_oppause_refused_rc" 0 "$RC" "$(cat "$ROOT/f1-out")"
+assert_contains "f1_oppause_refused_line" "WATCHER: arm REFUSED operator-pause" "$(cat "$ROOT/f1-out")"
+assert "f1_oppause_no_arm" "0" "$(F1_N=$(wc -l < "$ROOT/f1-armed-pids" 2>/dev/null); echo "${F1_N:-0}" | tr -d ' ')" "an operator pause stops monitoring duties too (pause wins)"
+
+# (v) concurrent reconcile double-arm -> exactly ONE armed process (single-flight lock)
+f1_fixture
+f1_wp
+f1_wrap_install "$S"
+printf '999999\n' > "$S/watcher.pid"; printf '1766058060\n' > "$S/watcher.started"
+sqlite3 "$FXSTATE" "INSERT INTO state_meta VALUES('loop:local-abc', json('{\"prompt\": \"p\", \"status\": \"active\", \"mode\": \"interval\", \"interval_seconds\": 60.0}'));"
+sqlite3 "$FXSTATE" "UPDATE state_meta SET value = json_set(value, '\$.prompt', json_quote('$WESC')) WHERE key = 'loop:local-abc';"
+rm -f "$ROOT/f1-armed-pids" "$ROOT/f1-a.out" "$ROOT/f1-b.out"
+( FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 \
+    recon_env "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/f1-a.out" 2>&1; echo $? > "$ROOT/f1-a.rc" ) &
+PA=$!
+( FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 \
+    recon_env "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/f1-b.out" 2>&1; echo $? > "$ROOT/f1-b.rc" ) &
+PB=$!
+wait "$PA" "$PB" 2>/dev/null || true
+F1_ARMS=$(wc -l < "$ROOT/f1-armed-pids" 2>/dev/null | tr -d ' '); F1_ARMS="${F1_ARMS:-0}"
+assert "f1_concurrent_one_arm" "1" "$F1_ARMS" "two concurrent reconciles on a dead pidfile arm EXACTLY ONE watcher (single-flight lock holds across the watcher leg)"
+case "$(cat "$ROOT/f1-a.rc" 2>/dev/null || echo 9):$(cat "$ROOT/f1-b.rc" 2>/dev/null || echo 9)" in
+  "0:0"|"0:2"|"2:0") assert "f1_concurrent_rcs" 0 0 "winner rc 0; the loser is clean (0) or the lock-FATAL 2 (single-flight: 'another controller invocation holds', no send, no second arm)";;
+  *) assert "f1_concurrent_rcs" "0:0|0:2|2:0" "$(cat "$ROOT/f1-a.rc" 2>/dev/null || echo 9):$(cat "$ROOT/f1-b.rc" 2>/dev/null || echo 9)" "unexpected rc pair";;
+esac
+grep -q "WATCHER: ok (pid" "$ROOT/f1-b.out" || grep -q "WATCHER: armed (pid" "$ROOT/f1-b.out" || grep -q "another controller invocation holds" "$ROOT/f1-b.out" \
+  && assert "f1_concurrent_b_verdict_clean" 0 0 || assert "f1_concurrent_b_verdict_clean" 0 1 "the second reconcile's verdict is ok/armed or the lock refusal — never a broken state"
+kill "$(cat "$S/watcher.pid" 2>/dev/null)" 2>/dev/null || true
+
+# (vi) pidfile absent -> armed (fresh surface shape)
+f1_fixture
+f1_wp
+f1_wrap_install "$S"
+sqlite3 "$FXSTATE" "INSERT INTO state_meta VALUES('loop:local-abc', json('{\"prompt\": \"p\", \"status\": \"active\", \"mode\": \"interval\", \"interval_seconds\": 60.0}'));"
+sqlite3 "$FXSTATE" "UPDATE state_meta SET value = json_set(value, '\$.prompt', json_quote('$WESC')) WHERE key = 'loop:local-abc';"
+rm -f "$ROOT/f1-armed-pids" "$S/watcher.pid" "$S/watcher.started"
+f1_run
+assert "f1_absent_armed_rc" 0 "$RC" "$(cat "$ROOT/f1-out")"
+assert_contains "f1_absent_armed_line" "WATCHER: armed (pid" "$(cat "$ROOT/f1-out")"
+assert "f1_absent_armed_once" "1" "$(wc -l < "$ROOT/f1-armed-pids" 2>/dev/null | tr -d ' ')" "fresh surface shape: absent pidfile arms once"
+kill "$(cat "$S/watcher.pid" 2>/dev/null)" 2>/dev/null || true
+
+# (vii) missing served wrapper -> loud REFUSED (the controller never invents watcher params)
+f1_fixture
+f1_wp
+printf '999999\n' > "$S/watcher.pid"; printf '1766058060\n' > "$S/watcher.started"
+sqlite3 "$FXSTATE" "INSERT INTO state_meta VALUES('loop:local-abc', json('{\"prompt\": \"p\", \"status\": \"active\", \"mode\": \"interval\", \"interval_seconds\": 60.0}'));"
+sqlite3 "$FXSTATE" "UPDATE state_meta SET value = json_set(value, '\$.prompt', json_quote('$WESC')) WHERE key = 'loop:local-abc';"
+f1_run
+assert "f1_nowrapper_refused_line" "WATCHER: arm REFUSED watcher-env-missing (dead pidfile stands — no served arm_watcher_wrapper.sh to re-arm through; operator arms per the START checklist)" "$(grep '^WATCHER:' "$ROOT/f1-out" | head -1)" "dead pidfile + no served arm wrapper = loud REFUSED (never a silent FYI again); the no-pidfile+no-wrapper legacy shape keeps the byte-identical FYI verdict (pair_ab legacy_no_refusal)"
+
+# ============================== f123 F3: immediate recovery tick (restore template) ==============================
+# Contract (aro_brief_f123 F3): the RESTORE path (row absent/cleared re-arm + own-done restore
+# + active+wrong replace) builds its /loop set WITHOUT --later (immediate first tick at
+# install); --later stays on the explicit operator/START `set` and the deferred scheduler
+# template; ESTOP/manual-pause restore sends are refused; the immediate tick's own reconcile
+# no-ops (no duplicate restore).
+# (i) template source pins: restore text has no --later; set template keeps it (the deferred
+# --after-idle arm writes its intent prompt FROM that same set template, so the W2 scheduler
+# path keeps --later through it; install_scheduler.sh itself carries no /loop text).
+F3_RESTORE_LINE=$(grep -n 'set)    TEXT="/loop \$INTERVAL.*--forever";;' "$CC" | head -1)
+assert_contains "f3_restore_template_no_later" 'auto-stop) --forever";;' "$F3_RESTORE_LINE" "the reconcile restore template ends --forever with NO --later (immediate first tick)"
+F3_SET_LINE=$(grep -n 'TEXT="/loop \$INTERVAL.*--later --forever";;' "$CC" | head -1)
+assert_contains "f3_set_template_keeps_later" '--later --forever";;' "$F3_SET_LINE" "the explicit operator/START set template KEEPS --later (normal START semantics unchanged)"
+assert "f3_deferred_template_has_no_loop_text" "0" "$(grep -c -- '--later' "$HERE/install_scheduler.sh" 2>/dev/null)" "the scheduler carries NO /loop text itself (it forwards the intent's prompt) — the deferred-install template is the intent written by set --after-idle, which still carries --later via the set template above"
+assert "f3_quiet_flag_absent" "0" "$(grep -c 'quiet=' "$CC" 2>/dev/null)" "no quiet-mode template exists in the controller (loops.py quiet = forever AND later; the repo has no quiet template to keep --later on)"
+# behavioral: plain set sends --later; reconcile-restore sends without it
+recon_reset
+INSTR=$(instr_for f3setkeep)
+new_fixture "" ""
+seed_state_lifecycle executing
+F3_LOG="$ROOT/f3-setkeep"; rm -f "$F3_LOG"
+FK_NODE_LOG="$F3_LOG" FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+  FK_DB="$FXSTATE" FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+  SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 \
+  run_cc "$S" set "$INSTR" 1m
+assert "f3_set_rc" 0 "$RC" "$(cat "$F3_LOG" 2>/dev/null)"
+assert_contains "f3_set_text_has_later" --later "$(cat "$F3_LOG" 2>/dev/null)" "explicit set KEEPS --later (deferred-install scheduler path unchanged)"
+recon_reset
+INSTR=$(instr_for f3restore)
+new_fixture "" ""
+seed_state_lifecycle executing
+F3_LOG="$ROOT/f3-restore"; rm -f "$F3_LOG"
+FK_NODE_LOG="$F3_LOG" FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+  FK_DB="$FXSTATE" FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+  SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 \
+  recon_env "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/f3-restore.out" 2>&1
+RC=$?
+assert "f3_restore_rc" 0 "$RC" "$(cat "$ROOT/f3-restore.out")"
+assert "f3_restore_text_no_later" "0" "$(grep -c -- '--later' "$F3_LOG" 2>/dev/null)" "the RESTORE send text carries NO --later — the restored loop fires its first tick immediately (<=120s criterion)"
+# (ii) first-tick semantics: gateway contract is interval-only in the row; the emitted
+# COMMAND is the observable — already pinned by f3_restore_text_no_later (loops.py set():
+# next_due_at=now WITHOUT --later => first run immediately at install).
+# (iii) restore under ESTOP -> no send
+recon_reset
+INSTR=$(instr_for f3estop)
+new_fixture "" ""
+seed_state_lifecycle executing
+F3_ESTOP="$ROOT/f3-estop-home"; mkdir -p "$F3_ESTOP/.hermes"; : > "$F3_ESTOP/.hermes/ESTOP"
+F3_LOG="$ROOT/f3-estop"; rm -f "$F3_LOG"
+# Pin BOTH HOME and HERMES_HOME (see the f1 estop leg — the sentinel resolution prefers
+# $HERMES_HOME/ESTOP, which a gateway-shell harness may carry globally).
+recon_env env HOME="$F3_ESTOP" HERMES_HOME="$F3_ESTOP/.hermes" FK_NODE_LOG="$F3_LOG" FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+  FK_DB="$FXSTATE" FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 \
+  "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/f3-estop.out" 2>&1
+RC=$?
+assert "f3_estop_refused_rc" 3 "$RC" "$(cat "$ROOT/f3-estop.out")"
+assert_contains "f3_estop_refused_line" "ESTOP sentinel present — restore send withheld" "$(cat "$ROOT/f3-estop.out")"
+assert "f3_estop_no_send" 1 "$(send_logged "$F3_LOG")" "ESTOP forbids the restore send (the immediate tick would otherwise land under ESTOP)"
+# (iv) restore under manual (operator) pause -> no send (pause wins)
+recon_reset
+INSTR=$(instr_for f3oppause)
+new_fixture "" ""
+seed_state_lifecycle executing
+python3 - "$(ls "$ROOT"/aro-state-*.json 2>/dev/null | tail -1)" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+d["pause"] = {"active": True, "actor": "operator", "reason": "operator-pause", "paused_tasks": []}
+json.dump(d, open(sys.argv[1], "w"))
+PY
+F3_LOG="$ROOT/f3-oppause"; rm -f "$F3_LOG"
+FK_NODE_LOG="$F3_LOG" FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+  FK_DB="$FXSTATE" FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 \
+  recon_env "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/f3-oppause.out" 2>&1
+RC=$?
+assert "f3_oppause_refused_rc" 3 "$RC" "$(cat "$ROOT/f3-oppause.out")"
+assert_contains "f3_oppause_refused_line" "STATE records an operator pause — restore send withheld" "$(cat "$ROOT/f3-oppause.out")"
+assert "f3_oppause_no_send" 1 "$(send_logged "$F3_LOG")" "manual pause wins — no restore send, no immediate tick under a pause"
+# (v) no duplicate restore when the row is already active (the immediate tick's own reconcile no-ops)
+recon_reset
+INSTR=$(instr_for f3nopdup)
+new_fixture "" ""
+seed_state_lifecycle executing
+WP3="Run the ACD watch-shift: read $INSTR and follow it exactly (ESTOP check, STATE read first, watcher arm/check, auto-stop)"
+WP3ESC="${WP3//\'/\'\'}"
+sqlite3 "$FXSTATE" "INSERT INTO state_meta VALUES('loop:local-abc', json('{\"prompt\": \"p\", \"status\": \"active\", \"mode\": \"interval\", \"interval_seconds\": 60.0}'));"
+sqlite3 "$FXSTATE" "UPDATE state_meta SET value = json_set(value, '\$.prompt', json_quote('$WP3ESC')) WHERE key = 'loop:local-abc';"
+F3_LOG="$ROOT/f3-nodup"; rm -f "$F3_LOG"
+recon_env FK_NODE_LOG="$F3_LOG" "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/f3-nodup.out" 2>&1
+RC=$?
+assert "f3_nodup_rc" 0 "$RC" "$(cat "$ROOT/f3-nodup.out")"
+assert_contains "f3_nodup_noop" "no-op: own loop active and correct" "$(cat "$ROOT/f3-nodup.out")" "the immediate tick's reconcile sees its just-restored active+correct row and NO-OPS — no recursion, no duplicate restore"
+assert "f3_nodup_no_send" 1 "$(send_logged "$F3_LOG")"
+
 # ============================== aro t3: scheduler wake + attempt binding ==============================
-# Contracts (aro_PLAN W2/directive 12, fence F6): install_scheduler.sh generates an ATTEMPT
 # UUID per run; every attempt-log record carries it; the FINAL receipt carries it top-level
 # (`attempt_id`, additive field — backward-compatible); the NEW bounded waiter
 # receipt_waiter.sh <served> <attempt-id> [budget] ALWAYS exits exactly once with a verdict

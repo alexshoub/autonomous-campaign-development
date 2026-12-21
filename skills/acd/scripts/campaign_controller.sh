@@ -881,17 +881,11 @@ cron_arm_confirm() {  # cron_arm_confirm <expected-name> -> 0 iff a cron list pa
   [ -n "$found" ] || return 1
   # A9 M (ocr r6): strip only id+name — a whole-ISO schedule renders space-separated and the
   # old `awk '{print $3}'` truncated it to the bare date (midnight), misclassifying a
-  # still-future one-shot as fired. The python side handles the ' ' -> 'T' fold (A8 H1).
-  printf '%s\n' "$found" | awk '{ $1=""; $2=""; sub(/^ */, ""); print }' | python3 -c '
-import sys, datetime
-try:
-    sched = sys.stdin.read().strip()
-    dt = datetime.datetime.fromisoformat(sched.replace(" ", "T") if "T" not in sched else sched)
-    now = datetime.datetime.now(dt.tzinfo or datetime.timezone.utc)
-    raise SystemExit(0 if dt > now else 3)
-except SystemExit: raise
-except Exception: raise SystemExit(0)' && return 0
-  return 3   # schedule in the past = fired/expired = ABSENT (caller re-arms)
+  # still-future one-shot as fired. f123 F2: the classification itself moved to the SHARED
+  # cron_when_class (one parser for every host display form; recurring/expr schedules are
+  # PRESENT by definition; unparseable stays fail-safe PRESENT + one loud diagnostic line).
+  CLS=$(cron_when_class "$(printf '%s\n' "$found" | awk '{ $1=""; $2=""; sub(/^ */, ""); print }')")
+  case "$CLS" in past) return 3;; *) return 0;; esac
 }
 # M3 (ocr r1): portable SHA-256 — shasum is macOS/Perl-only; Linux ships sha256sum. Pick by
 # availability, fail-closed when NEITHER exists (never a silent skip of the hash gate).
@@ -932,11 +926,17 @@ except Exception: print("")' "$rec")
   [ -n "$want" ] || { echo "REFUSED: runtime_shas.json carries no campaign_controller.sh record"; exit 2; }
   [ "$mine" = "$want" ] || { echo "REFUSED: controller SHA $mine != pinned $want (runtime topology changed — re-pin before use)"; exit 2; }
 }
-window_next_applicable_workday() {  # nearest future weekday 11:01 Europe/Warsaw (dir 19); weekends skipped
-  python3 -c '
-import datetime, zoneinfo, sys
+window_next_applicable_workday() {  # [now-epoch] nearest future weekday 11:01 Europe/Warsaw (dir 19); weekends skipped
+  # f123 F2: optional epoch arg = the caller's (fake-clock) now — reconcile_cron_state passes
+  # its resolved NOW_EPOCH so the accelerated chain proof drives the arm date deterministically.
+  # `d.weekday()` below is load-bearing for the fc1 clock shim (test_frozen_checks.sh) — keep it.
+  local now_arg="${1:-}"
+  case "$now_arg" in ""|*[!0-9]*) now_arg="";; esac
+  WNW_EPOCH="$now_arg" python3 -c '
+import datetime, zoneinfo, os
 tz = zoneinfo.ZoneInfo("Europe/Warsaw")
-now = datetime.datetime.now(tz)
+e = os.environ.get("WNW_EPOCH", "")
+now = datetime.datetime.fromtimestamp(float(e), tz) if e else datetime.datetime.now(tz)
 d = now.date()
 t = datetime.time(11, 1)
 cand = datetime.datetime.combine(d, t, tzinfo=tz)
@@ -944,6 +944,209 @@ if cand <= now or d.weekday() >= 5:
     cand += datetime.timedelta(days=1); cand = cand.replace(hour=11, minute=1)
     while cand.weekday() >= 5: cand += datetime.timedelta(days=1)
 print(cand.isoformat())'
+}
+# f123 F2: ONE shared classifier for the whole hermes-cron schedule display space, used by
+# BOTH consumers (cron_arm_confirm's presence check and reconcile_cron_state's fired/expired
+# cleanup). Accepts EVERY real host `cron list` display form (all verified live 21.12):
+#   bare ISO with offset     2026-12-21T11:01:00+01:00
+#   bare ISO, no offset      2026-12-21T11:01:00   (Naive timestamps become aware in the
+#   naive "YYYY-MM-DD HH:MM[:SS]"     CONFIGURED Hermes timezone, jobs.py #51021 — the host's
+#   display "once at YYYY-MM-DD HH:MM" pinned zone, Europe/Warsaw on this host: +01/+02 DST
+#                            per date; a naive form is therefore read as Europe/Warsaw, never
+#                            as the controller process's local zone)
+# Cron-expression schedules ("30 11 21 12 *", "30m", "every 360m", "every monday at 21:00",
+# "in 30m") are NOT dates: class recurring/expr — never date-classified, never fired-cleanup'd
+# as dates (a recurring job is PRESENT by definition). Fail-closed stays: unparseable ->
+# "future" (never delete on parse failure) and ONE loud diagnostic line on stderr.
+# now-epoch seam: NOW_EPOCH (when set) replaces time.time() for the past/future decision AND
+# anchors naive-form wall-clock resolution (datetime.fromtimestamp) — the accelerated chain
+# proof runs two full fire->cleanup->arm cycles with no real waiting and no live cron spam.
+cron_when_class() {  # cron_when_class <schedule-token> -> stdout: past|future|recurring|expr ; 0 always (fail-soft leg)
+  printf '%s' "$1" | CWC_EPOCH="${NOW_EPOCH:-}" python3 -c '
+import sys, re
+from datetime import datetime, timezone
+try:
+    from zoneinfo import ZoneInfo
+    TZ = ZoneInfo("Europe/Warsaw")
+except Exception:
+    TZ = timezone.utc   # zoneinfo unusable: UTC is the documented degraded fallback
+import time, os
+raw = sys.stdin.read().strip()
+e = os.environ.get("CWC_EPOCH", "")
+try: now = datetime.fromtimestamp(float(e), TZ) if e else datetime.now(TZ)
+except Exception: now = datetime.now(TZ)
+
+def out(cls):
+    print(cls); raise SystemExit(0)
+
+s = raw
+if s.lower().startswith("once at "):
+    s = s[len("once at "):].strip()
+elif s.lower() == "once":
+    out("recurring")            # "once" alone is the one-shot REPEAT marker form, not a date
+# OCR r7 F2 (1): canonical cron-expression detector — star, star/n (*/5), ranges (1-5),
+# numeric lists (1,15), ? in dom/dow positions, name fields in dow/6th position; optional
+# 6th field (as the old numeric-only detector tolerated). Any 5/6-field cron-shaped token is
+# expression-class: NEVER date-classified, never fail-closed-cleaned (0 5 * * * used to
+# survive only by a parse-failure accident). Date display forms can never fullmatch this
+# shape (a space-date has colon/dash-structured tokens and only 2 fields), so precedence is safe.
+CRON_F = r"(?:[0-9*?][0-9*?/,-]*[0-9*?-]|[0-9*?])"                          # one field, no names
+CRON_N = r"(?:[0-9*A-Za-z?][0-9*A-Za-z?/,-]*[0-9*A-Za-z?-]|[0-9*A-Za-z?])"  # dow/6th: names ok
+CRON_EXPR = rf"{CRON_F} {CRON_F} (?:\?|{CRON_F}) {CRON_F} (?:\?|{CRON_N})(?: {CRON_N})?"
+if re.fullmatch(CRON_EXPR, s):
+    out("expr")                 # canonical cron expression: expr class, never a date
+elif re.fullmatch(r"@[a-z]+", s) or s.lower().startswith("every ") \
+     or re.fullmatch(r"[0-9]+[mhds]", s) or re.fullmatch(r"in [0-9]+[mhds]", s):
+    out("recurring")
+try:
+    if "T" in s:
+        dt = datetime.fromisoformat(s)
+    else:
+        # OCR r7 F2 (2): the space-separated host display form now ALSO accepts a trailing
+        # explicit offset (2026-07-20 11:01+02:00, real host shape) — spliced into the ISO
+        # form so the stamp is OFFSET-AWARE exact (DST-exact vs the Europe/Warsaw now), not
+        # rejected into the fail-closed branch. Forms WITHOUT offset stay naive == host
+        # pinned zone (Europe/Warsaw). Genuinely unparseable tokens (including offset-SHAPED
+        # garbage like +ZZ:zz) still raise -> fail-closed future + the loud diagnostic.
+        m = re.fullmatch(r"(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}(?::\d{2})?)([+-]\d{2}:\d{2})?", s)
+        if not m:
+            raise ValueError(s)
+        dt = datetime.fromisoformat(m.group(1) + "T" + m.group(2) + (m.group(3) or ""))
+except Exception:
+    sys.stderr.write("CRON: unparseable schedule form\n")
+    out("future")               # fail-closed: unparseable == future, never delete on parse failure
+if dt.tzinfo is None:
+    dt = dt.replace(tzinfo=TZ)  # naive display form == host pinned zone (jobs.py #51021 semantics)
+out("past" if dt <= now.astimezone(dt.tzinfo) else "future")
+'
+}
+# f123 F1 — WATCHER RECOVERY (controller-side re-arm). The reconcile WATCHER leg historically
+# only REPORTED ("re-arm is the tick instruction's Step 2") while the chatkind tick template
+# carried no concrete arm command — a restored coordinator never re-armed the watcher
+# (live 21.12: 6+ ticks, no arm). The controller now arms through the EXACT START-time arm
+# form (SKILL.md chat-kind contract + the aro evidence ledger): the served per-campaign
+# arm_watcher_wrapper.template instantiation — resolver -> quoted served watcher.env -> source
+# (NO eval) -> pid/stamp recording -> exec into the SHIPPED bounded_watcher.sh. The wrapper is
+# the one campaign-templated surface: it pins the watched worktree/jsonl/handle triplet and the
+# watcher env, so the controller NEVER invents watcher parameters (brief F1(c): campaign-specific
+# parameters taken from the served env). Lock discipline: the reconcile invocation already holds
+# the per-campaign single-flight controller.lock (same lock as the restore send) — the pidfile/
+# stamp writes and the spawn all happen INSIDE it; no served artifact is written outside the lock.
+# F4: a live age-MISMATCHED pid is never killed (ownership elsewhere); only a dead pidfile —
+# provably our own stale record — is replaced. The spawn is fully detached (setsid + stdio
+# null'd): the watcher must survive THIS controller invocation, and it never inherits the
+# lock fd (fd 42 closed) or the caller's pipes.
+# portable elapsed-seconds probe: `ps -o etimes=` exists on Linux/procps; macOS /bin/ps has
+# NO etimes keyword (it prints its keyword list and exits 1 — the ETIMES guard classifies
+# that as wmatch=2 UNKNOWN). Fall back to BSD `etime` ([[DD-]HH:]MM:SS) parsed to seconds;
+# a pid that exited between the probes yields "" -> UNKNOWN (fail-safe, unchanged).
+ps_elapsed_secs() {  # ps_elapsed_secs <pid> -> seconds on stdout, "" on any failure/ambiguity
+  local e
+  e=$(ps -p "$1" -o etimes= 2>/dev/null | tr -d ' ') || e=""
+  case "$e" in ''|*[!0-9]*) ;;
+    *) printf '%s\n' "$e"; return 0;;
+  esac
+  e=$(ps -p "$1" -o etime= 2>/dev/null | tr -d ' ') || e=""
+  case "$e" in
+    *[!0-9:-]*|"") return 1;;          # junk/gone: UNKNOWN
+    *-*) return 1;;                    # day-granularity: well past the 5s skew budget
+  esac
+  local days=0 hrs=0 mins=0 secs=0 rest="$e"
+  case "$rest" in
+    *:*:*) secs="${rest##*:}"; rest="${rest%:*}"; mins="${rest##*:}"; rest="${rest%:*}"; hrs="$rest";;
+    *:*)  secs="${rest##*:}"; rest="${rest%:*}"; mins="$rest";;
+    *) return 1;;
+  esac
+  case "$secs$mins$hrs" in *[!0-9]*) return 1;; esac
+  printf '%s\n' $(( hrs * 3600 + mins * 60 + secs ))
+}
+reconcile_watcher_rearm() {  # reconcile_watcher_rearm <walive> <wmatch> -> prints the WATCHER verdict line; never aborts the reconcile
+  local walive="$1" wmatch="$2"
+  local WRAP S
+  set +e
+  # (a) a live age-matched watcher already exists — never duplicate (checked by the caller;
+  # defensive re-check under the same facts)
+  if [ "$walive" = "1" ] && [ "$wmatch" = "1" ]; then
+    echo "WATCHER: ok (pid $WPID, age-match)"; set -e; return 0
+  fi
+  if [ "$walive" = "1" ] && [ "$wmatch" = "2" ]; then
+    # live pid whose ownership cannot be verified (no ps etimes / no epoch record) —
+    # fail-safe UNKNOWN: byte-identical FYI verdict, never armed-over, never killed.
+    echo "WATCHER: alive (pid $WPID); start-match UNKNOWN on this host (no ps etimes or no epoch record) — operator FYI"
+    set -e; return 0
+  fi
+  if [ "$walive" = "1" ]; then
+    # (b) LIVE but mismatched: recycled/foreign pid — report, never kill, never overwrite the
+    # pidfile (the record may be the OTHER owner's truth; F4).
+    echo "WATCHER: arm REFUSED live-pid-mismatch (pid $WPID not age-matched; foreign/recycled process never killed — operator decides, F4)"
+    set -e; return 0
+  fi
+  # dead or absent pidfile -> re-arm through the served wrapper (the START-time arm form).
+  # f123 F1(iii)/(iv): ESTOP and an operator pause refuse the arm — arming monitoring during
+  # an ESTOP or against an operator pause would re-launch watch processes the operator
+  # explicitly stopped (pause wins, never self-released).
+  if [ -f "${HERMES_HOME:-$HOME/.hermes}/ESTOP" ] || [ -f "$HOME/.hermes-next/ESTOP" ]; then
+    echo "WATCHER: arm REFUSED estop (sentinel present — no monitoring arm under ESTOP)"; set -e; return 0
+  fi
+  if [ -n "${CAMPAIGN_STATE_PATH:-}" ] && [ -f "$CAMPAIGN_STATE_PATH" ]; then
+    local sp_pause
+    sp_pause=$(python3 -c 'import json,sys
+try:
+    p=(json.load(open(sys.argv[1])).get("pause") or {})
+    print("held" if (p.get("active") is True and p.get("actor")=="operator") else "clear")
+except Exception: print("clear")' "$CAMPAIGN_STATE_PATH" 2>/dev/null) || sp_pause="clear"
+    [ "$sp_pause" = "held" ] && { echo "WATCHER: arm REFUSED operator-pause (STATE pause actor=operator stands — pause wins, never self-released)"; set -e; return 0; }
+  fi
+  WRAP="$SERVED/arm_watcher_wrapper.sh"
+  if [ ! -f "$WRAP" ] || [ ! -r "$WRAP" ]; then
+    if [ ! -f "$SERVED/watcher.pid" ]; then
+      # NO pidfile AND no wrapper: the watcher surface was never provisioned on this
+      # campaign (pre-F1 installs, non-watcher surfaces) — the byte-identical legacy FYI
+      # verdict stands (no arm attempt was possible; nothing refused).
+      echo "WATCHER: dead or pid-mismatch (walive=$walive wmatch=$wmatch) — no served arm_watcher_wrapper.sh: watcher surface not provisioned (operator FYI, not a controller send)"
+    else
+      echo "WATCHER: arm REFUSED watcher-env-missing (dead pidfile stands — no served arm_watcher_wrapper.sh to re-arm through; operator arms per the START checklist)"
+    fi
+    set -e; return 0
+  fi
+  bash -n "$WRAP" 2>/dev/null || { echo "WATCHER: arm REFUSED wrapper-unparsable (bash -n failed on $WRAP)"; set -e; return 0; }
+  # detached spawn: own session (setsid where available), stdio detached, lock fd closed.
+  # stdout/stderr ride the watcher's own event log (the wrapper execs bounded_watcher.sh with
+  # WATCHER_EVENT_LOG pinned); nothing of THIS invocation's stdio reaches the watcher.
+  if command -v setsid >/dev/null 2>&1; then
+    ( exec 42>&- </dev/null >/dev/null 2>&1; exec setsid bash "$WRAP" ) &
+  else
+    ( exec 42>&- </dev/null >/dev/null 2>&1; exec bash "$WRAP" ) &   # Linux without setsid (defensive; setsid ships everywhere the controller is supported)
+  fi
+  local NEWPID=$!
+  disown "$NEWPID" 2>/dev/null || true
+  # (d) verify with the SAME age-match logic as the healthy leg: the wrapper records ITS pid
+  # (exec preserves it) into watcher.pid + watcher.started; if the record is not (yet) ours,
+  # the poll window decides arm-unconfirmed — the verdict is the loud operator surface.
+  local verified="" i etimes rec diffp
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    [ -r "$SERVED/watcher.pid" ] || { sleep 1; continue; }
+    NEWPID=$(cat "$SERVED/watcher.pid" 2>/dev/null); WSTART=$(cat "$SERVED/watcher.started" 2>/dev/null)
+    case "$NEWPID" in ""|*[!0-9]*) NEWPID="";; esac
+    case "$WSTART" in ""|*[!0-9]*) WSTART="";; esac
+    [ -n "$NEWPID" ] || { sleep 1; continue; }
+    kill -0 "$NEWPID" 2>/dev/null || { sleep 1; continue; }
+    ETIMES=$(ps_elapsed_secs "$NEWPID") || ETIMES=""
+    case "$ETIMES" in ''|*[!0-9]*) ETIMES="";; esac
+    if [ -n "$ETIMES" ] && [ -n "$WSTART" ]; then
+      rec=$(( $(date +%s) - WSTART )); [ "$rec" -ge 0 ] || rec=0
+      diffp=$(( ETIMES - rec )); [ "$diffp" -lt 0 ] && diffp=$((-diffp))
+      if [ "$diffp" -le 5 ]; then verified=1; break; fi
+    fi
+    sleep 1
+  done
+  if [ "$verified" = "1" ]; then
+    echo "WATCHER: armed (pid $NEWPID)"
+  else
+    echo "WATCHER: arm REFUSED not-confirmed (spawned wrapper did not record an age-matched pid within 10s — check $SERVED/watcher-events.jsonl / wrapper stderr; dead pidfile stands)"
+  fi
+  set -e
+  return 0
 }
 # hermes cron binary: the served pin ONLY (A8 M2, ocr r5 — dir 23/header invariant: ambient
 # values must never satisfy a pin; a PATH-resolved fallback would execute an ambient binary
@@ -997,7 +1200,7 @@ cmd_reconcile() {
     case "$WPID" in ""|*[!0-9]*) WPID="";; esac
     if [ -n "$WPID" ] && kill -0 "$WPID" 2>/dev/null; then
       walive=1
-      ETIMES=$(ps -p "$WPID" -o etimes= 2>/dev/null | tr -d ' ') || ETIMES=""   # A8 M4 (ocr r5): watcher may die between kill -0 and ps (TOCTOU) — non-zero rc = dead, not an errexit abort
+      ETIMES=$(ps_elapsed_secs "$WPID") || ETIMES=""   # A8 M4 (ocr r5): watcher may die between kill -0 and ps (TOCTOU) — non-zero rc = dead, not an errexit abort; f123 F1: portable etimes/etime probe (macOS /bin/ps has no etimes keyword)
       case "$ETIMES" in ''|*[!0-9]*) ETIMES="";; esac
       case "$WSTART" in ''|*[!0-9]*) WSTART="";; esac
       if [ -n "$ETIMES" ] && [ -n "$WSTART" ]; then
@@ -1011,8 +1214,18 @@ cmd_reconcile() {
     fi
   fi
   if [ "$walive" = 1 ] && [ "$wmatch" = 1 ]; then echo "WATCHER: ok (pid $WPID, age-match)"
-  elif [ "$walive" = 1 ] && [ "$wmatch" = 2 ]; then echo "WATCHER: alive (pid $WPID); start-match UNKNOWN on this host (no ps etimes or no epoch record) — operator FYI"
-  else echo "WATCHER: dead or pid-mismatch (walive=$walive wmatch=$wmatch) — re-arm is the tick instruction's Step 2 (operator FYI, not a controller send)"; fi
+  elif [ "$walive" = 1 ]; then
+    # f123 F1: BOTH live-unmatched classes route through the re-arm gate — a live but
+    # age-MISMATCHED pid (wmatch=0) is a recycled/foreign process, a live pid whose start
+    # can't be verified (wmatch=2) is fail-safe UNKNOWN: NEITHER may be armed-over or killed.
+    # The gate prints the exact FYI line for wmatch=2 (byte-identical to the pre-F1 verdict),
+    # the REFUSED line for wmatch=0.
+    reconcile_watcher_rearm "$walive" "$wmatch"
+  else
+    # f123 F1: dead/absent pidfile is the controller's OWN stale record (its pid, its stamp,
+    # written by the arm form the campaign uses) -> REPLACE it by re-arming.
+    reconcile_watcher_rearm "$walive" "$wmatch"
+  fi
   # --- loop row decision table on the RAW status, OWN rows only (route.chat_id == own) ---
   raw=$(meta_value "loop:$SESSION_ID") || { echo "FATAL: loop row read failed (reconcile)" >&2; exit 2; }
   if [ -n "$raw" ]; then
@@ -1158,6 +1371,12 @@ reconcile_cron_state() {  # verify/arm the 11:01 return one-shot (dir 19: armed 
   # FAIL-SOFT BY CONTRACT: the cron leg never aborts the reconcile (a cron-leg fault is an
   # operator-warning verdict, not a row-restore refusal). set +e for the whole leg; every
   # outcome prints its one-line verdict and returns 0.
+  # f123 F2: NOW_EPOCH is resolved ONCE per leg (ARO_NOW_EPOCH injected = accelerated chain
+  # proof seam) and drives the fired classification, cron_arm_confirm, and the next-workday
+  # arm date — one coherent fake-clock instant for the whole leg.
+  NOW_EPOCH=""
+  if [ -n "${ARO_NOW_EPOCH:-}" ] && [[ "$ARO_NOW_EPOCH" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then NOW_EPOCH="$ARO_NOW_EPOCH"; fi
+  [ -n "$NOW_EPOCH" ] || NOW_EPOCH=$(python3 -c 'import time;print(time.time())' 2>/dev/null) || NOW_EPOCH=""
   local want11="$CRON_NAME_PREFIX""return-1101" found when JOB_ID
   set +e
   hermes_cron_surface   # cron-host-fix: feature-detect ONCE per invocation HERE (main shell — listing helpers run in $( ) subshells and cannot carry the cache); a usage-error rc 2 arms the HOST-table fallback for every later poll of this run
@@ -1229,16 +1448,10 @@ print("\n".join(out))' 2>/dev/null)
     # A9 M (ocr r6): full schedule token (strip only id+name) — a space-separated ISO schedule
     # truncated to its bare date classified midnight <= now = "past" and DELETED a still-valid
     # armed operator return; destructive, so the fired check must see the whole token.
-    IS_PAST=$(printf '%s\n' "$found" | awk '{ $1=""; $2=""; sub(/^ */, ""); print }' | python3 -c '
-import sys, datetime
-raw = sys.stdin.read().strip()
-try: sched = raw if "T" in raw else raw.replace(" ", "T")
-except Exception: sched = ""
-try:
-    dt = datetime.datetime.fromisoformat(sched)
-    print("past" if dt <= datetime.datetime.now(dt.tzinfo or datetime.timezone.utc) else "future")
-except Exception:
-    print("future")') || IS_PAST="future"
+    # f123 F2: the classification is the SHARED cron_when_class (display/naive/ISO forms all
+    # parse; "once at 2026-12-21 11:01" no longer space-squeezes into a ValueError; unparseable
+    # stays fail-safe "future" with the loud diagnostic line).
+    IS_PAST=$(cron_when_class "$(printf '%s\n' "$found" | awk '{ $1=""; $2=""; sub(/^ */, ""); print }')") || IS_PAST="future"
     if [ "$IS_PAST" = "past" ]; then
       JOB_ID=$(printf '%s\n' "$found" | awk '{print $1}')
       "$HERMES_BIN" cron remove "$JOB_ID" >/dev/null 2>&1 || true
@@ -1323,7 +1536,10 @@ except Exception:
   fi
   # M8 (ocr r4): an unparsable clock is an operator WARNING and an arm SKIP — never a garbage
   # "unparsable-clock" schedule forwarded to cron create (the leg is fail-soft by contract).
-  when=$(window_next_applicable_workday) || { rc_clear_after_fetch; echo "CRON: next-workday clock unparsable — arm SKIPPED (operator warning, dir 19)"; set -e; return 0; }   # r2 leak-fix: the verdict probe's record is cleared on this early exit too
+  # f123 F2: the arm date is computed on the SAME fake-clock instant as the fired
+  # classification (NOW_EPOCH) — Fri-fire -> (fake) Sat/Mon cleanup -> Tue arm chains
+  # deterministically with no real waiting.
+  when=$(window_next_applicable_workday "${NOW_EPOCH%.*}") || { rc_clear_after_fetch; echo "CRON: next-workday clock unparsable — arm SKIPPED (operator warning, dir 19)"; set -e; return 0; }   # r2 leak-fix: the verdict probe's record is cleared on this early exit too
   # LIVE FACT B (18.12 11:01 CET repro, job 26fdbe2b9c25): a bare/local deliver target fails host
   # delivery — the preflight rejects 'local' as unknown and platform:chat is metasyntax (LIVE FACT
   # D below), so the arm creates deliver=origin: the origin chat is captured at CREATE time from
@@ -1470,11 +1686,40 @@ case "$CMD" in
       RSECS=$(parse_interval_secs "$INTERVAL") || RSECS="BAD"
       { [ "$RSECS" != "BAD" ] && [ "$RSECS" -ge "$MIN_INTERVAL_SECS" ]; } || { echo "REFUSED: restore/replace interval '$INTERVAL' unusable or below loops.min_interval_seconds ($MIN_INTERVAL_SECS) — gateway would silently raise it (loops.py:455); no send"; exit 3; }
     fi
+    # f123 F3: the RESTORE template drops --later — an approved proposal never mandated it, and
+    # `--later` holds the first run one interval (loops.py set(), next_due_at = now + interval),
+    # so a restored loop idled a full interval before the first real coordinator tick (observed
+    # 11:30:00 fire -> 12:00:54 first tick = 1854s vs the approved <=120s criterion). Without
+    # --later the first tick fires immediately at install (next_due_at = now) — the immediate
+    # tick's own reconcile sees its just-restored active+correct row and no-ops (no recursion,
+    # leg (v)). Everything else stays identical, INCLUDING --forever (max_ticks=0, dir 9).
+    # --later is KEPT on: plain operator/START `set` (below), the deferred scheduler template
+    # (install_intent.json prompt, unchanged), and any quiet-mode template (quiet =
+    # forever AND later in loops.py:467 — none exists in this repo's controller paths).
     case "$ARO_RESTORE_ACTION" in
-      set)    TEXT="/loop $INTERVAL Run the ACD watch-shift: read $INSTR and follow it exactly (ESTOP check, STATE read first, watcher arm/check, auto-stop) --later --forever";;
+      set)    TEXT="/loop $INTERVAL Run the ACD watch-shift: read $INSTR and follow it exactly (ESTOP check, STATE read first, watcher arm/check, auto-stop) --forever";;
       resume) TEXT="/loop resume";;
       *) echo "FATAL: unusable restore action '$ARO_RESTORE_ACTION'"; exit 2;;
     esac
+    # f123 F3 guard verification outcome: the tick path (gateway loop-tick) checks the
+    # instruction-level ESTOP sentinel and STATE only INSIDE the coordinator turn; a bare
+    # `/loop set` send itself had NO ESTOP/manual-pause gate on the restore path (the pre-send
+    # revalidation checked the ROW shape only). The immediate first tick a --later-less restore
+    # schedules would therefore land even under a fresh ESTOP/operator pause — a guard bypass.
+    # Fix HERE (never weaken a guard to make the tick land): refuse the restore send when the
+    # ESTOP sentinel exists or the pinned STATE records an operator pause. Advisory-only STATE
+    # pin (missing/unreadable = no gate, reconcile's own row-level holds still apply).
+    if [ -f "${HERMES_HOME:-$HOME/.hermes}/ESTOP" ] || [ -f "$HOME/.hermes-next/ESTOP" ]; then
+      echo "REFUSED: ESTOP sentinel present — restore send withheld (no immediate tick under ESTOP)"; exit 3
+    fi
+    if [ -n "${CAMPAIGN_STATE_PATH:-}" ] && [ -f "$CAMPAIGN_STATE_PATH" ]; then
+      SP_ST=$(python3 -c 'import json,sys
+try:
+    p=(json.load(open(sys.argv[1])).get("pause") or {})
+    print("held" if (p.get("active") is True and p.get("actor")=="operator") else "clear")
+except Exception: print("clear")' "$CAMPAIGN_STATE_PATH" 2>/dev/null) || SP_ST="clear"
+      [ "$SP_ST" = "held" ] && { echo "REFUSED: STATE records an operator pause — restore send withheld (pause wins, never self-released)"; exit 3; }
+    fi
     WIRE_PROMPT="Run the ACD watch-shift: read $INSTR and follow it exactly (ESTOP check, STATE read first, watcher arm/check, auto-stop)";;
   hash-pin) cmd_hash_pin; exit 0;;
   *) echo "REFUSED: command '$CMD' not whitelisted (set|status|pause|resume|stop|reconcile|hash-pin|identity-check)"; exit 3;;

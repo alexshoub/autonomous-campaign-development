@@ -237,13 +237,25 @@ AUTO-STOP done | native: <verbatim native controller reply> | lifecycle <value>
   scheduler holds without sending while it is set, and the coordinator's
   reconcile restores the loop when execution resumes (Step 1 own-done
   restore).
+- lifecycle `executing` -> WATCHER DUTY IS THE CONTROLLER'S: the Step 1
+  reconcile ARMS the watcher itself when the pidfile is dead/absent (its
+  verdict line names the outcome - `WATCHER: armed (pid <pid>)`,
+  `WATCHER: ok (pid <pid>, age-match)`, or a
+  `WATCHER: arm REFUSED <reason>` line that is relayed verbatim as this
+  tick's report). The tick DOES NOT spawn any watcher process, does NOT write
+  watcher.pid/watcher.started, and never runs an arm wrapper of its own: a
+  tick-spawned watcher would bypass the single-flight lock, duplicate a live
+  one, or outlive the tick's own bookkeeping. Relay the reconcile's watcher
+  verdict in the Step 3 report line.
 
 ## Step 3 - report (routine tick)
 
-Reply EXACTLY one line (pid and row state from the reconcile verdict):
+Reply EXACTLY one line (pid and row state from the reconcile verdict; the
+watcher token is the reconcile's verdict - `ok (pid <pid>, age-match)` /
+`armed (pid <pid>)` / `arm REFUSED <reason>`):
 
 ```
-RECONCILE ok | watcher ok (pid <pid>) | loop <loop row state> | lifecycle executing | next check in 30m
+RECONCILE ok | watcher ok (pid <pid>, age-match) | loop <loop row state> | lifecycle executing | next check in 30m
 ```
 
 ## LOOP_COMPLETE - reserved EXCLUSIVELY for genuine campaign completion

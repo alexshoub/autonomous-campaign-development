@@ -169,7 +169,7 @@ printf '%s\t%s\n' "$CHAT" "$TEXT" >> "${FK_NODE_LOG:-/dev/null}"
 if [ -n "${FK_MUTATE_DB:-}" ] && [ -n "${FK_DB:-}" ]; then
   MKEY="${FK_MUTATE_DB%%|*}"; MREST="${FK_MUTATE_DB#*|}"; MFIELD="${MREST%%|*}"; MVAL="${MREST#*|}"
   if [ "$MFIELD" = "prompt" ] && [ "$MVAL" = "@WIRE_PROMPT" ]; then
-    W="${TEXT#/loop }"; WIRE="${W#* }"; WIRE="${WIRE% --later --forever}"; WESC="${WIRE//\'/\'\'}"
+    W="${TEXT#/loop }"; WIRE="${W#* }"; WIRE="${WIRE% --later --forever}"; WIRE="${WIRE% --forever}"; WESC="${WIRE//\'/\'\'}"   # f123 F3: restore template drops --later — strip "--later --forever" FIRST, then bare "--forever" (order matters: bare-first leaves a dangling --later)
     sqlite3 "$FK_DB" "INSERT INTO state_meta VALUES('$MKEY', json_object('prompt', '$WESC', 'status', '${FK_WIRE_STATUS:-active}', 'mode', 'interval', 'interval_seconds', 60.0, 'ticks_fired', 0, 'max_ticks', 0)) ON CONFLICT(key) DO UPDATE SET value = excluded.value;" 2>/dev/null
   fi
 fi
