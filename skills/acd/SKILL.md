@@ -301,8 +301,36 @@ gateway), immediately after kickoff and BEFORE declaring the session autonomous:
    `CAMPAIGN_STATE_PATH` (the campaign STATE json - MANDATORY in production;
    its creation is part of this normal START flow, no manual environment prep),
    plus the dispatch-pinned `runtime.json` (0700 on the directory).
-2. Copy the instruction template, instantiating the metavariables at copy time
-   (a plain `cp` does NOT instantiate them):
+2. Provision the FULL mandatory served-artifact set with the ONE canonical
+   entrypoint (the coordinator self-provisions everything — a plain hand-made
+   surface is the pre-F1 defect class that fail-closed every reconcile arm):
+
+   ```bash
+   skills/acd/scripts/provision_served.sh provision <served-dir> <run-tree> <writer-jsonl> <writer-handle> [campaign-id]
+   ```
+
+   This instantiates the versioned templates with THIS surface's served pins:
+   `ownership_stamp.json`, `runtime.json` (only when absent — the dispatch owns
+   it), `runtime_shas.json` (via the controller's `hash-pin`),
+   `cron_identity.json`, `chatkind_loop_instruction.md` (the step-2 sed
+   instantiation below, done for you), and `arm_watcher_wrapper.sh` from
+   `templates/arm_watcher_wrapper.template` (placeholders `@SERVED_DIR@
+   @RUN_TREE@ @WRITER_JSONL@ @WRITER_HANDLE@ @RESOLVER_PATH@
+   @BOUNDED_WATCHER@` substituted at provision time). On pair-gate surfaces
+   (bridge shapes) it also runs `provision_pair.sh`; a single-id dir gets the
+   documented NO-PAIR skip. Idempotent (a re-run never duplicates, clobbers,
+   or re-arms anything), live-watcher-safe (F4: an existing age-matched watcher
+   is never killed, overwritten, or re-armed — the provisioner makes the arm
+   surface AVAILABLE, it never arms), and campaign-isolated (paths/pins read
+   from THIS served env only). Verify with `provision_served.sh inventory
+   <served-dir>` (exit 0 = the full provision-time set present).
+   Re-run after ANY upgrade of the pinned runtime trio (hash-pin refresh) —
+   an EXISTING pre-F1 campaign is upgradeable exactly this way: its OWN
+   coordinator runs the NEW provisioner against its OWN served dir; a
+   reconcile never auto-mutates a foreign served dir.
+
+   The instruction copy step remains visible for the record (a plain `cp`
+   does NOT instantiate the metavariables; provisioning does the equivalent):
 
    ```bash
    sed -e 's/{prefix}/<prefix>/g' -e "s|<served>|<served-dir>|g" \
@@ -345,6 +373,32 @@ The watcher (Option A) stays the PRIMARY mechanism; the loop is a BACKUP tick
 only - it restores a vanished watcher (pid+start match) and watches lifecycle; it
 never replaces watcher verification. The chat-kind session is autonomous only when
 the watcher chain is proven AND the backup loop is confirmed.
+
+**Served-artifact contract (f1prov — provision-time vs controller-runtime).**
+Every served artifact belongs to exactly one set; the boundary is WHO writes it.
+
+- Provision-time set (self-created by `provision_served.sh provision` at START;
+  every one has a producer on the START path AND a consumer): `campaign-chat.env`
+  (operator START step; consumer: every controller invocation's pin gate),
+  `ownership_stamp.json` (provisioner; consumer: cron-surface identity gate +
+  receipt_waiter fail-closed identity), `runtime_shas.json` (hash-pin; consumer:
+  `verify_hash_record` — every arming call refuses on drift),
+  `provisioned_pair.json` (`provision_pair.sh`, pair-gate surfaces only; consumer:
+  the G1-G3 pair gate), `cron_identity.json` (provisioner; consumer: the
+  cron-surface STATE cross-check), `chatkind_loop_instruction.md` (instantiated
+  template; consumer: the installed loop tick), `runtime.json` (dispatch pin,
+  created when absent; consumer: the arm wrapper's runtime-id read),
+  `arm_watcher_wrapper.sh` (instantiated template; consumer: the reconcile arm
+  leg — with the wrapper present the F1 arm works; without it the fail-closed
+  verdicts stand).
+- Controller-runtime set (written by the pinned trio at RUN time, NEVER by the
+  provisioner): `controller.lock(.claim)` (single-flight), `send_ledger.jsonl`
+  (send audit), `watcher.pid` / `watcher.started` / `watcher-events.jsonl`
+  (the arm wrapper / watcher itself), `install_intent.json` /
+  `install_receipt.json` (the deferred scheduler), `invoker_identity.json`
+  (detached-surface snapshot), `pause_origin.json` (controller pause),
+  `.cleared_rearm_used`, `.cron_1101_armed`, `.cron_legacy_migration_noted`
+  (reconcile exactly-once / cron-arm markers).
 
 ### 8. Topology
 

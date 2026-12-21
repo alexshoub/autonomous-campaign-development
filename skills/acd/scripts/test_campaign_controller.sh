@@ -3165,7 +3165,8 @@ recon_env() {  # reconcile session-surface env (identity chain must hold for its
   env RECONCILE_SURFACE=session HERMES_SESSION_CHAT_ID=test-chat HERMES_SESSION_ID=local-abc \
     FK_NODE_LOG="${FK_NODE_LOG:-}" FK_READ_TEXT="${FK_READ_TEXT:-}" FK_FIRST_TEXT="${FK_FIRST_TEXT:-}" \
     FK_MUTATE_DB="${FK_MUTATE_DB:-}" FK_DB="${FK_DB:-}" FK_WIRE_STATUS="${FK_WIRE_STATUS:-}" SET_CONFIRM_POLL_N="${SET_CONFIRM_POLL_N:-}" \
-    SET_CONFIRM_POLL_SECS="${SET_CONFIRM_POLL_SECS:-}" FK_NODE_MUTATE="${FK_NODE_MUTATE:-}" FK_EXIT1_NOTOKEN="${FK_EXIT1_NOTOKEN:-}" "$@"   # A8 H3 (ocr r5): FK_EXIT1_NOTOKEN joins the explicit list — matrix cell (28) sets it as a non-exported function-prefix assignment
+    SET_CONFIRM_POLL_SECS="${SET_CONFIRM_POLL_SECS:-}" FK_NODE_MUTATE="${FK_NODE_MUTATE:-}" FK_EXIT1_NOTOKEN="${FK_EXIT1_NOTOKEN:-}" \
+    FK_SHOW_RUNTIME="${FK_SHOW_RUNTIME:-}" "$@"   # A8 H3 (ocr r5): FK_EXIT1_NOTOKEN joins the explicit list — matrix cell (28) sets it as a non-exported function-prefix assignment; f1prov: FK_SHOW_RUNTIME rides too (live-host-runtime resolution legs)
 }
 # M1 (ocr r4): reset every matrix knob at the START of EACH cell — recon_env/run_cc forward the
 # CURRENT shell value of every knob on every call, and function-call prefix assignments persist
@@ -4270,6 +4271,7 @@ f1_fixture() {  # f1_fixture — fresh fixture + STATE pin + hash-pin (reconcile
 f1_run() {  # f1_run <extra-env...> — one reconcile (row absent -> restore send is NOT needed: keep the seeded row active-correct via stub, set SET_CONFIRM_POLL_N=1)
   FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
     FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+    FK_SHOW_RUNTIME="${FK_SHOW_RUNTIME:-}" \
     SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 \
     recon_env "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/f1-out" 2>&1
   RC=$?
@@ -4409,6 +4411,206 @@ sqlite3 "$FXSTATE" "INSERT INTO state_meta VALUES('loop:local-abc', json('{\"pro
 sqlite3 "$FXSTATE" "UPDATE state_meta SET value = json_set(value, '\$.prompt', json_quote('$WESC')) WHERE key = 'loop:local-abc';"
 f1_run
 assert "f1_nowrapper_refused_line" "WATCHER: arm REFUSED watcher-env-missing (dead pidfile stands — no served arm_watcher_wrapper.sh to re-arm through; operator arms per the START checklist)" "$(grep '^WATCHER:' "$ROOT/f1-out" | head -1)" "dead pidfile + no served arm wrapper = loud REFUSED (never a silent FYI again); the no-pidfile+no-wrapper legacy shape keeps the byte-identical FYI verdict (pair_ab legacy_no_refusal)"
+
+# ============================== f1prov: provisioning contract ==============================
+# Contract (aro_brief_f1prov): the canonical provisioner (provision_served.sh) creates the
+# WHOLE provision-time mandatory set in a fresh served dir; idempotent re-run never
+# duplicates/clobbers; a live age-matched watcher's pid/started survive provisioning
+# untouched (F4 — the provisioner never arms/kills); a foreign pidfile is preserved too;
+# two served dirs never cross-reference; the instantiated wrapper passes bash -n and ARMS
+# through the reconcile (real template chain, fake bounded body); the instruction copy is
+# the current template instantiation; and the reconcile arm leg's fail-closed verdicts are
+# byte-identical when provisioning genuinely cannot supply the wrapper.
+PROV="$HERE/provision_served.sh"
+assert "f1prov_provisioner_exists" "1" "$([ -f "$PROV" ] && echo 1 || echo 0)" "canonical provisioner ships next to the controller (pinned trio layout)"
+assert "f1prov_provisioner_bash_n" "0" "$(bash -n "$PROV" 2>&1; echo $?)" "the provisioner parses"
+
+f1prov_fixture() {  # f1prov_fixture — fresh EMPTY served dir + full START pin set + live runtime pid + a REAL git worktree for WATCHER_WATCHED field 1
+  recon_reset >/dev/null 2>&1 || true
+  PDIR=$(mktemp -d "$ROOT/f1prov.XXXXXX")
+  PSERV="$PDIR/served"; mkdir -p "$PSERV" "$PDIR/profile" "$PDIR/runtree"
+  ensure_live_pid
+  printf '{"runtimeId": "rid-test", "pid": "%d"}' "$SLEEP_PID" > "$PDIR/profile/orca-runtime.json"
+  git -C "$PDIR/runtree" init -q 2>/dev/null; git -C "$PDIR/runtree" -c user.email=t@t -c user.name=t commit -q --allow-empty -m init 2>/dev/null || true
+  cat > "$PSERV/campaign-chat.env" <<ENV
+CAMPAIGN_CHAT_ID='test-chat'
+ORCA_ASAR_DIR='$ROOT/no-asar'
+CHAT_SEND_JS='$FAKE_NODE'
+ORCA_USER_DATA_PATH='$PDIR/profile'
+ORCA_CLI_PATH='$FAKE_ORCA'
+ORCA_RUNTIME_ID='rid-test'
+HERMES_STATE_DB='$PDIR/state.db'
+CAMPAIGN_HERMES_BIN='$BIN/fake-hermes'
+ENV
+  sqlite3 "$PDIR/state.db" "CREATE TABLE sessions(id TEXT PRIMARY KEY, chat_id TEXT, started_at REAL); CREATE TABLE state_meta(key TEXT PRIMARY KEY, value TEXT); CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT, timestamp REAL NOT NULL); CREATE TABLE session_turn_leases(conversation_id TEXT PRIMARY KEY, holder TEXT NOT NULL, acquired_at REAL NOT NULL, expires_at REAL NOT NULL);" "INSERT INTO sessions VALUES('local-abc', 'test-chat', 1.0);"
+}
+
+# (p1) fresh empty served -> ALL mandatory provision-time artifacts created
+f1prov_fixture
+P_OUT=$(bash "$PROV" provision "$PSERV" "$PDIR/runtree" - - test-chat 2>&1); P_RC=$?
+assert "f1prov_fresh_rc" 0 "$P_RC" "$(printf '%s' "$P_OUT" | tail -3)"
+for f in campaign-chat.env ownership_stamp.json runtime_shas.json cron_identity.json \
+         chatkind_loop_instruction.md runtime.json arm_watcher_wrapper.sh; do
+  assert "f1prov_fresh_$f" "1" "$([ -f "$PSERV/$f" ] && echo 1 || echo 0)"
+done
+assert "f1prov_fresh_singleid_no_pair" "0" "$([ -f "$PSERV/provisioned_pair.json" ] && echo 1 || echo 0)" "single-id shape: NO pair file (documented skip)"
+bash -n "$PSERV/arm_watcher_wrapper.sh" 2>/dev/null; assert "f1prov_fresh_wrapper_bash_n" "0" "$?"
+assert "f1prov_fresh_wrapper_no_placeholder" "0" "$(grep -c '@SERVED_DIR@\|@RUN_TREE@\|@WRITER_JSONL@\|@WRITER_HANDLE@\|@RESOLVER_PATH@\|@BOUNDED_WATCHER@' "$PSERV/arm_watcher_wrapper.sh")" "no unfilled placeholder survives instantiation"
+assert "f1prov_fresh_wrapper_resolver_pinned" "1" "$(grep -c "$HERE/orca_runtime_resolver.sh" "$PSERV/arm_watcher_wrapper.sh" | awk '{print ($1>=1)?1:0}')" "the resolver path is THIS runtime's (campaign isolation)"
+assert "f1prov_fresh_wrapper_bounded_pinned" "1" "$(grep -c "templates/bounded_watcher.sh" "$PSERV/arm_watcher_wrapper.sh" | awk '{print ($1>=1)?1:0}')" "the watcher body path is THIS runtime's template"
+assert "f1prov_fresh_instr_no_meta" "0" "$(grep -c '{prefix}\|<served>' "$PSERV/chatkind_loop_instruction.md")" "instruction fully instantiated (no metavariables)"
+assert "f1prov_fresh_runtime_id" "rid-test" "$(python3 -c 'import json;print(json.load(open("'"$PSERV"'/runtime.json"))["runtime_id"])' 2>/dev/null)" "runtime.json carries the SERVED ORCA_RUNTIME_ID pin"
+assert "f1prov_fresh_stamp_id" "test-chat" "$(python3 -c 'import json;print(json.load(open("'"$PSERV"'/ownership_stamp.json")).get("campaign_id",""))' 2>/dev/null)"
+assert "f1prov_fresh_cronid" "test-chat" "$(python3 -c 'import json;print(json.load(open("'"$PSERV"'/cron_identity.json")).get("campaign_id",""))' 2>/dev/null)"
+assert "f1prov_fresh_inventory_ok" "0" "$(bash "$PROV" inventory "$PSERV" >/dev/null 2>&1; echo $?)" "inventory verdict green on a provisioned dir"
+
+# (p2) idempotent second run: byte-stable no-op (no duplicates, no clobber)
+P_HASH_BEFORE=$(cat "$PSERV/arm_watcher_wrapper.sh" "$PSERV/chatkind_loop_instruction.md" "$PSERV/runtime.json" "$PSERV/ownership_stamp.json" "$PSERV/cron_identity.json" | shasum -a 256 | cut -d' ' -f1)
+printf '999999\n' > "$PSERV/watcher.pid"; printf '1000\n' > "$PSERV/watcher.started"   # stale pidfile present across re-provision
+P_OUT2=$(bash "$PROV" provision "$PSERV" "$PDIR/runtree" - - test-chat 2>&1); P_RC2=$?
+assert "f1prov_idempotent_rc" 0 "$P_RC2" "$(printf '%s' "$P_OUT2" | tail -2)"
+P_HASH_AFTER=$(cat "$PSERV/arm_watcher_wrapper.sh" "$PSERV/chatkind_loop_instruction.md" "$PSERV/runtime.json" "$PSERV/ownership_stamp.json" "$PSERV/cron_identity.json" | shasum -a 256 | cut -d' ' -f1)
+assert "f1prov_idempotent_byte_stable" "$P_HASH_BEFORE" "$P_HASH_AFTER" "re-run leaves every instantiated artifact byte-identical"
+assert "f1prov_idempotent_pidfile_untouched" "999999" "$(cat "$PSERV/watcher.pid" 2>/dev/null)" "re-provision never touches watcher.pid (F4: pid/started are controller-runtime artifacts)"
+assert "f1prov_idempotent_no_dup_wrapper" "1" "$(find "$PSERV" -name 'arm_watcher_wrapper*' | wc -l | tr -d ' ')" "no duplicate wrapper copies"
+
+# (p3) LIVE age-matched watcher present -> provisioning preserves pid/started, does NOT arm
+f1prov_fixture
+bash "$PROV" provision "$PSERV" "$PDIR/runtree" - - test-chat >/dev/null 2>&1
+ensure_live_pid
+W_LIVE_STAMP=$(( $(date +%s) - 60 ))
+printf '%s\n' "$SLEEP_PID" > "$PSERV/watcher.pid"
+printf '%s\n' "$W_LIVE_STAMP" > "$PSERV/watcher.started"   # live pid, age-matched epoch record
+P_OUT3=$(bash "$PROV" provision "$PSERV" "$PDIR/runtree" - - test-chat 2>&1); P_RC3=$?
+assert "f1prov_live_rc" 0 "$P_RC3" "$(printf '%s' "$P_OUT3" | tail -2)"
+assert "f1prov_live_pid_kept" "$SLEEP_PID" "$(cat "$PSERV/watcher.pid" 2>/dev/null)" "live age-matched watcher.pid preserved verbatim"
+assert "f1prov_live_stamp_kept" "$W_LIVE_STAMP" "$(cat "$PSERV/watcher.started" 2>/dev/null)" "watcher.started preserved verbatim"
+assert "f1prov_live_no_new_arm" "1" "$([ -x "$PSERV/arm_watcher_wrapper.sh" ] && echo 1 || echo 0)" "wrapper merely available (provisioner never spawns a watcher process)"
+
+# (p4) foreign-pid (mismatched) -> preserved untouched
+f1prov_fixture
+bash "$PROV" provision "$PSERV" "$PDIR/runtree" - - test-chat >/dev/null 2>&1
+ensure_live_pid
+printf '%s\n' "$STUB_OWNER_PID" > "$PSERV/watcher.pid"    # live stub, NOT age-matched (epoch 1000)
+printf '1000\n' > "$PSERV/watcher.started"
+bash "$PROV" provision "$PSERV" "$PDIR/runtree" - - test-chat >/dev/null 2>&1; P_RC4=$?
+assert "f1prov_foreign_rc" 0 "$P_RC4"
+assert "f1prov_foreign_pid_kept" "$STUB_OWNER_PID" "$(cat "$PSERV/watcher.pid" 2>/dev/null)" "foreign/mismatched pidfile NEVER touched (F4: ownership elsewhere)"
+
+# (p5) campaign isolation: two served dirs do not cross-reference
+f1prov_fixture; PA_SERV="$PSERV"; PA_PDIR="$PDIR"
+f1prov_fixture; PB_SERV="$PSERV"; PB_PDIR="$PDIR"
+bash "$PROV" provision "$PA_SERV" "$PA_PDIR/runtree" - - test-chat >/dev/null 2>&1
+bash "$PROV" provision "$PB_SERV" "$PB_PDIR/runtree" - - test-chat >/dev/null 2>&1
+assert "f1prov_iso_b_not_in_a" "0" "$(grep -c "$PB_PDIR" $(find "$PA_SERV" -type f) 2>/dev/null | awk -F: '{s+=$2} END{print s+0}')" "served A never references served B's paths"
+assert "f1prov_iso_a_not_in_b" "0" "$(grep -c "$PA_PDIR" $(find "$PB_SERV" -type f) 2>/dev/null | awk -F: '{s+=$2} END{print s+0}')" "served B never references served A's paths"
+
+# (w1) instantiated wrapper + reconcile with wrapper present -> ARMS ONCE (real template
+# chain). The resolver leg of the wrapper needs a LIVE Orca runtime: the leg pins the
+# served runtime to THIS HOST's live desktop runtime (read-only read of the live
+# orca-runtime.json; skipped honestly when the desktop runtime is down — never a vacuous
+# pass), keeps the suite hermetic by pointing the watcher BODY at a bounded-sleeper
+# fixture, and proves the full chain: provisioned wrapper -> resolver -> watcher.env ->
+# pid/stamp -> exec -> controller age-match verification.
+HOST_RID=""; HOST_PID=""
+if [ -f "$HOME/Library/Application Support/orca/orca-runtime.json" ]; then
+  HOST_RID=$(python3 -c 'import json,sys
+try: d=json.load(open(sys.argv[1])); print(d.get("runtimeId","")); print(d.get("pid",""))
+except Exception: pass' "$HOME/Library/Application Support/orca/orca-runtime.json" | sed -n 1p)
+  HOST_PID=$(python3 -c 'import json,sys
+try: d=json.load(open(sys.argv[1])); print(d.get("runtimeId","")); print(d.get("pid",""))
+except Exception: pass' "$HOME/Library/Application Support/orca/orca-runtime.json" | sed -n 2p)
+fi
+kill -0 "$HOST_PID" 2>/dev/null || HOST_RID=""
+if [ -n "$HOST_RID" ]; then
+recon_reset
+INSTR=$(instr_for f1prov_arm)
+new_fixture "" ""
+seed_state_lifecycle executing
+# re-pin the fixture runtime to the LIVE host runtime (the fixture profile copy carries it)
+P_FIX_PROFILE="$(sed -n "s/^ORCA_USER_DATA_PATH='\(.*\)'$/\1/p" "$S/campaign-chat.env" | head -1)"
+cp "$HOME/Library/Application Support/orca/orca-runtime.json" "$P_FIX_PROFILE/orca-runtime.json"
+sed -i '' "s/ORCA_RUNTIME_ID='rid-test'/ORCA_RUNTIME_ID='$HOST_RID'/" "$S/campaign-chat.env"
+OUT=$(FK_SHOW_RUNTIME="$HOST_RID" bash "$PROV" provision "$S" "$ROOT" "$ROOT/fake-writer.jsonl" "-" test-chat 2>&1); P_RC=$?
+assert "f1prov_arm_provision_rc" 0 "$P_RC" "$(printf '%s' "$OUT" | tail -2)"
+python3 -c 'import json,sys; json.dump({"runtime_id": sys.argv[1]}, open(sys.argv[2], "w"))' "$HOST_RID" "$S/runtime.json"
+sqlite3 "$FXSTATE" "INSERT INTO state_meta VALUES('loop:local-abc', json('{\"prompt\": \"p\", \"status\": \"active\", \"mode\": \"interval\", \"interval_seconds\": 60.0}'));"
+WP="Run the ACD watch-shift: read $INSTR and follow it exactly (ESTOP check, STATE read first, watcher arm/check, auto-stop)"
+WESC="${WP//\'/\'\'}"
+sqlite3 "$FXSTATE" "UPDATE state_meta SET value = json_set(value, '\$.prompt', json_quote('$WESC')) WHERE key = 'loop:local-abc';"
+: > "$ROOT/f1prov-arm-pids"
+# fixture bounded body (bounded sleeper): the arm-chain SURFACE (resolver -> env -> pid/stamp -> exec) stays the real template's; only the payload is a fixture (a real watcher would make live Orca calls).
+cat > "$BIN/fake-bounded" <<FB
+#!/bin/bash
+echo "\$\$" >> "$ROOT/f1prov-arm-pids"
+sleep 3600
+FB
+chmod +x "$BIN/fake-bounded"
+sed "s|bash \"$HERE/../templates/bounded_watcher.sh\"|bash \"$BIN/fake-bounded\"|" "$S/arm_watcher_wrapper.sh" > "$S/arm_watcher_wrapper.sh.tmp"
+mv "$S/arm_watcher_wrapper.sh.tmp" "$S/arm_watcher_wrapper.sh"; chmod 700 "$S/arm_watcher_wrapper.sh"
+printf '999999\n' > "$S/watcher.pid"; printf '1766058060\n' > "$S/watcher.started"
+FK_SHOW_RUNTIME="$HOST_RID" f1_run
+assert "f1prov_arm_rc" 0 "$RC" "$(cat "$ROOT/f1-out")"
+assert_contains "f1prov_arm_armed_line" "WATCHER: armed (pid" "$(cat "$ROOT/f1-out")" "wrapper present + dead pidfile: the reconcile arms through the INSTANTIATED template wrapper"
+FPROV_ARMS=$(wc -l < "$ROOT/f1prov-arm-pids" 2>/dev/null | tr -d ' '); FPROV_ARMS="${FPROV_ARMS:-0}"
+assert "f1prov_arm_armed_once" "1" "$FPROV_ARMS" "exactly one arm fired through the provisioned wrapper"
+kill "$(cat "$S/watcher.pid" 2>/dev/null)" 2>/dev/null || true
+else
+  SKIP=$((SKIP+1)); echo "SKIP f1prov_arm_real_chain: no live host Orca runtime to resolve against (desktop down) — honest skip, never a vacuous pass"
+fi
+
+# (w2) absent wrapper + recovery INFEASIBLE (runtime.json absent) -> the byte-identical
+# fail-closed verdict lines stand (the legacy shapes keep their lines)
+f1_fixture
+f1_wp
+printf '999999\n' > "$S/watcher.pid"; printf '1766058060\n' > "$S/watcher.started"
+f1_run
+assert "f1prov_nowrapper_rc" 0 "$RC" "$(cat "$ROOT/f1-out")"
+assert "f1prov_nowrapper_refused_line" "WATCHER: arm REFUSED watcher-env-missing (dead pidfile stands — no served arm_watcher_wrapper.sh to re-arm through; operator arms per the START checklist)" "$(grep '^WATCHER:' "$ROOT/f1-out" | head -1)" "pre-f1prov surface (no runtime.json, no wrapper): the existing fail-closed verdict is byte-identical (kept)"
+# no-pidfile+no-wrapper+no-recovery shape: legacy FYI verdict kept
+f1_fixture
+f1_wp
+rm -f "$S/watcher.pid" "$S/watcher.started"
+f1_run
+assert "f1prov_nopid_rc" 0 "$RC" "$(cat "$ROOT/f1-out")"
+assert "f1prov_nopid_fyi_line" "WATCHER: dead or pid-mismatch (walive=0 wmatch=0) — no served arm_watcher_wrapper.sh: watcher surface not provisioned (operator FYI, not a controller send)" "$(grep '^WATCHER:' "$ROOT/f1-out" | head -1)" "the no-pidfile+no-wrapper legacy FYI verdict is byte-identical (kept)"
+assert "f1prov_nopid_no_provision" "0" "$([ -f "$S/arm_watcher_wrapper.sh" ] && echo 1 || echo 0)" "recovery NEVER provisions when runtime.json is absent (non-watcher surfaces keep their shape)"
+
+# (w3) absent wrapper + runtime.json present -> RECOVERY provisions the wrapper, arm proceeds
+# (same live-host-runtime resolution as w1)
+if [ -n "$HOST_RID" ]; then
+f1_fixture
+f1_wp
+printf "ORCA_RUNTIME_ID='%s'\n" "$HOST_RID" >> "$S/campaign-chat.env"
+P_FIX_PROFILE="$(sed -n "s/^ORCA_USER_DATA_PATH='\(.*\)'$/\1/p" "$S/campaign-chat.env" | head -1)"
+cp "$HOME/Library/Application Support/orca/orca-runtime.json" "$P_FIX_PROFILE/orca-runtime.json"
+printf '{"runtime_id": "%s"}' "$HOST_RID" > "$S/runtime.json"   # the recovery precondition (dispatch-pinned runtime id)
+: > "$ROOT/f1prov-rec-pids"
+cat > "$BIN/fake-bounded" <<FB
+#!/bin/bash
+echo "\$\$" >> "$ROOT/f1prov-rec-pids"
+sleep 3600
+FB
+chmod +x "$BIN/fake-bounded"
+printf '999999\n' > "$S/watcher.pid"; printf '1766058060\n' > "$S/watcher.started"
+FK_SHOW_RUNTIME="$HOST_RID" f1_run
+assert "f1prov_rec_rc" 0 "$RC" "$(cat "$ROOT/f1-out")"
+assert_contains "f1prov_rec_recovery_line" "wrapper provisioned by recovery" "$(cat "$ROOT/f1-out")" "pre-F1 surface WITH runtime.json: the controller's OWN recovery provisions the wrapper (upgradeable by its own coordinator)"
+assert_contains "f1prov_rec_armed" "WATCHER: armed (pid" "$(cat "$ROOT/f1-out")" "recovery then arm: the SAME invocation arms through the freshly provisioned wrapper"
+FPROV_RPID=$(cat "$S/watcher.pid" 2>/dev/null)
+case "$FPROV_RPID" in ''|999999|*[!0-9]*) assert "f1prov_rec_armed_once" "new-pid" "$FPROV_RPID" "the recovery arm recorded a FRESH watcher pid (the stale 999999 record was replaced)";; *) assert "f1prov_rec_armed_once" "$FPROV_RPID" "$FPROV_RPID";; esac
+kill "$(cat "$S/watcher.pid" 2>/dev/null)" 2>/dev/null || true
+assert "f1prov_rec_stamp_artifacts" "1" "$([ -f "$S/ownership_stamp.json" ] && [ -f "$S/cron_identity.json" ] && echo 1 || echo 0)" "recovery provisioning creates the companion provision-time artifacts too (full-set, not wrapper-only)"
+
+else
+  SKIP=$((SKIP+1)); echo "SKIP f1prov_rec_recovery: no live host Orca runtime to resolve against (desktop down) — honest skip, never a vacuous pass"
+fi
+
+# (i1) instruction alignment: the instantiated copy carries the CURRENT watcher wording
+f1prov_fixture
+bash "$PROV" provision "$PSERV" "$PDIR/runtree" - - test-chat >/dev/null 2>&1
+assert "f1prov_instr_current_wording" "1" "$(grep -c 'reconcile ARMS the watcher itself' "$PSERV/chatkind_loop_instruction.md")" "instantiated instruction contains the CURRENT watcher wording (f123 F1 step-2 contract: controller arms, tick relays)"
+assert "f1prov_instr_no_legacy_claim" "0" "$(grep -c 're-arm is the tick instruction' "$PSERV/chatkind_loop_instruction.md")" "no legacy self-arm claim survives in the instantiated copy"
 
 # ============================== f123 F3: immediate recovery tick (restore template) ==============================
 # Contract (aro_brief_f123 F3): the RESTORE path (row absent/cleared re-arm + own-done restore

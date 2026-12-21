@@ -25,7 +25,8 @@
 # NO writes to any database: both stores are opened read-only (file:...?mode=ro).
 # Failure (non-zero, NO file written) whenever the chain does not close or a read is
 # ambiguous — provisioning never fabricates a pair.
-# This script is what a future START checklist calls; the controller only CONSUMES.
+# This script is what the canonical provisioner (provision_served.sh) calls on
+# pair-gate surfaces at START; the controller only CONSUMES.
 set -euo pipefail
 SERVED="${1:?usage: provision_pair.sh <served-dir> <send_chat_id> [campaign_id]}"
 SEND_ID="${2:?usage: provision_pair.sh <served-dir> <send_chat_id> [campaign_id]}"

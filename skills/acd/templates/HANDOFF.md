@@ -113,9 +113,22 @@ record any explicit override here; default applies when null}}
       receipt), `CAMPAIGN_CONTROLLER_BIN` (absolute runtime path of the
       controller - the ONLY controller resolution mechanism; never a bare
       controller name, never a PATH search), `CAMPAIGN_SCHEDULER_BIN` (when
-      used), plus the dispatch-pinned `runtime.json`, the ownership stamp
+      used), plus the STATE skeleton; THEN the ONE canonical provisioning
+      entrypoint
+      `skills/acd/scripts/provision_served.sh provision <served-dir>
+      <run-tree> <writer-jsonl> <writer-handle> [campaign-id]` self-creates the
+      WHOLE provision-time mandatory set: the ownership stamp
       (`ownership_stamp.json`: campaign + chat id; sibling served dirs are
-      NEVER pin sources) and the STATE skeleton.
+      NEVER pin sources), `runtime.json` (only when absent — dispatch-pinned),
+      `runtime_shas.json` (hash-pin), `cron_identity.json`,
+      `chatkind_loop_instruction.md` (instantiated), and
+      `arm_watcher_wrapper.sh` (instantiated from
+      `templates/arm_watcher_wrapper.template` — the surface the reconcile arm
+      leg consumes; a served dir WITHOUT it fail-closes every arm with
+      `watcher surface not provisioned`), plus `provisioned_pair.json` on
+      pair-gate (bridge) surfaces. Idempotent and live-watcher-safe (F4: never
+      kills, overwrites, or re-arms an existing age-matched watcher). Verify
+      with `provision_served.sh inventory <served-dir>` before any later box.
 - [ ] **Runtime SHA assert BEFORE any arm**: `runtime_shas.json` in
       `<served-dir>` records SHA-256 of the pinned runtime copies; the
       checklist re-verifies the controller self-hash against the served record
@@ -161,7 +174,10 @@ record any explicit override here; default applies when null}}
       REMOVES the campaign's own cron jobs (cleanup step + verification).
 - [ ] **Watcher (Option A, PRIMARY)**: bounded watcher armed from
       [../templates/bounded_watcher.sh](../templates/bounded_watcher.sh) via
-      `arm_watcher_wrapper.template` with FRESHLY verified handles; chain proven -
+      the served `arm_watcher_wrapper.sh` (instantiated from
+      [../templates/arm_watcher_wrapper.template](../templates/arm_watcher_wrapper.template)
+      by the Action #0 provisioner — never hand-edited) with FRESHLY verified
+      handles; chain proven -
       at least one event exit AND one `SLICE_TIMEOUT` exit, each -> completion
       notification -> coordinator turn acting on the exit summary
       ([../references/coordinator-heartbeat.md](../references/coordinator-heartbeat.md)).

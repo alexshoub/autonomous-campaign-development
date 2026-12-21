@@ -1099,15 +1099,40 @@ except Exception: print("clear")' "$CAMPAIGN_STATE_PATH" 2>/dev/null) || sp_paus
   fi
   WRAP="$SERVED/arm_watcher_wrapper.sh"
   if [ ! -f "$WRAP" ] || [ ! -r "$WRAP" ]; then
-    if [ ! -f "$SERVED/watcher.pid" ]; then
-      # NO pidfile AND no wrapper: the watcher surface was never provisioned on this
-      # campaign (pre-F1 installs, non-watcher surfaces) — the byte-identical legacy FYI
-      # verdict stands (no arm attempt was possible; nothing refused).
-      echo "WATCHER: dead or pid-mismatch (walive=$walive wmatch=$wmatch) — no served arm_watcher_wrapper.sh: watcher surface not provisioned (operator FYI, not a controller send)"
+    # f1prov recovery: the wrapper is a PROVISION-TIME artifact, but a surface
+    # provisioned BEFORE this contract (pre-F1 install) can still be upgraded by its
+    # OWN coordinator's controller: when the canonical provisioner sits next to THIS
+    # controller (the pinned runtime layout) and a template triplet is derivable,
+    # provision the missing wrapper ONCE (recovery re-provision; the provisioner is
+    # idempotent and never touches a live watcher) and CONTINUE into the arm leg.
+    # Guards stay ahead of this call (ESTOP, operator pause refused above); the
+    # provisioner only ever writes THIS surface's served dir — it never auto-mutates
+    # a foreign served dir (the reconcile of campaign A never provisions campaign B's
+    # surface; the served dir here is the one THIS invocation was pinned to).
+    local PROV RT_JSONL RT_TREE PROV_OUT
+    PROV="$(cd "$(dirname "$0")" && pwd -P)/provision_served.sh"
+    RT_TREE="-"; RT_JSONL="-"   # no durable writer triplet exists in the served surface: the "-" fields keep the wrapper a pure SLICE_TIMEOUT watcher (bounded_watcher semantics), upgradeable later by a full provision_served.sh run with real handles
+    if [ -x "$PROV" ] && [ -f "$SERVED/runtime.json" ]; then
+      # ARO_PROV_SKIP_HASHPIN: THIS invocation already holds the served single-flight
+      # lock AND verified its own SHA (verify_hash_record ran before the watcher leg) —
+      # a nested hash-pin would dead-lock on our own lock and refuse. The drift record
+      # is caller-owned on this path; the provisioner only asserts it exists.
+      if PROV_OUT=$(ARO_PROV_SKIP_HASHPIN=1 bash "$PROV" provision "$SERVED" "$RT_TREE" "$RT_JSONL" "-" 2>&1) && [ -f "$WRAP" ]; then
+        echo "WATCHER: wrapper provisioned by recovery (provision_served.sh; F1 surface was never provisioned — arm proceeds)"
+      else
+        echo "WATCHER: arm REFUSED wrapper-recovery-failed (provision_served.sh could not instantiate the wrapper — served pins/template missing; operator provisions per the START checklist)$( [ -n "${PROV_OUT:-}" ] && printf ' — %s' "$(printf '%s' "$PROV_OUT" | tail -1)")"
+        set -e; return 0
+      fi
     else
-      echo "WATCHER: arm REFUSED watcher-env-missing (dead pidfile stands — no served arm_watcher_wrapper.sh to re-arm through; operator arms per the START checklist)"
+      if [ ! -f "$SERVED/watcher.pid" ]; then
+        # NO pidfile AND no wrapper AND no recovery surface: the byte-identical legacy
+        # FYI verdict stands (no arm attempt was possible; nothing refused).
+        echo "WATCHER: dead or pid-mismatch (walive=$walive wmatch=$wmatch) — no served arm_watcher_wrapper.sh: watcher surface not provisioned (operator FYI, not a controller send)"
+      else
+        echo "WATCHER: arm REFUSED watcher-env-missing (dead pidfile stands — no served arm_watcher_wrapper.sh to re-arm through; operator arms per the START checklist)"
+      fi
+      set -e; return 0
     fi
-    set -e; return 0
   fi
   bash -n "$WRAP" 2>/dev/null || { echo "WATCHER: arm REFUSED wrapper-unparsable (bash -n failed on $WRAP)"; set -e; return 0; }
   # detached spawn: own session (setsid where available), stdio detached, lock fd closed.
