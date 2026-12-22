@@ -6196,5 +6196,261 @@ assert "canon_m3pinb_no_remove" "0" "$(grep -c 'cron remove' "$ROOT/canon-calls"
 assert "canon_m3pinb_no_note_marker" "0" "$([ -f "$S/.cron_legacy_migration_noted" ] && echo 1 || echo 0)" "no migration marker written for a pinned dir"
 
 echo
+echo "== fixround2: defect 1 — explicit restore-interval derivation =="
+# (fr2-d1a) ABSENT row WITHOUT history, defaulted tick arg (the live r2cb 21:57 repro):
+# the arm must proceed with the approved 30m DEFAULT token — never the old
+# "REFUSED: restore/replace interval '' unusable" exit-3 dead end.
+recon_reset
+INSTR=$(instr_for fr2absent)
+new_fixture "" ""
+seed_state_lifecycle executing
+LOG="$ROOT/fr2-d1a"; rm -f "$LOG"
+FK_NODE_LOG="$LOG" FK_READ_TEXT='↻ Loop set (every 30m): Run the ACD watch-shift' \
+  FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+  SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 recon_env "$CC" "$S" reconcile session "$INSTR" > "$ROOT/fr2-d1a.out" 2>&1; RC=$?
+assert "fr2_absent_default_arm_rc" 0 "$RC" "$(cat "$ROOT/fr2-d1a.out")"
+assert_contains "fr2_absent_default_arm_restored" "VERDICT: restored" "$(cat "$ROOT/fr2-d1a.out")"
+assert "fr2_absent_default_arm_sent" 0 "$(send_logged "$LOG")"
+assert_contains "fr2_absent_default_arm_30m" "/loop 30m Run the ACD watch-shift" "$(cat "$LOG")"
+I_D1A=$(sqlite3 "$FXSTATE" "SELECT json_extract(value,'\$.interval_seconds') FROM state_meta WHERE key='loop:local-abc';")
+assert "fr2_absent_default_durable_1800" "1800.0" "$I_D1A"
+
+# (fr2-d1b) CLEARED row WITH durable history -> arms with the DURABLE token (60s row -> 60s).
+recon_reset
+INSTR=$(instr_for fr2cleared)
+new_fixture "" ""
+seed_state_lifecycle executing
+sqlite3 "$FXSTATE" "INSERT INTO state_meta VALUES('loop:local-abc', json('{\"prompt\": \"\", \"status\": \"cleared\", \"mode\": \"interval\", \"interval_seconds\": 60.0}'));"
+LOG="$ROOT/fr2-d1b"; rm -f "$LOG"
+FK_NODE_LOG="$LOG" FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+  FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+  SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 recon_env "$CC" "$S" reconcile session "$INSTR" > "$ROOT/fr2-d1b.out" 2>&1; RC=$?
+assert "fr2_cleared_durable_arm_rc" 0 "$RC" "$(cat "$ROOT/fr2-d1b.out")"
+assert_contains "fr2_cleared_durable_arm_verdict" "VERDICT: restored" "$(cat "$ROOT/fr2-d1b.out")"
+assert_contains "fr2_cleared_durable_token" "/loop 60s Run the ACD watch-shift" "$(cat "$LOG")"
+
+# (fr2-d1c) EXPLICIT VALID interval -> used verbatim on an absent row (P1 wins over P3).
+recon_reset
+INSTR=$(instr_for fr2expl)
+new_fixture "" ""
+seed_state_lifecycle executing
+LOG="$ROOT/fr2-d1c"; rm -f "$LOG"
+FK_NODE_LOG="$LOG" FK_READ_TEXT='↻ Loop set (every 5m): Run the ACD watch-shift' \
+  FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+  SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 recon_env "$CC" "$S" reconcile session "$INSTR" 5m > "$ROOT/fr2-d1c.out" 2>&1; RC=$?
+assert "fr2_explicit_valid_verbatim_rc" 0 "$RC" "$(cat "$ROOT/fr2-d1c.out")"
+assert_contains "fr2_explicit_valid_verdict" "VERDICT: restored" "$(cat "$ROOT/fr2-d1c.out")"
+assert_contains "fr2_explicit_valid_token" "/loop 5m Run the ACD watch-shift" "$(cat "$LOG")"
+
+# (fr2-d1d) EXPLICIT INVALID interval -> refused fail-closed WITH the diagnostic, never
+# silently defaulted; no send; durable row untouched.
+recon_reset
+INSTR=$(instr_for fr2inval)
+new_fixture "" ""
+seed_state_lifecycle executing
+LOG="$ROOT/fr2-d1d"; rm -f "$LOG"
+recon_env FK_NODE_LOG="$LOG" "$CC" "$S" reconcile session "$INSTR" nonsense > "$ROOT/fr2-d1d.out" 2>&1; RC=$?
+assert "fr2_explicit_invalid_refuse_rc" 3 "$RC" "$(cat "$ROOT/fr2-d1d.out")"
+assert_contains "fr2_explicit_invalid_refuse_line" "REFUSED: unusable reconcile interval 'nonsense'" "$(cat "$ROOT/fr2-d1d.out")"
+assert "fr2_explicit_invalid_no_send" 1 "$(send_logged "$LOG")"
+I_D1D=$(sqlite3 "$FXSTATE" "SELECT count(*) FROM state_meta WHERE key='loop:local-abc';")
+assert "fr2_explicit_invalid_row_absent" "0" "$I_D1D"
+
+# (fr2-d1e) EXPLICIT below-minimum interval on an absent row -> same fail-closed refusal
+# (an explicit arg is never rescued by the durable/default legs once invalid).
+recon_reset
+INSTR=$(instr_for fr2submin)
+new_fixture "" ""
+seed_state_lifecycle executing
+LOG="$ROOT/fr2-d1e"; rm -f "$LOG"
+recon_env FK_NODE_LOG="$LOG" "$CC" "$S" reconcile session "$INSTR" 10s > "$ROOT/fr2-d1e.out" 2>&1; RC=$?
+assert "fr2_submin_refuse_rc" 3 "$RC" "$(cat "$ROOT/fr2-d1e.out")"
+assert_contains "fr2_submin_refuse_line" "below loops.min_interval_seconds" "$(cat "$ROOT/fr2-d1e.out")"
+assert "fr2_submin_no_send" 1 "$(send_logged "$LOG")"
+
+# (fr2-d1f) FOREIGN row -> untouched (existing F4 semantics preserved; the new derivation
+# must not reach across a foreign row).
+recon_reset
+INSTR=$(instr_for fr2foreign)
+new_fixture "" ""
+seed_state_lifecycle executing
+sqlite3 "$FXSTATE" "INSERT INTO state_meta VALUES('loop:local-abc', json('{\"prompt\": \"p\", \"status\": \"active\", \"mode\": \"interval\", \"interval_seconds\": 120.0, \"route\": {\"chat_id\": \"someone-elses-chat\"}}'));"
+LOG="$ROOT/fr2-d1f"; rm -f "$LOG"
+recon_env FK_NODE_LOG="$LOG" "$CC" "$S" reconcile session "$INSTR" > "$ROOT/fr2-d1f.out" 2>&1; RC=$?
+assert "fr2_foreign_row_rc" 0 "$RC" "$(cat "$ROOT/fr2-d1f.out")"
+assert_contains "fr2_foreign_row_line" "ROW: foreign" "$(cat "$ROOT/fr2-d1f.out")"
+I_D1F=$(sqlite3 "$FXSTATE" "SELECT json_extract(value,'\$.interval_seconds') FROM state_meta WHERE key='loop:local-abc';")
+assert "fr2_foreign_row_untouched" "120.0" "$I_D1F"
+assert "fr2_foreign_no_send" 1 "$(send_logged "$LOG")"
+
+# (fr2-d1g) CLEARED row WITH a valid durable interval (90s >= 30s min) and NO explicit arg:
+# the DURABLE token wins over the 30m default (P2 > P3 — an automated tick never rewrites
+# the operator's configured interval), and the arm proceeds.
+recon_reset
+INSTR=$(instr_for fr2submindur)
+new_fixture "" ""
+seed_state_lifecycle executing
+sqlite3 "$FXSTATE" "INSERT INTO state_meta VALUES('loop:local-abc', json('{\"prompt\": \"\", \"status\": \"cleared\", \"mode\": \"interval\", \"interval_seconds\": 90.0}'));"
+LOG="$ROOT/fr2-d1g"; rm -f "$LOG"
+FK_NODE_LOG="$LOG" FK_READ_TEXT='↻ Loop set (every 90s): Run the ACD watch-shift' \
+  FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+  SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 recon_env "$CC" "$S" reconcile session "$INSTR" > "$ROOT/fr2-d1g.out" 2>&1; RC=$?
+assert "fr2_durable_token_rc" 0 "$RC" "$(cat "$ROOT/fr2-d1g.out")"
+assert_contains "fr2_durable_token_verdict" "VERDICT: restored" "$(cat "$ROOT/fr2-d1g.out")"
+assert_contains "fr2_durable_token_90s" "/loop 90s Run the ACD watch-shift" "$(cat "$LOG")"
+
+echo
+echo "== fixround2: defect 2 — cron-present classification by enabled/state/deliver =="
+# Shared fake-hermes builder for the defect-2 matrix: JSON surface, one own row with
+# configurable enabled/status fields, optional extra rows (foreign-campaign token).
+fr2_cron_hermes() {  # fr2_cron_hermes <name> <own-json-fields> [foreign]
+  local name="$1" fields="$2" foreign="${3:-}"
+  local frow=""
+  [ "$foreign" = "foreign" ] && frow=', {"id": "aa11bb22cc33", "name": "aro-beta-return-1101", "schedule": "2099-01-01T11:01:00+01:00", "enabled": false, "status": "paused"}'
+  cat > "$BIN/$name" <<FH2
+#!/bin/bash
+REMOVED="$ROOT/fr2-$name-removed"
+case "\$*" in
+  *"cron list"*)
+    if [ -f "\$REMOVED" ]; then
+      printf '{"result": {"jobs": []}}\n'
+    else
+      printf '{"result": {"jobs": [{"id": "5f3a9c11d7e2", "name": "aro-test-chat-return-1101", "schedule": "2099-01-01T11:01:00+01:00", $fields}$frow]}}\n'
+    fi
+    exit 0;;
+  *"cron remove"*) : > "\$REMOVED"; printf '{"result": "removed"}\n'; exit 0;;
+  *"cron create"*) : > "$S/.cron_1101_armed" 2>/dev/null; printf '{"result": "created"}\n'; exit 0;;
+esac
+echo "FATAL: unexpected hermes call: \$*" >&2
+exit 2
+FH2
+  chmod +x "$BIN/$name"
+}
+fr2_cron_cell() {  # fr2_cron_cell <tag> <fields> [foreign] — fresh fixture + one reconcile
+  local tag="$1" fields="$2" foreign="${3:-}"
+  recon_reset
+  INSTR=$(instr_for "fr2cron-$tag")
+  new_fixture "" ""
+  seed_state_lifecycle executing
+  pin_install_test_mode
+  printf '{"campaign_id": "test-chat", "created_at": "2026-12-16T00:00:00Z"}' > "$S/ownership_stamp.json"
+  printf '{"campaign_id": "test-chat"}' > "$S/cron_identity.json"
+  fr2_cron_hermes "hermes-fr2-$tag" "$fields" "$foreign"
+  printf "CAMPAIGN_HERMES_BIN='%s'\n" "$BIN/hermes-fr2-$tag" >> "$S/campaign-chat.env"
+  rm -f "$S/.cron_1101_armed"
+  FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+    FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+    SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 recon_env "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/fr2-$tag.out" 2>&1; RC=$?
+}
+# (fr2-d2a) active + enabled -> present (unchanged verdict; NO re-arm marker, no create).
+fr2_cron_cell "d2a" '"enabled": true, "status": "active"'
+assert "fr2_d2a_rc" 0 "$RC" "$(cat "$ROOT/fr2-d2a.out")"
+assert_contains "fr2_d2a_present_line" "11:01 return one-shot present" "$(cat "$ROOT/fr2-d2a.out")"
+assert "fr2_d2a_no_marker" 0 "$([ -f "$S/.cron_1101_armed" ] && echo 1 || echo 0)" "an active-and-enabled one-shot must NOT re-arm"
+# (fr2-d2b) paused -> NEW dormant verdict + no duplicate create (test-mode marker absent).
+fr2_cron_cell "d2b" '"enabled": true, "status": "paused"'
+assert "fr2_d2b_rc" 0 "$RC" "$(cat "$ROOT/fr2-d2b.out")"
+assert_contains "fr2_d2b_dormant_line" "CRON: return one-shot present but PAUSED/DISABLED — chain dormant (manual pause wins; no duplicate re-arm)" "$(cat "$ROOT/fr2-d2b.out")"
+assert "fr2_d2b_no_marker" 0 "$([ -f "$S/.cron_1101_armed" ] && echo 1 || echo 0)" "a dormant one-shot must never trigger a duplicate create"
+assert_contains "fr2_d2b_degraded_pre_send" "CHAIN: DEGRADED — return one-shot dormant" "$(cat "$ROOT/fr2-d2b.out")"
+assert_contains "fr2_d2b_restored_after" "VERDICT: restored" "$(cat "$ROOT/fr2-d2b.out")"
+# (fr2-d2c) disabled (enabled=false, status active) -> dormant verdict + no duplicate create.
+fr2_cron_cell "d2c" '"enabled": false, "status": "active"'
+assert "fr2_d2c_rc" 0 "$RC" "$(cat "$ROOT/fr2-d2c.out")"
+assert_contains "fr2_d2c_dormant_line" "CRON: return one-shot present but PAUSED/DISABLED — chain dormant (manual pause wins; no duplicate re-arm)" "$(cat "$ROOT/fr2-d2c.out")"
+assert "fr2_d2c_no_marker" 0 "$([ -f "$S/.cron_1101_armed" ] && echo 1 || echo 0)" "a disabled one-shot must never trigger a duplicate create"
+# (fr2-d2d) completed -> the re-arm path (test-mode marker recorded; no dormant verdict).
+fr2_cron_cell "d2d" '"enabled": true, "status": "completed"'
+assert "fr2_d2d_rc" 0 "$RC" "$(cat "$ROOT/fr2-d2d.out")"
+assert_contains "fr2_d2d_completed_rearm" "11:01 return one-shot COMPLETED — treated as absent, re-arming (dir 19)" "$(cat "$ROOT/fr2-d2d.out")"
+assert "fr2_d2d_marker" 0 "$([ -f "$S/.cron_1101_armed" ] && echo 0 || echo 1)" "a completed one-shot must take the re-arm path (test-mode marker recorded)"
+# (fr2-d2e) ABSENT (empty listing) -> arm path (test-mode marker recorded; no DEGRADED).
+fr2_cron_cell "d2e" '"enabled": true, "status": "active"' none
+cat > "$BIN/hermes-fr2-d2e" <<FH3
+#!/bin/bash
+case "\$*" in
+  *"cron list"*)
+    printf '{"result": {"jobs": []}}\n'
+    exit 0;;
+esac
+echo "FATAL: unexpected hermes call: \$*" >&2
+exit 2
+FH3
+chmod +x "$BIN/hermes-fr2-d2e"
+rm -f "$S/.cron_1101_armed"
+FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+  FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+  SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 recon_env "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/fr2-d2e.out" 2>&1; RC=$?
+assert "fr2_d2e_rc" 0 "$RC" "$(cat "$ROOT/fr2-d2e.out")"
+assert_contains "fr2_d2e_not_present" "11:01 return one-shot NOT present" "$(cat "$ROOT/fr2-d2e.out")"
+assert "fr2_d2e_marker" 0 "$([ -f "$S/.cron_1101_armed" ] && echo 0 || echo 1)" "an absent one-shot must take the arm path"
+assert "fr2_d2e_no_degraded" 0 "$(grep -c 'CHAIN: DEGRADED' "$ROOT/fr2-d2e.out")" "a successful test-mode arm is a modeled mechanism — no DEGRADED"
+# (fr2-d2f) a FOREIGN campaign's job (aro-beta- prefix, same one-shot shape) -> not counted
+# (ownership check): no dormant misclassification from someone else's disabled/paused row.
+fr2_cron_cell "d2f" '"enabled": true, "status": "active"' foreign
+cat > "$BIN/hermes-fr2-d2f" <<FH4
+#!/bin/bash
+case "\$*" in
+  *"cron list"*)
+    printf '{"result": {"jobs": [{"id": "aa11bb22cc33", "name": "aro-beta-return-1101", "schedule": "2099-01-01T11:01:00+01:00", "enabled": false, "status": "paused"}]}}\n'
+    exit 0;;
+esac
+echo "FATAL: unexpected hermes call: \$*" >&2
+exit 2
+FH4
+chmod +x "$BIN/hermes-fr2-d2f"
+rm -f "$S/.cron_1101_armed"
+FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+  FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+  SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 recon_env "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/fr2-d2f.out" 2>&1; RC=$?
+assert "fr2_d2f_rc" 0 "$RC" "$(cat "$ROOT/fr2-d2f.out")"
+assert_contains "fr2_d2f_not_present" "11:01 return one-shot NOT present" "$(cat "$ROOT/fr2-d2f.out")"
+assert "fr2_d2f_no_dormant" 0 "$(grep -c 'PAUSED/DISABLED' "$ROOT/fr2-d2f.out")" "a foreign-campaign job is never classified as this campaign's"
+assert "fr2_d2f_marker" 0 "$([ -f "$S/.cron_1101_armed" ] && echo 0 || echo 1)" "ownership pass: absent classification arms normally"
+
+echo
+echo "== fixround2: combo leg — absent loop + dead watcher + disabled return cron + interrupted prior turn =="
+# (fr2-combo) END-TO-END fixture reproducing the observed combination: NO loop row, DEAD
+# watcher pidfile, own return one-shot listed DISABLED, and an INTERRUPTED prior restore
+# turn (the send faults mid-flight: FK_EXIT1_NOTOKEN=1 -> send failed, no confirmation).
+# Contract: the dormant verdict, the chain-DEGRADED line with the dormant reason, a
+# truthful dead-watcher WATCHER leg, and NO healthy-autonomy claim ("reconciled"-as-healthy
+# phrasing without the degraded markers).
+recon_reset
+INSTR=$(instr_for fr2combo)
+new_fixture "" ""
+seed_state_lifecycle executing
+pin_install_test_mode
+printf '{"campaign_id": "test-chat", "created_at": "2026-12-16T00:00:00Z"}' > "$S/ownership_stamp.json"
+printf '{"campaign_id": "test-chat"}' > "$S/cron_identity.json"
+fr2_cron_hermes "hermes-fr2-combo" '"enabled": false, "status": "active"'
+printf "CAMPAIGN_HERMES_BIN='%s'\n" "$BIN/hermes-fr2-combo" >> "$S/campaign-chat.env"
+printf '999999\n' > "$S/watcher.pid"   # dead pid: no live watcher mechanism
+printf '1700000000\n' > "$S/watcher.started"   # stamp present (dead-pid read must stay well-formed under set -e)
+rm -f "$S/.cron_1101_armed"
+LOG="$ROOT/fr2-combo"; rm -f "$LOG"
+# attempt 1: interrupted prior turn — the send faults (exit 1, no VERDICT token;
+# A8_ROOT is the fake-node counter root — without it the knob never fires).
+A8_ROOT="$ROOT" FK_EXIT1_NOTOKEN=1 FK_NODE_LOG="$LOG" recon_env "$CC" "$S" reconcile session "$INSTR" > "$ROOT/fr2-combo-a.out" 2>&1; RC_A=$?
+assert "fr2_combo_sendfail_rc" 1 "$RC_A" "$(cat "$ROOT/fr2-combo-a.out")"
+assert_contains "fr2_combo_sendfail_line" "send failed (exit 1)" "$(cat "$ROOT/fr2-combo-a.out")"
+# attempt 2: the interrupted prior turn released the budget — the reconcile re-runs the
+# absent-row arm; the disabled one-shot verdicts dormant, the watcher leg reports dead.
+recon_reset
+INSTR=$(instr_for fr2combo)   # same instruction: a fresh reconcile after the interrupted turn
+LOG="$ROOT/fr2-combo"; rm -f "$LOG"
+FK_NODE_LOG="$LOG" FK_READ_TEXT='↻ Loop set (every 30m): Run the ACD watch-shift' \
+  FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+  SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 recon_env "$CC" "$S" reconcile session "$INSTR" > "$ROOT/fr2-combo.out" 2>&1; RC=$?
+assert "fr2_combo_rc" 0 "$RC" "$(cat "$ROOT/fr2-combo.out")"
+assert_contains "fr2_combo_row_armed" "ROW: absent — arm once" "$(cat "$ROOT/fr2-combo.out")"
+assert_contains "fr2_combo_dormant" "CRON: return one-shot present but PAUSED/DISABLED — chain dormant (manual pause wins; no duplicate re-arm)" "$(cat "$ROOT/fr2-combo.out")"
+assert_contains "fr2_combo_degraded" "CHAIN: DEGRADED — return one-shot dormant (paused/disabled; manual pause wins, no duplicate created), no active loop, no live watcher — autonomy degraded, operator return NOT scheduled" "$(cat "$ROOT/fr2-combo.out")"
+assert_contains "fr2_combo_watcher_truthful" "WATCHER: arm REFUSED watcher-env-missing (dead pidfile stands — no served arm_watcher_wrapper.sh to re-arm through; operator arms per the START checklist)" "$(cat "$ROOT/fr2-combo.out")"
+assert "fr2_combo_no_reconciled_claim" 0 "$(grep -c 'no-op: own loop active and correct' "$ROOT/fr2-combo.out")" "no healthy-autonomy no-op claim may appear in the combo output"
+assert "fr2_combo_no_duplicate_create" 0 "$(grep -c 'cron create' "$ROOT/fr2-combo.out")" "the dormant one-shot must never trigger a duplicate create (no create activity in the verdict output)"
+assert "fr2_combo_send_landed" 0 "$(send_logged "$LOG")" "the absent-row arm proceeds through the derived 30m default"
+
+echo
 echo "SUMMARY: PASS=$PASS FAIL=$FAIL SKIP=$SKIP"
 [ "$FAIL" -eq 0 ]

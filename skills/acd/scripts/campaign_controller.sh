@@ -847,7 +847,7 @@ parse_fault_class() {  # parse_fault_class -> 1 (format drift) or 2 (surface fai
   parse_rc_class
   case "$PARSE_RC" in 2) echo 2;; *) echo 1;; esac
 }
-own_cron_jobs() {  # own_cron_jobs -> lines "<id> <name> <schedule>" for OWN jobs only (A8 H1, ocr r5: the $3 schedule token feeds cron_arm_confirm/reconcile_cron_state fired-one-shot classification; names never contain spaces). r3 H-1/M-3: the fault CLASS is announced on STDERR from the persisted fetch record ("PARSE-FAULT"/"PARSE-SURFACE-FAULT") so callers distinguish an EMPTY survey (legitimately no own jobs) from a FAULTED one AND name the class correctly — stdout stays the data channel.
+own_cron_jobs() {  # own_cron_jobs -> lines "<id> <name> <enabled> <status> <deliver> <schedule...>" for OWN jobs only (A8 H1, ocr r5: the schedule token feeds cron_arm_confirm/reconcile_cron_state fired-one-shot classification; names never contain spaces). FIX-ROUND-2 DEFECT 2: three sanitized state fields — enabled (0|1, "1" when absent/unset = pre-fix shape), status (active|paused|completed|other — sanitized single-word, never verbatim listing text), deliver ("" when unset) — inserted BEFORE the schedule token, so $3/$4/$5 are state and the SCHEDULE REMAINS THE LAST FIELDS (positional readers keep working). r3 H-1/M-3: the fault CLASS is announced on STDERR from the persisted fetch record ("PARSE-FAULT"/"PARSE-SURFACE-FAULT") so callers distinguish an EMPTY survey (legitimately no own jobs) from a FAULTED one AND name the class correctly — stdout stays the data channel.
   local rows rc=0
   rows=$(cron_list_normalized | python3 -c '
 import sys, json
@@ -857,7 +857,17 @@ jobs = d.get("result", {}).get("jobs") if isinstance(d.get("result"), dict) else
 if jobs is None: raise SystemExit(1)
 for j in jobs:
     name = j.get("name") or ""
-    if name.startswith(sys.argv[1]): print("%s %s %s" % (j.get("id", ""), name, j.get("schedule", "")))
+    if not name.startswith(sys.argv[1]): continue
+    en = j.get("enabled")
+    en = "1" if en is None else ("1" if en else "0")
+    st = str(j.get("status") or "active")
+    if not st or any(c.isspace() for c in st) or any(c in st for c in "|&;`$<>\\"): st = "other"
+    dl = j.get("deliver")
+    dl = "" if dl is None else str(dl)
+    if any(c.isspace() for c in dl) or any(c in dl for c in "|&;`$<>\\"): dl = ""
+    dl = dl or "-"   # placeholder keeps EVERY row 6-field: the classifier strips $1..$5 positionally (no NF guessing)
+    sched = str(j.get("schedule") or "")
+    print("%s %s %s %s %s %s" % (j.get("id", ""), name, en, st, dl, sched))
 ' "$CRON_NAME_PREFIX") || rc=$?   # r3: || capture — the class announcement below must run even under set -e callers
   if [ -n "$rows" ]; then printf '%s\n' "$rows"; fi
   if [ "$rc" -ne 0 ]; then
@@ -869,22 +879,38 @@ for j in jobs:
   fi
   return 0
 }
-cron_arm_confirm() {  # cron_arm_confirm <expected-name> -> 0 iff a cron list parse finds it
+cron_arm_confirm() {  # cron_arm_confirm <expected-name> -> 0 iff a cron list parse finds it ACTIVE-AND-ENABLED
   # ocr r3 low: EXACT name-field match — a substring match would let a sibling job whose name
   # embeds the token (…-return-1101-2 / …-return-1101-late) satisfy presence/confirmation.
   # r4 M8 (dir 19): a FIRED one-shot (its schedule is already in the past, hermes retains
   # completed one-shots) counts as ABSENT — exact-name presence alone never re-arms the daily
   # operator return. The date check is best-effort: an unparsable schedule keeps the job
   # "present" (fail-safe; leg stays fail-soft).
-  local want="$1" found
+  # FIX-ROUND-2 DEFECT 2: the matched row is classified by (a) ownership (own_cron_jobs
+  # prefix filter), (b) enabled state ($3, 0=disabled), (c) job status ($4 paused/completed),
+  # (d) deliver target applicability ($5 deliver == "dead-target" = inapplicable), (e)
+  # schedule parse (cron_when_class — recurring/expr = present; past = fired/absent;
+  # unparseable = present fail-safe). ACTIVE-AND-ENABLED -> rc 0 "present". A matched row
+  # that is DISABLED or PAUSED (a paused job never fires — the old name-match called that
+  # "present", which was illusory protection) -> rc 7 DORMANT and CRON_MATCH_CLASS=dormant.
+  # Completed/past -> rc 3 fired (the M8 re-arm path). Never a bare-name presence again.
+  local want="$1" found f_en f_st f_dl
   found=$(own_cron_jobs | awk -v w="$want" '$2 == w { print; exit }')
   [ -n "$found" ] || return 1
-  # A9 M (ocr r6): strip only id+name — a whole-ISO schedule renders space-separated and the
-  # old `awk '{print $3}'` truncated it to the bare date (midnight), misclassifying a
-  # still-future one-shot as fired. f123 F2: the classification itself moved to the SHARED
-  # cron_when_class (one parser for every host display form; recurring/expr schedules are
-  # PRESENT by definition; unparseable stays fail-safe PRESENT + one loud diagnostic line).
-  CLS=$(cron_when_class "$(printf '%s\n' "$found" | awk '{ $1=""; $2=""; sub(/^ */, ""); print }')")
+  f_en=$(printf '%s\n' "$found" | awk '{print $3}')
+  f_st=$(printf '%s\n' "$found" | awk '{print $4}')
+  f_dl=$(printf '%s\n' "$found" | awk '{print $5}')
+  if [ "$f_en" = "0" ] || [ "$f_st" = "paused" ] || [ "$f_dl" = "dead-target" ]; then
+    CRON_MATCH_CLASS="dormant"
+    return 7
+  fi
+  # A9 M (ocr r6): strip id+name+enabled+status+deliver — the schedule is the LAST fields, so
+  # a whole-ISO schedule renders space-separated and the old `awk '{print $3}'` truncated it
+  # to the bare date (midnight), misclassifying a still-future one-shot as fired.
+  # f123 F2: the classification is the SHARED cron_when_class (one parser for every host
+  # display form; recurring/expr schedules are PRESENT by definition; unparseable stays
+  # fail-safe PRESENT + one loud diagnostic line).
+  CLS=$(cron_when_class "$(printf '%s\n' "$found" | awk '{ $1=""; $2=""; $3=""; $4=""; $5=""; sub(/^ */, ""); print }')")
   case "$CLS" in past) return 3;; *) return 0;; esac
 }
 # M3 (ocr r1): portable SHA-256 — shasum is macOS/Perl-only; Linux ships sha256sum. Pick by
@@ -1392,6 +1418,37 @@ loop_decision() {  # loop_decision <raw-status> -> one-line decision; ACTION:<te
 rc_clear_after_fetch() {  # r2 leak-fix: post-fetch record removal — run after ANY listing fetch whose result window has closed and no parse_rc_clear/sweep follows (MEDIUM r2: post-sweep fetches republished chf-list-rc.$$ with nothing downstream to remove it — arm/confirm :1135, fired-removal confirm :1075, the FAULT-verdict probe :1092 — a fresh class record LEAKED on every such reconcile; harness 4caaf67 chf_rca_record_published expected 0 got 1). Pure telemetry: rm the $$-keyed record, reset PARSE_RC to the ok default. Advisory like the whole record path (rm -f ... || true): never aborts the fail-soft cron leg. Callers here are single-shell (no subshell), so the rm lands in the real file.
   parse_rc_clear
 }
+# FIX-ROUND-2 DEFECT 2: the final reconcile verdict must never claim healthy autonomy
+# when NO confirmed active return mechanism exists. CRON_RETURN_STATE is decided by the
+# cron-leg classification pass:
+#   absent  — nothing listed, or fired/completed rows removed/re-armed;
+#   dormant — a one-shot IS listed but disabled/paused/undeliverable (it never fires);
+#   present — active-and-enabled (a confirmed mechanism: never DEGRADED from the cron leg).
+# cron_chain_state_line prints the DEGRADED verdict (with the reason) when the state is
+# absent/dormant AND no live watcher (current pidfile probe — the WATCHER leg above may
+# have just re-armed one, and that fresh mechanism is real) AND no active loop row. It is
+# wired at EVERY leg exit that can leave no mechanism: the dormant verdict, the failed
+# fired/completed removals, and the failed/unconfirmed live arm. A test-mode marker or a
+# confirmed live create IS a modeled mechanism — no DEGRADED there. The dormant leg always
+# runs BEFORE any restore send: on the combo fixture (dormant cron + dead watcher + arm
+# class) the DEGRADED reason precedes the send and stays visible in the final verdict
+# window. Nested `local` never re-executes a function body, so this helper lives at TOP
+# level (the in-function definition was dead code — command not found at every call site).
+cron_chain_state_line() {
+  local W_PID_NOW="" W_LIVE=0
+  if [ -f "$SERVED/watcher.pid" ]; then W_PID_NOW=$(cat "$SERVED/watcher.pid" 2>/dev/null); fi
+  case "$W_PID_NOW" in ""|*[!0-9]*) W_PID_NOW="";; esac
+  if [ -n "$W_PID_NOW" ] && kill -0 "$W_PID_NOW" 2>/dev/null; then W_LIVE=1; fi
+  [ "$CRON_RETURN_STATE" != "present" ] || return 0
+  [ "$W_LIVE" != "1" ] || return 0
+  [ "$(row_state loop)" != "active" ] || return 0
+  if [ "$CRON_RETURN_STATE" = "dormant" ]; then
+    echo "CHAIN: DEGRADED — return one-shot dormant (paused/disabled; manual pause wins, no duplicate created), no active loop, no live watcher — autonomy degraded, operator return NOT scheduled"
+  else
+    echo "CHAIN: DEGRADED — no enabled return one-shot, no active loop, no live watcher — autonomy degraded, operator return NOT scheduled"
+  fi
+  return 0
+}
 reconcile_cron_state() {  # verify/arm the 11:01 return one-shot (dir 19: armed in advance, idempotent)
   # FAIL-SOFT BY CONTRACT: the cron leg never aborts the reconcile (a cron-leg fault is an
   # operator-warning verdict, not a row-restore refusal). set +e for the whole leg; every
@@ -1402,6 +1459,12 @@ reconcile_cron_state() {  # verify/arm the 11:01 return one-shot (dir 19: armed 
   NOW_EPOCH=""
   if [ -n "${ARO_NOW_EPOCH:-}" ] && [[ "$ARO_NOW_EPOCH" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then NOW_EPOCH="$ARO_NOW_EPOCH"; fi
   [ -n "$NOW_EPOCH" ] || NOW_EPOCH=$(python3 -c 'import time;print(time.time())' 2>/dev/null) || NOW_EPOCH=""
+  # FIX-ROUND-2 DEFECT 2: machine-readable state of the return one-shot for THIS pass —
+  # absent (nothing listed / fired / completed) | dormant (listed but disabled/paused/
+  # undeliverable) | present (active-and-enabled on an applicable schedule). Consumed by
+  # the reconcile-level DEGRADED verdict: an absent/dormant return mechanism with no live
+  # loop and no live watcher is NEVER reported as healthy autonomy.
+  CRON_RETURN_STATE="absent"
   local want11="$CRON_NAME_PREFIX""return-1101" found when JOB_ID
   set +e
   hermes_cron_surface   # cron-host-fix: feature-detect ONCE per invocation HERE (main shell — listing helpers run in $( ) subshells and cannot carry the cache); a usage-error rc 2 arms the HOST-table fallback for every later poll of this run
@@ -1421,11 +1484,12 @@ reconcile_cron_state() {  # verify/arm the 11:01 return one-shot (dir 19: armed 
   # dir as a MIGRATION note (marker file, fail-soft).
   LEGACY_TOKEN=""
   if [ -z "${CAMPAIGN_ID:-}" ]; then
-    # canon-fix r3 H-1: the emission carries the FULL three-field row "<id> <name> <schedule>"
-    # (same layout own_cron_jobs produces) — the FIRED/EXPIRED classifier below strips only
-    # id+name, so a two-field legacy row fed it an EMPTY schedule, fromisoformat('') raised,
-    # IS_PAST fell back to 'future' and a FIRED legacy one-shot stayed 'present' forever
-    # (dead-wake regression). The note loop/marker builder keep consuming id+name only.
+    # canon-fix r3 H-1: the emission carries the FULL row "<id> <name> <enabled> <status>
+    # <deliver> <schedule>" (same layout own_cron_jobs produces) — the FIRED/EXPIRED
+    # classifier below strips id+name+enabled+status+deliver, so a state-field-less legacy
+    # row fed it an EMPTY schedule, fromisoformat('') raised, IS_PAST fell back to 'future'
+    # and a FIRED legacy one-shot stayed 'present' forever (dead-wake regression). The note
+    # loop/marker builder keep consuming id+name only.
     LEGACY_TOKEN=$(cron_list_normalized 2>/dev/null | python3 -c '
 import sys, json, re
 try: d = json.load(sys.stdin)
@@ -1436,7 +1500,16 @@ out = []
 for j in jobs:
     m = re.match(r"^aro-(aro)-return-1101$", j.get("name") or "")
     if m and m.group(1):
-        out.append("%s %s %s" % (j.get("id", ""), j.get("name", ""), j.get("schedule", "")))
+        en = j.get("enabled")
+        en = "1" if en is None else ("1" if en else "0")
+        st = str(j.get("status") or "active")
+        if not st or any(c.isspace() for c in st) or any(c in st for c in "|&;`$<>\\"): st = "other"
+        dl = j.get("deliver")
+        dl = "" if dl is None else str(dl)
+        if any(c.isspace() for c in dl) or any(c in dl for c in "|&;`$<>\\"): dl = ""
+        dl = dl or "-"   # same 6-field shape own_cron_jobs emits (sanitize logic kept in lockstep)
+        sched = str(j.get("schedule") or "")
+        out.append("%s %s %s %s %s %s" % (j.get("id", ""), j.get("name", ""), en, st, dl, sched))
 print("\n".join(out))' 2>/dev/null)
     if [ -n "$LEGACY_TOKEN" ]; then
       local lg_id lg_name
@@ -1451,11 +1524,12 @@ print("\n".join(out))' 2>/dev/null)
           [ -n "$lg_id" ] || continue
           echo "CRON: MIGRATION: legacy-prefix one-shot recognised as this campaign's own (old ambient regime): $lg_name (id $lg_id)"
         done
-        # r3 H-1: rows are three-field now — drop id AND name before quoting (the note loop
-        # above keeps consuming id+name only; the marker's `recognised` list stays name-only).
+        # r3 H-1 + FIX-ROUND-2: rows are six-field now — drop id+name AND the three state
+        # fields before quoting (the note loop above keeps consuming id+name only; the
+        # marker's `recognised` list stays name-only).
         printf '{"legacy_prefix": "aro-aro-", "canonical_id": "%s", "recognised": [%s], "noted_at": "%s"}\n' \
           "$CANON_ID" \
-          "$(printf '%s\n' "$LEGACY_TOKEN" | sed 's/^[^ ]* [^ ]* */"/;s/$/"/' | paste -sd, -)" \
+          "$(printf '%s\n' "$LEGACY_TOKEN" | sed 's/^[^ ]* [^ ]* [^ ]* [^ ]* [^ ]* */"/;s/$/"/' | paste -sd, -)" \
           "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$SERVED/.cron_legacy_migration_noted" 2>/dev/null || true
       fi
       lg_id=$(printf '%s\n' "$LEGACY_TOKEN" | head -1 | awk '{print $1}')
@@ -1470,24 +1544,80 @@ print("\n".join(out))' 2>/dev/null)
   # re-arm the next applicable workday (removal verified; a removal fault falls through to the
   # arm attempt — cron create on the same name fails loudly there).
   if [ -n "$found" ]; then
+    # FIX-ROUND-2 DEFECT 2: a NAME match alone is NOT "present" — the matched job is
+    # classified by (a) ownership (the own_cron_jobs prefix filter above), (b) enabled
+    # state ($3: 0 = disabled), (c) job state ($4: scheduled active|paused / completed),
+    # (d) delivery-target applicability ($5: "dead-target" = inapplicable), (e) the
+    # applicable schedule parse (cron_when_class below). enabled=0 or paused => the job
+    # NEVER fires: CRON_RETURN_STATE=dormant and the verdict says so explicitly — a manual
+    # pause is NEVER bypassed by creating a duplicate job (no re-arm on this class).
+    # Legacy 3-field migration rows carry their schedule token in $3, which can never
+    # equal 0/paused/dead-target, so they fall through to the fired classifier unchanged.
+    local f_en f_st f_dl
+    f_en=$(printf '%s\n' "$found" | awk '{print $3}')
+    f_st=$(printf '%s\n' "$found" | awk '{print $4}')
+    f_dl=$(printf '%s\n' "$found" | awk '{print $5}')
+    if [ "$f_en" = "0" ] || [ "$f_st" = "paused" ] || [ "$f_dl" = "dead-target" ]; then
+      CRON_RETURN_STATE="dormant"
+    elif [ "$f_st" = "completed" ]; then
+      CRON_RETURN_STATE="completed"
+    fi
     # A9 M (ocr r6): full schedule token (strip only id+name) — a space-separated ISO schedule
     # truncated to its bare date classified midnight <= now = "past" and DELETED a still-valid
     # armed operator return; destructive, so the fired check must see the whole token.
     # f123 F2: the classification is the SHARED cron_when_class (display/naive/ISO forms all
     # parse; "once at 2026-12-21 11:01" no longer space-squeezes into a ValueError; unparseable
     # stays fail-safe "future" with the loud diagnostic line).
-    IS_PAST=$(cron_when_class "$(printf '%s\n' "$found" | awk '{ $1=""; $2=""; sub(/^ */, ""); print }')") || IS_PAST="future"
-    if [ "$IS_PAST" = "past" ]; then
+    IS_PAST=$(cron_when_class "$(printf '%s\n' "$found" | awk '{ $1=""; $2=""; $3=""; $4=""; $5=""; sub(/^ */, ""); print }')") || IS_PAST="future"
+    if [ "$CRON_RETURN_STATE" = "dormant" ]; then
+      # FIX-ROUND-2 DEFECT 2: the matched one-shot is DISABLED/PAUSED/undeliverable — it
+      # never fires, so the name-match "present" was illusory protection and the chain is
+      # silently dormant. The verdict says so EXPLICITLY; a manual pause is NEVER bypassed
+      # by creating a duplicate job (no removal + re-arm on this class — manual pause wins
+      # over the fired classification too: a paused job with a past schedule stays
+      # untouched, never resurrected).
+      rc_clear_after_fetch   # the survey fetch published a record — this exit never reaches the sweep window
+      echo "CRON: return one-shot present but PAUSED/DISABLED — chain dormant (manual pause wins; no duplicate re-arm)"
+      cron_chain_state_line
+      set -e; return 0
+    elif [ "$IS_PAST" = "past" ]; then
+      CRON_RETURN_STATE="absent"   # fired/expired = ABSENT by contract (M8); the re-arm below is honest
       JOB_ID=$(printf '%s\n' "$found" | awk '{print $1}')
       "$HERMES_BIN" cron remove "$JOB_ID" >/dev/null 2>&1 || true
       if cron_arm_confirm "$want11"; then
         rc_clear_after_fetch   # r2 leak-fix: this confirm is a post-sweep-window fetch — the sweep below never runs on this exit path
         echo "CRON: stale (fired) 11:01 one-shot removal FAILED — arm SKIPPED (operator warning, dir 19)"
+        cron_chain_state_line
         set -e; return 0
       fi
       echo "CRON: fired/expired 11:01 one-shot removed — re-arming (dir 19: a fired one-shot counts as ABSENT)"
       found=""
+    elif [ "$CRON_RETURN_STATE" = "completed" ]; then
+      # FIX-ROUND-2 DEFECT 2: a COMPLETED own one-shot (host status "completed", schedule
+      # unparseable/unclassifiable as past) is NOT present protection — it already fired.
+      # The M8 fired-removal only consumes it when the schedule parses to the past; an
+      # unparseable completed row falls through HERE to the honest ABSENT arm path instead
+      # of masquerading as "present" (never a false healthy claim). The stale job is
+      # removed with the SAME verified-removal contract as the fired class (a removal
+      # fault falls through to the arm attempt — cron create on the same name fails
+      # loudly there).
+      CRON_RETURN_STATE="absent"
+      JOB_ID=$(printf '%s\n' "$found" | awk '{print $1}')
+      "$HERMES_BIN" cron remove "$JOB_ID" >/dev/null 2>&1 || true
+      if cron_arm_confirm "$want11"; then
+        rc_clear_after_fetch   # post-removal confirm fetch — no sweep runs on this exit path
+        echo "CRON: stale (completed) 11:01 one-shot removal FAILED — arm SKIPPED (operator warning, dir 19)"
+        cron_chain_state_line
+        set -e; return 0
+      fi
+      echo "CRON: 11:01 return one-shot COMPLETED — treated as absent, re-arming (dir 19)"
     else
+      # ACTIVE-AND-ENABLED on an applicable schedule: present (unchanged verdict — the
+      # frozen fc1 needle "11:01 return one-shot present" stays intact).
+      # Legacy one-shot rows (M-3) feed this classifier as six-field rows now: a legacy
+      # row's synthetic state tokens can never equal 0|paused|completed|dead-target, so a
+      # legacy row classifies active-and-enabled and exits here unchanged.
+      CRON_RETURN_STATE="present"
       rc_clear_after_fetch   # r2 leak-fix: the survey fetch published a record — PRESENT exits before the verdict-window clear and sweep ever run
       echo "CRON: 11:01 return one-shot present ($found)"; set -e; return 0
     fi
@@ -1556,6 +1686,10 @@ print("\n".join(out))' 2>/dev/null)
     # test-mode stand-in for the live `cron create --name "$want11"` below, which the tests
     # assert on via the served file) — the old bare truncate (`: >`) left the marker empty.
     printf '%s' "$want11" > "$SERVED/.cron_1101_armed" 2>/dev/null
+    # FIX-ROUND-2 DEFECT 2: only the ABSENT state reaches this path (dormant/present exit
+    # inside the classification block above). The test-mode marker IS the modeled mechanism
+    # for this reconcile pass — frozen fc2/fc1 armstate legs assert on it — so no DEGRADED
+    # line here. The LIVE arm path below still emits DEGRADED when its real arm fails.
     rc_clear_after_fetch   # r2 leak-fix: test-mode path — the verdict probe's fetch record must not survive the leg (4caaf67: chf_rca_record_published got 1 exactly here)
     set -e; return 0
   fi
@@ -1583,6 +1717,7 @@ print("\n".join(out))' 2>/dev/null)
     echo "CRON: 11:01 return one-shot ARMED + installation confirmed for $when"
   else
     echo "CRON: arm FAILED/UNCONFIRMED — advance operator warning (dir 19)"
+    cron_chain_state_line   # FIX-ROUND-2 DEFECT 2: the arm failed — no confirmed mechanism exists; say DEGRADED when nothing else carries the chain
   fi
   rc_clear_after_fetch   # r2 leak-fix (the brief's arm-path site): the arm/confirm listing is the LAST fetch of the reconcile and POST-sweep — the sweep above EXEMPTS $CHF_RC_BASE (never touches this run's own $$ key), so without this clear the confirm's record leaked on EVERY arm-path reconcile
   set -e
@@ -1623,6 +1758,40 @@ PY
   done
   chmod 600 "$rec" 2>/dev/null || true
   echo "HASH-PIN ok: $rec refreshed (controller$( [ -f "$(dirname "$0")/install_scheduler.sh" ] && echo ' + scheduler' )$( [ -f "$(dirname "$0")/receipt_waiter.sh" ] && echo ' + receipt_waiter' ))"
+}
+# FIX-ROUND-2 DEFECT 1 — EXPLICIT restore/replace interval derivation (fixround2 brief).
+# Old derivation left INTERVAL="" whenever the row was ABSENT (read_own_row returned 1, so
+# ROW_INTERVAL_SECS was never captured) and the caller passed no interval arg (the automated
+# tick form) — the arm refused exit 3 and never sent. The derivation is now an EXPLICIT
+# priority, identical for EVERY restore/replace class (set|resume action alike):
+#   1. a VALID explicit caller interval  (parse succeeds AND >= MIN_INTERVAL_SECS)  -> verbatim;
+#   2. else a VALID durable interval from the surface's OWN row (read_own_row captured
+#      ROW_INTERVAL_SECS; never a foreign row's value) -> "<n>s" token;
+#   3. else the approved campaign default 30m.
+# An INVALID explicit caller value (parse failure or < minimum) is returned AS-IS: the caller
+# runs it through the UNCHANGED fail-closed guard ("REFUSED: restore/replace interval '' unusable
+# or below loops.min_interval_seconds …") — never silently replaced by the default. The
+# derivation only chooses the interval token; every other guard (deferred START, idle-gates,
+# manual pause, ESTOP, the min_interval bound itself) is untouched.
+restore_interval_derive() {  # restore_interval_derive <caller-arg> <durable-secs|"" -> echo the interval token
+  local arg="$1" durable="$2" s
+  if [ -n "$arg" ]; then
+    s=$(parse_interval_secs "$arg") || s="BAD"
+    if [ "$s" != "BAD" ] && [ "$s" -ge "$MIN_INTERVAL_SECS" ]; then
+      printf '%s\n' "$arg"   # P1: valid explicit caller interval, verbatim
+      return 0
+    fi
+    printf '%s\n' "$arg"     # INVALID explicit arg: kept for the fail-closed guard, never defaulted away
+    return 0
+  fi
+  if [ -n "$durable" ]; then
+    case "$durable" in *[!0-9.]*) ;; *)   # P2: valid durable interval from THIS surface's own row
+      [ "$(printf '%s' "$durable" | sed 's/\..*//')" -ge "$MIN_INTERVAL_SECS" ] 2>/dev/null && {
+        printf '%ss\n' "${durable%.*}"
+        return 0
+      };; esac
+  fi
+  printf '30m\n'             # P3: approved campaign default
 }
 case "$CMD" in
   set)
@@ -1680,29 +1849,27 @@ case "$CMD" in
     # cmd_reconcile returns 0 with ARO_RESTORE_ACTION set when a restore send is due; a
     # restore rides THIS invocation's bounded send+confirm path below — the same machinery,
     # the same poll budget, one action per reconcile (exactly-once per seam).
-    # M2 (ocr r1): restore classes re-arm with the DURABLE interval (ROW_INTERVAL_SECS captured
-    # by read_own_row), never the caller default — an automated reconcile tick must not rewrite
-    # the operator's configured interval. A restore interval token is derived from the captured
-    # seconds; the caller-supplied interval is used ONLY for the active+wrong replace class,
-    # which legitimately replaces configuration.
+    # M2 (ocr r1) intent PRESERVED: an automated tick with a defaulted arg never rewrites the
+    # operator's configured interval (P2 keeps the durable token); the caller interval wins
+    # ONLY when explicitly given (P1). FIX-ROUND-2 extends the table with the P3 default so
+    # absent-row restore classes arm instead of refusing.
     INSTR="$RINSTR"
-    INTERVAL="$RINTERVAL"; SECS=""
-    if [ -n "${ROW_INTERVAL_SECS:-}" ]; then
-      case "$ARO_RESTORE_ACTION" in
-        # M2 (ocr r4): the caller interval rides a replace ONLY when explicitly given
-        # (INSTR_SECS_REQ set = a required interval was argued). A prompt-only replace on a
-        # defaulted arg keeps the DURABLE interval token — the old code silently rewrote the
-        # operator's interval to the 30m caller default.
-        set) if [ "${RESTORE_REPLACE_CONFIG:-0}" = "1" ] && [ -n "${INSTR_SECS_REQ:-}" ]; then INTERVAL="$RINTERVAL"
-             else INTERVAL="$(printf '%ss' "${ROW_INTERVAL_SECS%.*}")"; fi;;
-      esac
-    else
-      # no durable interval captured (malformed/absent read): a replace carries the caller
-      # arg only when explicitly provided; never the silent 30m default. (A9, ocr r6: the
-      # token comes from RINTERVAL — SECS was emptied above, so the old "$(printf '%ss' "$SECS")"
-      # built 's', a guaranteed parse failure, once the defaulted-arg distinction went live.)
-      [ "${RESTORE_REPLACE_CONFIG:-0}" = "1" ] && [ -z "${INSTR_SECS_REQ:-}" ] && INTERVAL="$RINTERVAL"
-    fi
+    # FIX-ROUND-2 DEFECT 1: the derivation is the EXPLICIT priority table (see
+    # restore_interval_derive): valid explicit caller arg -> verbatim; else a valid durable
+    # interval from THIS surface's own row; else the approved 30m default. An INVALID
+    # explicit value is carried through UNCHANGED so the min_interval guard below still
+    # refuses fail-closed with the loud diagnostic (never silently defaulted). The old block
+    # left INTERVAL="" on absent-row restore classes with a defaulted tick arg — the arm
+    # refused and never sent (live r2cb repro 21:57).
+    INTERVAL="$(restore_interval_derive "$RINTERVAL" "${ROW_INTERVAL_SECS:-}")"
+    # FIX-ROUND-2 DEFECT 1 (confirm-poll contract): SECS rides the DERIVED token — the
+    # post-dispatch reconcile confirm compares the durable row against check_loop_row
+    # "$WIRE_PROMPT" "$SECS"; with the derivation now able to pick the durable-token or
+    # default legs on a defaulted arg, SECS must track INTERVAL or every such restore
+    # fails its own confirmation (no-confirmation) even though the gateway installed it.
+    # By this point INTERVAL is guard-valid (invalid explicit args refused above), so
+    # SECS is numeric here whenever the action needs it.
+    SECS=$(parse_interval_secs "$INTERVAL") || SECS="BAD"
     # M2 (ocr r3): a /loop <interval> restore send is due — enforce the SAME
     # MIN_INTERVAL_SECS bound plain `set` enforces (the gateway silently RAISES sub-minimum
     # intervals, loops.py:455, so a below-minimum re-arm could never confirm: silent durable
