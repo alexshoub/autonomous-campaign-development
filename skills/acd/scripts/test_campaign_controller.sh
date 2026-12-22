@@ -213,6 +213,13 @@ if [ -n "${FK_MUTATE_DB:-}" ] && [ -n "${FK_DB:-}" ]; then
     # invisible here by construction).
     # ocr r3 low: validate the token — unhandled forms (compound/fractional/plain-seconds/
     # unknown unit) fail the fixture LOUDLY instead of asserting a wrong interval_seconds.
+    # FIX-ROUND-2 r2 LOW: FK_WIRE_SECS overrides the parsed seconds — a fractional explicit
+    # interval ("1.5m") cannot ride the <num><unit> arithmetic (bash has no float math);
+    # pass the BARE number ("90", NOT "90.0" — the SQL build below appends ".0" itself) and
+    # the row carries the gateway's fractional shape exactly (defaults untouched).
+    if [ -n "${FK_WIRE_SECS:-}" ]; then
+      WSECS="$FK_WIRE_SECS"
+    else
     WINT="${W%% *}"; case "$WINT" in
       [0-9]*[hms]) case "$WINT" in
         *[!0-9hms]*|*[hms][0-9hms]*|0[hms]|0[0-9]*) echo "FATAL: fixture WINT '$WINT' not a plain nonzero <num><h|m|s> token (A8 low: 0s/0m writes a meaningless 0.0 row; a leading zero hits bash octal arithmetic)" >&2; exit 2;;
@@ -224,6 +231,7 @@ if [ -n "${FK_MUTATE_DB:-}" ] && [ -n "${FK_DB:-}" ]; then
       *m) WSECS=$(( ${WINT%m} * 60 ));;
       *s) WSECS=$(( ${WINT%s} ));;
     esac
+    fi
     # aro t1: FK_WIRE_STATUS emulates the gateway writing the row FRESH at send time — a restore
     # re-arm REPLACES the old row wholesale (M1, ocr r2: the old ON CONFLICT json_set merge kept
     # stale ticks_fired/max_ticks/paused_reason from the seeded row, so a controller regression
@@ -3166,7 +3174,7 @@ recon_env() {  # reconcile session-surface env (identity chain must hold for its
     FK_NODE_LOG="${FK_NODE_LOG:-}" FK_READ_TEXT="${FK_READ_TEXT:-}" FK_FIRST_TEXT="${FK_FIRST_TEXT:-}" \
     FK_MUTATE_DB="${FK_MUTATE_DB:-}" FK_DB="${FK_DB:-}" FK_WIRE_STATUS="${FK_WIRE_STATUS:-}" SET_CONFIRM_POLL_N="${SET_CONFIRM_POLL_N:-}" \
     SET_CONFIRM_POLL_SECS="${SET_CONFIRM_POLL_SECS:-}" FK_NODE_MUTATE="${FK_NODE_MUTATE:-}" FK_EXIT1_NOTOKEN="${FK_EXIT1_NOTOKEN:-}" \
-    FK_SHOW_RUNTIME="${FK_SHOW_RUNTIME:-}" "$@"   # A8 H3 (ocr r5): FK_EXIT1_NOTOKEN joins the explicit list — matrix cell (28) sets it as a non-exported function-prefix assignment; f1prov: FK_SHOW_RUNTIME rides too (live-host-runtime resolution legs)
+    FK_SHOW_RUNTIME="${FK_SHOW_RUNTIME:-}" FK_WIRE_SECS="${FK_WIRE_SECS:-}" HERMES_SESSION_PLATFORM="${HERMES_SESSION_PLATFORM:-}" "$@"   # A8 H3 (ocr r5): FK_EXIT1_NOTOKEN joins the explicit list — matrix cell (28) sets it as a non-exported function-prefix assignment; f1prov: FK_SHOW_RUNTIME rides too (live-host-runtime resolution legs); fr2 r2: FK_WIRE_SECS + the session-platform knob forward (own-channel deliver classification)
 }
 # M1 (ocr r4): reset every matrix knob at the START of EACH cell — recon_env/run_cc forward the
 # CURRENT shell value of every knob on every call, and function-call prefix assignments persist
@@ -3179,6 +3187,7 @@ recon_env() {  # reconcile session-surface env (identity chain must hold for its
 recon_reset() {
   FK_NODE_LOG=""; FK_READ_TEXT=""; FK_FIRST_TEXT=""; FK_MUTATE_DB=""; FK_DB=""; FK_WIRE_STATUS=""
   FK_NODE_MUTATE=""; SET_CONFIRM_POLL_N=""; SET_CONFIRM_POLL_SECS=""; INSTALL_TEST_MODE=""; FK_EXIT1_NOTOKEN=""; FK_SHOW_OKFALSE=""; FK_SHOW_NORIDENV=""; FK_SHOW_NULLRID=""; FK_SHOW_GARBAGE=""   # A9/t1-fix: reset the envelope-replay knobs too
+  FK_WIRE_SECS=""; HERMES_SESSION_PLATFORM=""   # fr2 r2: the fractional-row override + the session platform knob (each cell sets its own)
 }
 recon_reset
 FK_SHOW_UNSETTLED=""; FK_SHOW_TURNLAST=""; FK_SHOW_PLACERID=""; FK_SHOW_NORID=""; FK_SHOW_REALSHAPE=""
@@ -6299,6 +6308,37 @@ assert "fr2_durable_token_rc" 0 "$RC" "$(cat "$ROOT/fr2-d1g.out")"
 assert_contains "fr2_durable_token_verdict" "VERDICT: restored" "$(cat "$ROOT/fr2-d1g.out")"
 assert_contains "fr2_durable_token_90s" "/loop 90s Run the ACD watch-shift" "$(cat "$LOG")"
 
+# (fr2-d1h) FIX-ROUND-2 r2 LOW (P1 integer assumption): a VALID FRACTIONAL explicit interval
+# ("1.5m" -> parse_interval_secs 90.0) must take P1 VERBATIM — the bare integer `[ -ge ]`
+# treated "90.0" as a fault and demoted a valid arg to the fail-closed leg. The arm proceeds
+# with the verbatim token and the durable row carries the fractional value (90.0, exactly
+# what the gateway writes for it).
+recon_reset
+INSTR=$(instr_for fr2fract)
+new_fixture "" ""
+seed_state_lifecycle executing
+LOG="$ROOT/fr2-d1h"; rm -f "$LOG"
+FK_NODE_LOG="$LOG" FK_READ_TEXT='↻ Loop set (every 1.5m): Run the ACD watch-shift' FK_WIRE_SECS="90" \
+  FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+  SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 recon_env "$CC" "$S" reconcile session "$INSTR" 1.5m > "$ROOT/fr2-d1h.out" 2>&1; RC=$?
+assert "fr2_frac_p1_verbatim_rc" 0 "$RC" "$(cat "$ROOT/fr2-d1h.out")"
+assert_contains "fr2_frac_p1_verdict" "VERDICT: restored" "$(cat "$ROOT/fr2-d1h.out")"
+assert_contains "fr2_frac_p1_verbatim_token" "/loop 1.5m Run the ACD watch-shift" "$(cat "$LOG")" "a valid fractional explicit interval is NOT demoted to fail-closed — P1 verbatim"
+I_D1H=$(sqlite3 "$FXSTATE" "SELECT json_extract(value,'\$.interval_seconds') FROM state_meta WHERE key='loop:local-abc';")
+assert "fr2_frac_p1_durable_90_0" "90.0" "$I_D1H" "the durable row carries the fractional interval exactly"
+
+# (fr2-d1i) the GARBAGE control for d1h: a real garbage explicit arg is STILL refused
+# fail-closed with the loud diagnostic — the fractional relaxation never opened the door.
+recon_reset
+INSTR=$(instr_for fr2fractbad)
+new_fixture "" ""
+seed_state_lifecycle executing
+LOG="$ROOT/fr2-d1i"; rm -f "$LOG"
+recon_env FK_NODE_LOG="$LOG" "$CC" "$S" reconcile session "$INSTR" wat > "$ROOT/fr2-d1i.out" 2>&1; RC=$?
+assert "fr2_frac_garbage_refuse_rc" 3 "$RC" "$(cat "$ROOT/fr2-d1i.out")"
+assert_contains "fr2_frac_garbage_refuse_line" "REFUSED: unusable reconcile interval 'wat'" "$(cat "$ROOT/fr2-d1i.out")"
+assert "fr2_frac_garbage_no_send" 1 "$(send_logged "$LOG")" "real garbage stays refused — the fractional fix is not a parse relaxation"
+
 echo
 echo "== fixround2: defect 2 — cron-present classification by enabled/state/deliver =="
 # Shared fake-hermes builder for the defect-2 matrix: JSON surface, one own row with
@@ -6326,9 +6366,10 @@ exit 2
 FH2
   chmod +x "$BIN/$name"
 }
-fr2_cron_cell() {  # fr2_cron_cell <tag> <fields> [foreign] — fresh fixture + one reconcile
-  local tag="$1" fields="$2" foreign="${3:-}"
+fr2_cron_cell() {  # fr2_cron_cell <tag> <fields> [foreign] [session-platform] — fresh fixture + one reconcile
+  local tag="$1" fields="$2" foreign="${3:-}" sessplat="${4:-}"
   recon_reset
+  [ -n "$sessplat" ] && HERMES_SESSION_PLATFORM="$sessplat"   # fr2 r2: set AFTER the reset (the reset clears the knob)
   INSTR=$(instr_for "fr2cron-$tag")
   new_fixture "" ""
   seed_state_lifecycle executing
@@ -6387,26 +6428,92 @@ assert "fr2_d2e_marker" 0 "$([ -f "$S/.cron_1101_armed" ] && echo 0 || echo 1)" 
 assert "fr2_d2e_no_degraded" 0 "$(grep -c 'CHAIN: DEGRADED' "$ROOT/fr2-d2e.out")" "a successful test-mode arm is a modeled mechanism — no DEGRADED"
 # (fr2-d2f) a FOREIGN campaign's job (aro-beta- prefix, same one-shot shape) -> not counted
 # (ownership check): no dormant misclassification from someone else's disabled/paused row.
+# FIX-ROUND-2 r2 LOW (vacuous-leg rebuild): the previous build OVERWROTE the fake with a
+# foreign-only listing BEFORE the assert — the MIXED listing (own-active + foreign-paused)
+# was never exercised and the ownership ROW-SELECTION was never proven. Rebuilt: ONE fake
+# serving the mixed listing, driven through fr2_cron_cell (the builder's `foreign` arg is
+# no longer overridden post-hoc); the ownership row-selection is asserted directly on the
+# survey the classifier consumed (awk $2 == want must pick the OWN row — never the foreign
+# one), so a prefix/substring match drift fails this leg loudly.
 fr2_cron_cell "d2f" '"enabled": true, "status": "active"' foreign
-cat > "$BIN/hermes-fr2-d2f" <<FH4
-#!/bin/bash
-case "\$*" in
-  *"cron list"*)
-    printf '{"result": {"jobs": [{"id": "aa11bb22cc33", "name": "aro-beta-return-1101", "schedule": "2099-01-01T11:01:00+01:00", "enabled": false, "status": "paused"}]}}\n'
-    exit 0;;
-esac
-echo "FATAL: unexpected hermes call: \$*" >&2
-exit 2
-FH4
-chmod +x "$BIN/hermes-fr2-d2f"
-rm -f "$S/.cron_1101_armed"
-FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
-  FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
-  SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 recon_env "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/fr2-d2f.out" 2>&1; RC=$?
 assert "fr2_d2f_rc" 0 "$RC" "$(cat "$ROOT/fr2-d2f.out")"
-assert_contains "fr2_d2f_not_present" "11:01 return one-shot NOT present" "$(cat "$ROOT/fr2-d2f.out")"
-assert "fr2_d2f_no_dormant" 0 "$(grep -c 'PAUSED/DISABLED' "$ROOT/fr2-d2f.out")" "a foreign-campaign job is never classified as this campaign's"
-assert "fr2_d2f_marker" 0 "$([ -f "$S/.cron_1101_armed" ] && echo 0 || echo 1)" "ownership pass: absent classification arms normally"
+# the mixed listing is REALLY what the fake serves (vacuous-leg guard: own-active AND foreign-paused rows)
+assert "fr2_d2f_mixed_listing_shape" "2 1" \
+  "$(printf '%s' "$("$BIN/hermes-fr2-d2f" cron list --json)" | python3 -c 'import sys,json; d=json.load(sys.stdin); jobs=d["result"]["jobs"]; print(len(jobs), sum(1 for j in jobs if j["name"]=="aro-beta-return-1101" and j["status"]=="paused"))')" \
+  "the fake must serve the MIXED listing (1 own-active row + 1 foreign-paused row) — the leg's premise"
+# the classifier's row-selection: the OWN row is picked by EXACT name-field match out of the mixed listing
+assert "fr2_d2f_row_selection_own" "5f3a9c11d7e2" \
+  "$(printf '%s' "$("$BIN/hermes-fr2-d2f" cron list --json)" | python3 -c 'import sys,json; d=json.load(sys.stdin); print([j["id"] for j in d["result"]["jobs"] if j["name"]=="aro-test-chat-return-1101"][0])')" \
+  "the own-row id resolves from the same listing the classifier consumes"
+FR2_D2F_JSON="$("$BIN/hermes-fr2-d2f" cron list --json)"
+FR2_D2F_ROWS=$(printf '%s' "$FR2_D2F_JSON" | python3 -c 'import sys,json; d=json.load(sys.stdin); [print(j["id"], j["name"], "1" if j.get("enabled") else "0", j.get("status",""), j.get("deliver","-"), j.get("schedule","")) for j in d["result"]["jobs"]]')
+FR2_D2F_FOUND=$(printf '%s\n' "$FR2_D2F_ROWS" | awk -v w="aro-test-chat-return-1101" '$2 == w { print; exit }')
+assert "fr2_d2f_row_selection_exact" "5f3a9c11d7e2 aro-test-chat-return-1101 1 active - 2099-01-01T11:01:00+01:00" "$FR2_D2F_FOUND" "awk \$2 == w selects the OWN ACTIVE row from the mixed listing — ownership row-selection asserted (not the foreign paused row)"
+# the CLASSIFICATION consumed the OWN row: the own active+enabled one-shot classifies PRESENT
+# (a foreign-paused-driven classification would have printed the dormant verdict instead)
+assert_contains "fr2_d2f_present_verdict" "11:01 return one-shot present (5f3a9c11d7e2 aro-test-chat-return-1101 1 active -" "$(cat "$ROOT/fr2-d2f.out")" "the OWN active row is the classified row out of the mixed listing — the foreign paused row never drove the verdict"
+assert "fr2_d2f_no_dormant" 0 "$(grep -c 'PAUSED/DISABLED' "$ROOT/fr2-d2f.out")" "a foreign-campaign paused job is never classified as this campaign's"
+assert "fr2_d2f_marker" 0 "$([ -f "$S/.cron_1101_armed" ] && echo 1 || echo 0)" "a present own one-shot never re-arms (marker stays absent)"
+
+# (fr2-en-*) FIX-ROUND-2 r2 MEDIUM (enabled-parse hole): the JSON enabled field may be a
+# BOOLEAN or a STRING — the classifier accepts ONLY boolean true / string in
+# (true|yes|1|enabled, case-insensitive); EVERYTHING else (string false/no/0/disabled/
+# unknown, other types) = NOT enabled -> dormant. Same matrix pins the (2) status/
+# deliver fail-open legs: case-variant statuses (Paused/PAUSED), unknown statuses, and
+# non-matching deliver targets all classify dormant (never present).
+fr2_en_cell() {  # fr2_en_cell <tag> <fields-json> — one classification cell; asserts rc only
+  fr2_cron_cell "en-$1" "$2"
+  assert "fr2_en_$1_rc" 0 "$RC" "$(tail -n 3 "$ROOT/fr2-en-$1.out")"
+}
+# --- string-form enabled: POSITIVE forms classify PRESENT ---
+fr2_en_cell strtrue '"enabled": "true", "status": "active"'
+assert_contains "fr2_en_strtrue_present" "11:01 return one-shot present" "$(cat "$ROOT/fr2-en-strtrue.out")"
+assert "fr2_en_strtrue_no_marker" 0 "$([ -f "$S/.cron_1101_armed" ] && echo 1 || echo 0)" "string 'true' is enabled — present verdict, no re-arm"
+fr2_en_cell strcaseyes '"enabled": "YES", "status": "active"'
+assert_contains "fr2_en_strcaseyes_present" "11:01 return one-shot present" "$(cat "$ROOT/fr2-en-strcaseyes.out")"
+fr2_en_cell strcaseenab '"enabled": "Enabled", "status": "active"'
+assert_contains "fr2_en_strcaseenab_present" "11:01 return one-shot present" "$(cat "$ROOT/fr2-en-strcaseenab.out")"
+fr2_en_cell str1 '"enabled": "1", "status": "active"'
+assert_contains "fr2_en_str1_present" "11:01 return one-shot present" "$(cat "$ROOT/fr2-en-str1.out")"
+# --- string-form enabled: NEGATIVE forms (and non-string junk) classify DORMANT ---
+fr2_en_cell strfalse '"enabled": "false", "status": "active"'
+assert_contains "fr2_en_strfalse_dormant" "PAUSED/DISABLED — chain dormant" "$(cat "$ROOT/fr2-en-strfalse.out")"
+assert "fr2_en_strfalse_no_marker" 0 "$([ -f "$S/.cron_1101_armed" ] && echo 1 || echo 0)" "string 'false' is NOT enabled — dormant, no duplicate create"
+fr2_en_cell strFALSEcase '"enabled": "FALSE", "status": "active"'
+assert_contains "fr2_en_strFALSEcase_dormant" "PAUSED/DISABLED — chain dormant" "$(cat "$ROOT/fr2-en-strFALSEcase.out")"
+fr2_en_cell strno '"enabled": "no", "status": "active"'
+assert_contains "fr2_en_strno_dormant" "PAUSED/DISABLED — chain dormant" "$(cat "$ROOT/fr2-en-strno.out")"
+fr2_en_cell str0 '"enabled": "0", "status": "active"'
+assert_contains "fr2_en_str0_dormant" "PAUSED/DISABLED — chain dormant" "$(cat "$ROOT/fr2-en-str0.out")"
+fr2_en_cell strdisabled '"enabled": "disabled", "status": "active"'
+assert_contains "fr2_en_strdisabled_dormant" "PAUSED/DISABLED — chain dormant" "$(cat "$ROOT/fr2-en-strdisabled.out")"
+fr2_en_cell strjunk '"enabled": "maybe", "status": "active"'
+assert_contains "fr2_en_strjunk_dormant" "PAUSED/DISABLED — chain dormant" "$(cat "$ROOT/fr2-en-strjunk.out")" "an unknown enabled string is NOT enabled (fail-closed)"
+fr2_en_cell int0 '"enabled": 0, "status": "active"'
+assert_contains "fr2_en_int0_dormant" "PAUSED/DISABLED — chain dormant" "$(cat "$ROOT/fr2-en-int0.out")" "integer 0 is NOT enabled"
+# --- status fail-open legs: case-variants and unknown statuses are NEVER present ---
+fr2_en_cell stpausedcase '"enabled": true, "status": "Paused"'
+assert_contains "fr2_en_stpausedcase_dormant" "PAUSED/DISABLED — chain dormant" "$(cat "$ROOT/fr2-en-stpausedcase.out")" "status case-variant 'Paused' is still a pause (manual pause wins)"
+assert "fr2_en_stpausedcase_no_marker" 0 "$([ -f "$S/.cron_1101_armed" ] && echo 1 || echo 0)" "a case-variant paused one-shot must never trigger a duplicate create"
+fr2_en_cell stPAUSEDcase '"enabled": true, "status": "PAUSED"'
+assert_contains "fr2_en_stPAUSEDcase_dormant" "PAUSED/DISABLED — chain dormant" "$(cat "$ROOT/fr2-en-stPAUSEDcase.out")"
+fr2_en_cell stunknown '"enabled": true, "status": "error"'
+assert_contains "fr2_en_stunknown_dormant" "PAUSED/DISABLED — chain dormant" "$(cat "$ROOT/fr2-en-stunknown.out")" "an unknown status (error) is NOT present — dormant direction"
+assert "fr2_en_stunknown_no_marker" 0 "$([ -f "$S/.cron_1101_armed" ] && echo 1 || echo 0)" "an unknown-status one-shot must never trigger a duplicate create"
+fr2_en_cell stcancelled '"enabled": true, "status": "cancelled"'
+assert_contains "fr2_en_stcancelled_dormant" "PAUSED/DISABLED — chain dormant" "$(cat "$ROOT/fr2-en-stcancelled.out")"
+# --- deliver fail-open legs: empty / foreign-channel deliver is INAPPLICABLE ---
+fr2_en_cell dlempty '"enabled": true, "status": "active", "deliver": ""'
+assert_contains "fr2_en_dlempty_dormant" "PAUSED/DISABLED — chain dormant" "$(cat "$ROOT/fr2-en-dlempty.out")" "an empty deliver target never delivers — dormant, not present"
+fr2_en_cell dlws '"enabled": true, "status": "active", "deliver": "  "'
+assert_contains "fr2_en_dlws_dormant" "PAUSED/DISABLED — chain dormant" "$(cat "$ROOT/fr2-en-dlws.out")" "a whitespace-bearing deliver is inapplicable"
+fr2_en_cell dlforeign '"enabled": true, "status": "active", "deliver": "platform:garbage-chat"'
+assert_contains "fr2_en_dlforeign_dormant" "PAUSED/DISABLED — chain dormant" "$(cat "$ROOT/fr2-en-dlforeign.out")" "a deliver on a foreign channel classifies inapplicable"
+# positive control: the campaign's OWN channel class (platform:<HERMES_SESSION_PLATFORM>,
+# 'local' on every recon_env fixture) IS applicable -> present (never over-blocked).
+fr2_cron_cell "en-dlown" '"enabled": true, "status": "active", "deliver": "platform:local"' "" local
+assert "fr2_en_dlown_rc" 0 "$RC" "$(tail -n 3 "$ROOT/fr2-en-dlown.out")"
+assert_contains "fr2_en_dlown_present" "11:01 return one-shot present" "$(cat "$ROOT/fr2-en-dlown.out")" "the own-channel deliver (platform:local = session platform) is applicable"
 
 echo
 echo "== fixround2: combo leg — absent loop + dead watcher + disabled return cron + interrupted prior turn =="
@@ -6448,7 +6555,16 @@ assert_contains "fr2_combo_dormant" "CRON: return one-shot present but PAUSED/DI
 assert_contains "fr2_combo_degraded" "CHAIN: DEGRADED — return one-shot dormant (paused/disabled; manual pause wins, no duplicate created), no active loop, no live watcher — autonomy degraded, operator return NOT scheduled" "$(cat "$ROOT/fr2-combo.out")"
 assert_contains "fr2_combo_watcher_truthful" "WATCHER: arm REFUSED watcher-env-missing (dead pidfile stands — no served arm_watcher_wrapper.sh to re-arm through; operator arms per the START checklist)" "$(cat "$ROOT/fr2-combo.out")"
 assert "fr2_combo_no_reconciled_claim" 0 "$(grep -c 'no-op: own loop active and correct' "$ROOT/fr2-combo.out")" "no healthy-autonomy no-op claim may appear in the combo output"
-assert "fr2_combo_no_duplicate_create" 0 "$(grep -c 'cron create' "$ROOT/fr2-combo.out")" "the dormant one-shot must never trigger a duplicate create (no create activity in the verdict output)"
+# FIX-ROUND-2 r2 LOW: the MARKER (served .cron_1101_armed) is the re-arm record — a re-arm
+# past the manual pause writes the marker with clean stdout, so the stdout grep can never
+# prove absence; the no-duplicate-create claim keys on the FILE's absence.
+assert "fr2_combo_no_duplicate_create" 0 "$([ -f "$S/.cron_1101_armed" ] && echo 1 || echo 0)" "the dormant one-shot must never trigger a duplicate create (marker-absence proof, not the stdout grep)"
+# FIX-ROUND-2 r2 LOW: pin the ORDERING — the DEGRADED verdict line must precede the restore
+# send (line-position assert, not presence-only) so the reason stays visible in the verdict
+# window before the arm proceeds.
+COMBO_DEG_LINE=$(grep -n 'CHAIN: DEGRADED' "$ROOT/fr2-combo.out" | head -1 | cut -d: -f1)
+COMBO_SEND_LINE=$(grep -n '^== send to campaign chat' "$ROOT/fr2-combo.out" | head -1 | cut -d: -f1)
+assert "fr2_combo_degraded_pre_send_order" 1 "$([ -n "$COMBO_DEG_LINE" ] && [ -n "$COMBO_SEND_LINE" ] && [ "$COMBO_DEG_LINE" -lt "$COMBO_SEND_LINE" ] && echo 1 || echo 0)" "DEGRADED line $COMBO_DEG_LINE vs send line $COMBO_SEND_LINE — the DEGRADED reason must precede the restore send"
 assert "fr2_combo_send_landed" 0 "$(send_logged "$LOG")" "the absent-row arm proceeds through the derived 30m default"
 
 echo

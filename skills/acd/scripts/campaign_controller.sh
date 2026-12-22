@@ -653,7 +653,14 @@ identity_gate() {
       if [ -n "$state_id" ] && [ "$state_id" != "$campaign_env" ]; then
         echo "REFUSED: STATE campaign id $state_id != served campaign id $campaign_env — no send, no write"; exit 2
       fi
-      OWN_CHAT_ID="$CAMPAIGN_CHAT_ID";;
+      OWN_CHAT_ID="$CAMPAIGN_CHAT_ID"
+      # FIX-ROUND-2 r2 MEDIUM (own-channel deliver classification): the campaign's OWN channel
+      # class is resolved ONCE at the session identity gate — platform:<HERMES_SESSION_PLATFORM>
+      # (the caller/gateway session context). Consumed by the cron-present classifiers
+      # (cron_arm_confirm, reconcile_cron_state) as the only non-absent deliver token that
+      # counts as applicable. Absent platform -> "" -> only empty/"-" delivers are applicable
+      # (the pre-f2 shape; a strict no-fallback here would dormant every host-table row).
+      OWN_PLATFORM="${HERMES_SESSION_PLATFORM:-}";;
     cron)
       # cron wakes carry NO HERMES_SESSION_* (cron/scheduler.py _CronRunScope) — the carrier is
       # the served ownership stamp + campaign id baked into the job prompt/args; env MUST be absent.
@@ -858,14 +865,35 @@ if jobs is None: raise SystemExit(1)
 for j in jobs:
     name = j.get("name") or ""
     if not name.startswith(sys.argv[1]): continue
+    # FIX-ROUND-2 r2 MEDIUM (enabled-parse hole): enabled is "1" ONLY when the value is a
+    # boolean true or a STRING in (true/yes/1/enabled, case-insensitive); EVERYTHING else —
+    # string "false"/"no"/"0"/"disabled"/unknown/other types — is NOT enabled (0). Absent/
+    # unset keeps the pre-fix "1" shape (host-table rows carry no enabled field — fc1-frozen).
     en = j.get("enabled")
-    en = "1" if en is None else ("1" if en else "0")
-    st = str(j.get("status") or "active")
-    if not st or any(c.isspace() for c in st) or any(c in st for c in "|&;`$<>\\"): st = "other"
+    if en is None: en = "1"
+    elif isinstance(en, bool): en = "1" if en else "0"
+    elif str(en).strip().lower() in ("true", "yes", "1", "enabled"): en = "1"
+    else: en = "0"
+    # FIX-ROUND-2 r2 MEDIUM (fail-open status): ONLY the EXACT active match is present-eligible
+    # (case-insensitive: sanitized to lowercase here, so the equality compare in the bash
+    # classifier is case-proof by construction); paused/completed pass through, EVERYTHING else — unknown
+    # statuses (error/cancelled/skipped), whitespace-bearing, unsafe — collapses to "other"
+    # (NOT present -> dormant direction at the classifier). Absent (host-table rows) keeps the
+    # pre-fix active shape — fc1-frozen.
+    st = j.get("status")
+    st = "active" if st is None else str(st).strip().lower()
+    if st not in ("active", "paused", "completed") or any(c in st for c in "|&;`$<>\\"): st = "other"
+    # FIX-ROUND-2 r2 MEDIUM (fail-open deliver): a PRESENT deliver must reach the classifier as
+    # an exact-comparable token — empty, whitespace-bearing or unsafe values are INAPPLICABLE
+    # ("dead-target"; the exact own-channel compare happens at the classifier). Absent (host-
+    # table rows carry no deliver field) keeps the "-" placeholder — fc1-frozen: the classifier
+    # treats "-" as the pre-fix applicable shape, so "-" is RESERVED for absent (never emitted
+    # for a present-but-empty deliver).
     dl = j.get("deliver")
-    dl = "" if dl is None else str(dl)
-    if any(c.isspace() for c in dl) or any(c in dl for c in "|&;`$<>\\"): dl = ""
-    dl = dl or "-"   # placeholder keeps EVERY row 6-field: the classifier strips $1..$5 positionally (no NF guessing)
+    if dl is None: dl = "-"
+    else:
+        dl = str(dl)
+        if dl == "" or any(c.isspace() for c in dl) or any(c in dl for c in "|&;`$<>\\"): dl = "dead-target"
     sched = str(j.get("schedule") or "")
     print("%s %s %s %s %s %s" % (j.get("id", ""), name, en, st, dl, sched))
 ' "$CRON_NAME_PREFIX") || rc=$?   # r3: || capture — the class announcement below must run even under set -e callers
@@ -897,13 +925,21 @@ cron_arm_confirm() {  # cron_arm_confirm <expected-name> -> 0 iff a cron list pa
   local want="$1" found f_en f_st f_dl
   found=$(own_cron_jobs | awk -v w="$want" '$2 == w { print; exit }')
   [ -n "$found" ] || return 1
+  # FIX-ROUND-2 r2 MEDIUM (fail-open classification): present protection requires the EXACT
+  # ACTIVE-AND-ENABLED match (all compares case-insensitive) on an applicable deliver:
+  #   enabled  $3: "1", or absent "-" (host-table rows carry no enabled field — pre-fix shape)
+  #   status   $4: "active", or absent "-" (host-table rows)
+  #   deliver  $5: empty | "-" (absent, pre-fix shape) | the campaign's own channel class
+  #                (platform:<own platform>) are applicable; EVERYTHING else — "dead-target",
+  #                "other", any unknown status token — is NOT: dormant/DEGRADED direction.
+  local f_en f_st f_dl
   f_en=$(printf '%s\n' "$found" | awk '{print $3}')
   f_st=$(printf '%s\n' "$found" | awk '{print $4}')
   f_dl=$(printf '%s\n' "$found" | awk '{print $5}')
-  if [ "$f_en" = "0" ] || [ "$f_st" = "paused" ] || [ "$f_dl" = "dead-target" ]; then
-    CRON_MATCH_CLASS="dormant"
-    return 7
-  fi
+  local own_deliver="platform:${OWN_PLATFORM:-}"
+  case "$f_en" in 1|-) ;; *) CRON_MATCH_CLASS="dormant"; return 7;; esac
+  case "$f_st" in active|-) ;; *) CRON_MATCH_CLASS="dormant"; return 7;; esac
+  case "$f_dl" in ""|-|"$own_deliver") ;; *) CRON_MATCH_CLASS="dormant"; return 7;; esac
   # A9 M (ocr r6): strip id+name+enabled+status+deliver — the schedule is the LAST fields, so
   # a whole-ISO schedule renders space-separated and the old `awk '{print $3}'` truncated it
   # to the bare date (midnight), misclassifying a still-future one-shot as fired.
@@ -1500,14 +1536,26 @@ out = []
 for j in jobs:
     m = re.match(r"^aro-(aro)-return-1101$", j.get("name") or "")
     if m and m.group(1):
+        # FIX-ROUND-2 r2 MEDIUM (enabled-parse hole, duplicated verbatim in own_cron_jobs —
+        # fixed in LOCKSTEP): same rule — bool true or string true/yes/1/enabled (ci); absent
+        # keeps the pre-fix "1" shape (host-table rows).
         en = j.get("enabled")
-        en = "1" if en is None else ("1" if en else "0")
-        st = str(j.get("status") or "active")
-        if not st or any(c.isspace() for c in st) or any(c in st for c in "|&;`$<>\\"): st = "other"
+        if en is None: en = "1"
+        elif isinstance(en, bool): en = "1" if en else "0"
+        elif str(en).strip().lower() in ("true", "yes", "1", "enabled"): en = "1"
+        else: en = "0"
+        # FIX-ROUND-2 r2 MEDIUM (fail-open status, lockstep with own_cron_jobs): only the exact
+        # active match is present-eligible (sanitized lowercase); everything else = "other".
+        st = j.get("status")
+        st = "active" if st is None else str(st).strip().lower()
+        if st not in ("active", "paused", "completed") or any(c in st for c in "|&;`$<>\\"): st = "other"
+        # FIX-ROUND-2 r2 MEDIUM (fail-open deliver, lockstep): present empty/whitespace/unsafe
+        # = "dead-target"; absent keeps the "-" placeholder (fc1-frozen pre-fix shape).
         dl = j.get("deliver")
-        dl = "" if dl is None else str(dl)
-        if any(c.isspace() for c in dl) or any(c in dl for c in "|&;`$<>\\"): dl = ""
-        dl = dl or "-"   # same 6-field shape own_cron_jobs emits (sanitize logic kept in lockstep)
+        if dl is None: dl = "-"
+        else:
+            dl = str(dl)
+            if dl == "" or any(c.isspace() for c in dl) or any(c in dl for c in "|&;`$<>\\"): dl = "dead-target"
         sched = str(j.get("schedule") or "")
         out.append("%s %s %s %s %s %s" % (j.get("id", ""), j.get("name", ""), en, st, dl, sched))
 print("\n".join(out))' 2>/dev/null)
@@ -1551,16 +1599,28 @@ print("\n".join(out))' 2>/dev/null)
     # applicable schedule parse (cron_when_class below). enabled=0 or paused => the job
     # NEVER fires: CRON_RETURN_STATE=dormant and the verdict says so explicitly — a manual
     # pause is NEVER bypassed by creating a duplicate job (no re-arm on this class).
-    # Legacy 3-field migration rows carry their schedule token in $3, which can never
-    # equal 0/paused/dead-target, so they fall through to the fired classifier unchanged.
+    # FIX-ROUND-2 r2 MEDIUM (fail-open classification): present protection requires the EXACT
+    # ACTIVE-AND-ENABLED match (case-insensitive — the builders sanitize to lowercase) on an
+    # applicable deliver:
+    #   enabled  $3: "1", or "-" (absent = host-table rows carry no enabled field, pre-fix shape)
+    #   status   $4: "active", or "-" (absent, pre-fix shape); "completed" = already fired
+    #   deliver  $5: empty | "-" (absent, pre-fix shape) | platform:<own platform> (the
+    #                campaign's OWN channel class from the session env) are applicable;
+    #                EVERYTHING else — "dead-target", "other", unknown status tokens — is NOT:
+    #                dormant/DEGRADED direction (fail-open hole closed).
     local f_en f_st f_dl
     f_en=$(printf '%s\n' "$found" | awk '{print $3}')
     f_st=$(printf '%s\n' "$found" | awk '{print $4}')
     f_dl=$(printf '%s\n' "$found" | awk '{print $5}')
-    if [ "$f_en" = "0" ] || [ "$f_st" = "paused" ] || [ "$f_dl" = "dead-target" ]; then
+    local own_deliver="platform:${OWN_PLATFORM:-}"
+    if [ "$f_en" != "1" ] && [ "$f_en" != "-" ]; then
       CRON_RETURN_STATE="dormant"
     elif [ "$f_st" = "completed" ]; then
       CRON_RETURN_STATE="completed"
+    elif [ "$f_st" != "active" ] && [ "$f_st" != "-" ]; then
+      CRON_RETURN_STATE="dormant"
+    elif [ "$f_dl" != "" ] && [ "$f_dl" != "-" ] && [ "$f_dl" != "$own_deliver" ]; then
+      CRON_RETURN_STATE="dormant"
     fi
     # A9 M (ocr r6): full schedule token (strip only id+name) — a space-separated ISO schedule
     # truncated to its bare date classified midnight <= now = "past" and DELETED a still-valid
@@ -1777,8 +1837,14 @@ restore_interval_derive() {  # restore_interval_derive <caller-arg> <durable-sec
   local arg="$1" durable="$2" s
   if [ -n "$arg" ]; then
     s=$(parse_interval_secs "$arg") || s="BAD"
-    if [ "$s" != "BAD" ] && [ "$s" -ge "$MIN_INTERVAL_SECS" ]; then
-      printf '%s\n' "$arg"   # P1: valid explicit caller interval, verbatim
+    # FIX-ROUND-2 r2 LOW (P1 integer assumption): parse_interval_secs can return a FRACTIONAL
+    # seconds value (1.5m -> 90.0, 0.05h -> 180.0 — float pipeline); the bare `[ -ge ]` treated
+    # any non-integer token as a parse fault and DEMOTED a valid explicit interval to the
+    # fail-closed leg (a "90.0" arg refused "unusable" despite parsing clean). Numeric-compare
+    # against the minimum with awk (the codebase's numeric_eq convention), real garbage (BAD)
+    # still demotes to the loud fail-closed guard below.
+    if [ "$s" != "BAD" ] && awk -v a="$s" -v b="$MIN_INTERVAL_SECS" 'BEGIN { exit !(a+0 >= b+0) }' 2>/dev/null; then
+      printf '%s\n' "$arg"   # P1: valid explicit caller interval (integer OR fractional), verbatim
       return 0
     fi
     printf '%s\n' "$arg"     # INVALID explicit arg: kept for the fail-closed guard, never defaulted away
@@ -1876,7 +1942,11 @@ case "$CMD" in
     # config drift + a misleading no-confirmation after the full poll budget).
     if [ "$ARO_RESTORE_ACTION" = "set" ]; then
       RSECS=$(parse_interval_secs "$INTERVAL") || RSECS="BAD"
-      { [ "$RSECS" != "BAD" ] && [ "$RSECS" -ge "$MIN_INTERVAL_SECS" ]; } || { echo "REFUSED: restore/replace interval '$INTERVAL' unusable or below loops.min_interval_seconds ($MIN_INTERVAL_SECS) — gateway would silently raise it (loops.py:455); no send"; exit 3; }
+      # FIX-ROUND-2 r2 LOW (P1 integer assumption, downstream leg): a VALID fractional parse
+      # ("1.5m" -> 90.0) must not trip the bare integer `-ge` ("integer expression expected"
+      # rc 2 -> the REFUSED branch) — numeric-compare like the P1 leg above; real garbage
+      # (BAD) still takes the loud fail-closed refusal below.
+      { [ "$RSECS" != "BAD" ] && awk -v a="$RSECS" -v b="$MIN_INTERVAL_SECS" 'BEGIN { exit !(a+0 >= b+0) }' 2>/dev/null; } || { echo "REFUSED: restore/replace interval '$INTERVAL' unusable or below loops.min_interval_seconds ($MIN_INTERVAL_SECS) — gateway would silently raise it (loops.py:455); no send"; exit 3; }
     fi
     # f123 F3: the RESTORE template drops --later — an approved proposal never mandated it, and
     # `--later` holds the first run one interval (loops.py set(), next_due_at = now + interval),
