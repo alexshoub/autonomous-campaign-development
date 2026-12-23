@@ -622,6 +622,7 @@ identity_gate() {
   local surface="$1" env_chat="" env_id="" state_id="" campaign_env=""
   local stamp_campaign="" cron_cid="" snap="" STAMP_OK=""   # ocr r2 low: these were leaking as globals; r5 low: STAMP_OK joins the list
   campaign_env="$CANON_ID"   # canon-fix: the canonical id (CAMPAIGN_ID pin, else CAMPAIGN_CHAT_ID) — never the ambient ARO_CAMPAIGN_ID, never a literal
+  OWN_PLATFORM=""; OWN_ORIGIN_OK="0"   # REPAIR-3 defaults: no platform evidence, origin NOT resolvable (each surface branch overrides on verified evidence)
   case "$surface" in
     session)
       env_chat="${HERMES_SESSION_CHAT_ID:-}"; env_id="${HERMES_SESSION_ID:-}"
@@ -660,7 +661,21 @@ identity_gate() {
       # (cron_arm_confirm, reconcile_cron_state) as the only non-absent deliver token that
       # counts as applicable. Absent platform -> "" -> only empty/"-" delivers are applicable
       # (the pre-f2 shape; a strict no-fallback here would dormant every host-table row).
-      OWN_PLATFORM="${HERMES_SESSION_PLATFORM:-}";;
+      # REPAIR-3 HIGH-2/MEDIUM: the identity basis is recorded EXPLICITLY instead of being
+      # collapsed into a fictitious token:
+      #   OWN_PLATFORM     the sanitized session platform; "" = UNKNOWN on this surface
+      #                    (never the match-nothing "platform:" token — an absent platform is
+      #                    missing EVIDENCE, and the classifiers treat it as such honestly).
+      #   OWN_ORIGIN_OK    1 when THIS surface's verified session identity IS the create-time
+      #                    origin chat of the arm's `deliver=origin` jobs (the session/detached
+      #                    env chat the gate just verified against the served pin / pair
+      #                    route). The cron surface (env absent BY DESIGN) never sets it —
+      #                    `origin` alone cannot confirm an addressee from the cron wake.
+      # The platform token is sanitized: any whitespace/metacharacter makes it UNKNOWN
+      # (fail-closed), never a half-comparable token.
+      OWN_PLATFORM="${HERMES_SESSION_PLATFORM:-}"
+      case "$OWN_PLATFORM" in *[[:space:]]*|*[!A-Za-z0-9._-]*) OWN_PLATFORM="";; esac
+      case "${HERMES_SESSION_CHAT_ID:-}" in "") OWN_ORIGIN_OK="0";; *) OWN_ORIGIN_OK="1";; esac;;
     cron)
       # cron wakes carry NO HERMES_SESSION_* (cron/scheduler.py _CronRunScope) — the carrier is
       # the served ownership stamp + campaign id baked into the job prompt/args; env MUST be absent.
@@ -701,6 +716,12 @@ except Exception:
         snap=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("chat_id",""))' "$SERVED/invoker_identity.json" 2>/dev/null || echo "")
         [ "$snap" = "$CAMPAIGN_CHAT_ID" ] || { echo "REFUSED: detached snapshot chat $snap != served pin — no send, no write"; exit 2; }
       fi
+      # REPAIR-3: detached mirrors the session basis — a verified inherited env chat IS the
+      # create-time origin chat (origin resolvable); a snapshot-verified surface has no live
+      # session platform evidence (UNKNOWN), so only origin-with-env-chat counts there.
+      case "${HERMES_SESSION_CHAT_ID:-}" in "") OWN_ORIGIN_OK="0";; *) OWN_ORIGIN_OK="1";; esac
+      OWN_PLATFORM="${HERMES_SESSION_PLATFORM:-}"
+      case "$OWN_PLATFORM" in *[[:space:]]*|*[!A-Za-z0-9._-]*) OWN_PLATFORM="";; esac
       OWN_CHAT_ID="$CAMPAIGN_CHAT_ID";;
     *) echo "REFUSED: unknown identity surface '$surface'"; exit 2;;
   esac
@@ -823,17 +844,19 @@ lenient = 0
 for ln in lines:
     if re.match(r"^\s{2,}[0-9a-fA-F]+ \[", ln):
         lenient += 1
-        m = re.match(r"^  ([0-9a-f]+) \[", ln)
+        m = re.match(r"^  ([0-9a-f]+) \[([^\]]*)\]", ln)
         if m:
             strict += 1
             if cur is not None: recs.append(cur)
-            cur = {"id": m.group(1), "name": "", "schedule": ""}
+            cur = {"id": m.group(1), "name": "", "schedule": "", "status": m.group(2).strip().lower()}
             continue
     if cur is None: continue
     m = re.match(r"^    Name:\s+(.*)$", ln)
     if m: cur["name"] = m.group(1).strip(); continue
     m = re.match(r"^    Schedule:\s+(.*)$", ln)
     if m: cur["schedule"] = m.group(1).strip(); continue
+    m = re.match(r"^    Deliver:\s+(.*)$", ln)
+    if m: cur["deliver"] = m.group(1).strip(); continue
 if cur is not None: recs.append(cur)
 # r2 H-1: BOTH drift classes are reachable now — (a) lenient candidate records but zero
 # strict parses (opener dialect drifted), (b) strict records whose Name/Schedule fields
@@ -878,8 +901,10 @@ for j in jobs:
     # (case-insensitive: sanitized to lowercase here, so the equality compare in the bash
     # classifier is case-proof by construction); paused/completed pass through, EVERYTHING else — unknown
     # statuses (error/cancelled/skipped), whitespace-bearing, unsafe — collapses to "other"
-    # (NOT present -> dormant direction at the classifier). Absent (host-table rows) keeps the
-    # pre-fix active shape — fc1-frozen.
+    # (NOT present -> dormant direction at the classifier). Absent keeps the pre-fix active
+    # shape — fc1-frozen (a JSON record with NO status key; a TABLE record now carries the
+    # REAL bracket status parsed by cron_list_normalized — REPAIR-3: the bracket is evidence,
+    # an absent KEY stays the pre-fix shape).
     st = j.get("status")
     st = "active" if st is None else str(st).strip().lower()
     if st not in ("active", "paused", "completed") or any(c in st for c in "|&;`$<>\\"): st = "other"
@@ -907,6 +932,47 @@ for j in jobs:
   fi
   return 0
 }
+# REPAIR-3 HIGH-2/MEDIUM — the ONE own-deliver applicability classifier, consumed by BOTH
+# surfaces (cron_arm_confirm's post-create confirmation AND reconcile_cron_state's survey).
+# classify_own_deliver <deliver-token> -> stdout: ok | unknown ; the CALLER maps the class:
+#   ok      the deliver target is verifiably THIS campaign's own channel:
+#             "" / "-"        the absent-field pre-fix shape (fc1-frozen: host-table rows
+#                             carry no deliver field — never downgraded, never upgraded);
+#             platform:<X>    with OWN_PLATFORM non-empty and X == OWN_PLATFORM (the campaign's
+#                             own channel class from the verified session identity);
+#             origin          ONLY when OWN_ORIGIN_OK=1 — THIS surface's verified session
+#                             identity IS the create-time origin chat of the arm's
+#                             `--deliver origin` jobs (identityGate: env chat == served pin /
+#                             verified pair route). "origin" resolved BY the host at fire time
+#                             to whatever chat created the job: without the verified
+#                             create-origin continuity on THIS surface it confirms NOTHING.
+#   unknown the addressee CANNOT be verified with the evidence available:
+#             platform:<X>    while OWN_PLATFORM is empty (absent HERMES_SESSION_PLATFORM —
+#                             the row may well be our own; absent evidence is not absence);
+#             origin          with no resolvable own target (cron wake / snapshot-only
+#                             detached: the surface itself cannot witness the origin).
+#           The caller emits the honest diagnostic verdict — NEVER a silent "present" and
+#           NEVER the dormant wording (an unverifiable addressee is not a paused job).
+# EVERYTHING else (dead-target, whitespace junk, platform:<foreign>, unknown tokens) is
+# INAPPLICABLE -> the caller keeps the dormant direction (fail-closed unchanged).
+classify_own_deliver() {  # classify_own_deliver <deliver-token> -> ok | unknown ("" = never: "-" reserved for absent)
+  local dl="$1"
+  case "$dl" in
+    ""|-) echo ok; return 0;;
+    origin)
+      [ "${OWN_ORIGIN_OK:-0}" = "1" ] && { echo ok; return 0; }
+      echo unknown; return 0;;
+    platform:*)
+      local p="${dl#platform:}"
+      if [ -n "${OWN_PLATFORM:-}" ] && [ "$p" = "$OWN_PLATFORM" ]; then echo ok; return 0; fi
+      # a SPECIFIC platform token with no own-platform evidence (or a mismatching one when
+      # evidence EXISTS) — mismatch with evidence is INAPPLICABLE (foreign channel), the
+      # pre-existing fail-closed rule; absence of evidence is UNKNOWN (honest diagnostic).
+      if [ -n "${OWN_PLATFORM:-}" ]; then return 1; fi
+      echo unknown; return 0;;
+    *) return 1;;   # dead-target / junk / foreign channel: inapplicable (dormant direction)
+  esac
+}
 cron_arm_confirm() {  # cron_arm_confirm <expected-name> -> 0 iff a cron list parse finds it ACTIVE-AND-ENABLED
   # ocr r3 low: EXACT name-field match — a substring match would let a sibling job whose name
   # embeds the token (…-return-1101-2 / …-return-1101-late) satisfy presence/confirmation.
@@ -929,17 +995,18 @@ cron_arm_confirm() {  # cron_arm_confirm <expected-name> -> 0 iff a cron list pa
   # ACTIVE-AND-ENABLED match (all compares case-insensitive) on an applicable deliver:
   #   enabled  $3: "1", or absent "-" (host-table rows carry no enabled field — pre-fix shape)
   #   status   $4: "active", or absent "-" (host-table rows)
-  #   deliver  $5: empty | "-" (absent, pre-fix shape) | the campaign's own channel class
-  #                (platform:<own platform>) are applicable; EVERYTHING else — "dead-target",
-  #                "other", any unknown status token — is NOT: dormant/DEGRADED direction.
+  #   deliver  $5: classify_own_deliver "ok" (""/"-" absent, the OWN platform: token, or the
+  #                arm's own origin form on a surface that witnesses it); EVERYTHING else —
+  #                "dead-target", foreign platform, UNKNOWN (unverifiable addressee) — is NOT
+  #                confirmable: dormant/DEGRADED direction (a confirmation never rests on an
+  #                unverifiable addressee).
   local f_en f_st f_dl
   f_en=$(printf '%s\n' "$found" | awk '{print $3}')
   f_st=$(printf '%s\n' "$found" | awk '{print $4}')
   f_dl=$(printf '%s\n' "$found" | awk '{print $5}')
-  local own_deliver="platform:${OWN_PLATFORM:-}"
   case "$f_en" in 1|-) ;; *) CRON_MATCH_CLASS="dormant"; return 7;; esac
   case "$f_st" in active|-) ;; *) CRON_MATCH_CLASS="dormant"; return 7;; esac
-  case "$f_dl" in ""|-|"$own_deliver") ;; *) CRON_MATCH_CLASS="dormant"; return 7;; esac
+  case "$(classify_own_deliver "$f_dl")" in ok) ;; *) CRON_MATCH_CLASS="dormant"; return 7;; esac
   # A9 M (ocr r6): strip id+name+enabled+status+deliver — the schedule is the LAST fields, so
   # a whole-ISO schedule renders space-separated and the old `awk '{print $3}'` truncated it
   # to the bare date (midnight), misclassifying a still-future one-shot as fired.
@@ -1160,6 +1227,15 @@ except Exception: print("clear")' "$CAMPAIGN_STATE_PATH" 2>/dev/null) || sp_paus
     [ "$sp_pause" = "held" ] && { echo "WATCHER: arm REFUSED operator-pause (STATE pause actor=operator stands — pause wins, never self-released)"; set -e; return 0; }
   fi
   WRAP="$SERVED/arm_watcher_wrapper.sh"
+  # REPAIR-3: an ALREADY-EXISTING DEFECTIVE wrapper ("-|-|" placeholder triplet inside) is
+  # NOT readiness — it would ERROR-exit within seconds. Refuse loudly BEFORE any arm (the
+  # check runs on EVERY path, present-wrapper and post-recovery alike): never re-instantiated
+  # blindly (the idempotent provisioner would keep the defective copy) and never armed-over.
+  # F4/guard order unchanged: ESTOP and operator pause were refused above.
+  if [ -f "$WRAP" ] && grep -q -- '-|-|-' "$WRAP" 2>/dev/null; then
+    echo "WATCHER: arm REFUSED wrapper-defective ($WRAP carries the '-'-'-' placeholder triplet — it ERROR-exits within seconds; run a FULL provision_served.sh provision <served> <run-tree> <writer-jsonl> <writer-handle> with the real handles (after removing the defective wrapper), or keep the watcher unarmed)"
+    set -e; return 0
+  fi
   if [ ! -f "$WRAP" ] || [ ! -r "$WRAP" ]; then
     # f1prov recovery: the wrapper is a PROVISION-TIME artifact, but a surface
     # provisioned BEFORE this contract (pre-F1 install) can still be upgraded by its
@@ -1171,21 +1247,61 @@ except Exception: print("clear")' "$CAMPAIGN_STATE_PATH" 2>/dev/null) || sp_paus
     # provisioner only ever writes THIS surface's served dir — it never auto-mutates
     # a foreign served dir (the reconcile of campaign A never provisions campaign B's
     # surface; the served dir here is the one THIS invocation was pinned to).
-    local PROV RT_JSONL RT_TREE PROV_OUT
+    # REPAIR-3 HIGH-1 — the recovery leg distinguishes THREE states; it NEVER instantiates
+    # the wrapper with a fictitious durable triplet and NEVER reports armed for a watcher
+    # whose checks cannot pass:
+    #   (a) NO WRITER DUTY on this surface — neither the served env nor an adjacent live
+    #       writer worktree yields a trustable watched target -> the honest no-duty verdict
+    #       (loud FYI; the arm is skipped, the wrapper is not instantiated);
+    #   (b) WRITER DUTY required but the durable triplet is absent/incomplete/untrustworthy
+    #       -> explicit REFUSED verdict naming the operator action (a full provision_served.sh
+    #       run with the real handles). "-"-fields are NOT "-"-semantics here: inside this
+    #       recovery decision a "-" triplet means "not provisioned", never "pure slice
+    #       watcher" (a wrapper instantiated -|-|- would ERROR-exit within seconds —
+    #       bounded_watcher treats "-" as a literal worktree path — and an in-reconcile
+    #       re-instantiation can never upgrade it: the provisioner is idempotent and never
+    #       re-instantiates an existing wrapper. The upgrade path is the FULL provisioner run
+    #       or the honest no-duty verdict, never this recovery arm).
+    #   (c) a VALID full triplet (trustable watched writer worktree + session jsonl + handle
+    #       evidence derivable from THIS surface's pins/environment) -> recovery provisions
+    #       with the REAL triplet and arms as today.
+    # An ALREADY-EXISTING defective wrapper ("-|-|" inside) is NOT readiness: the arm refuses
+    # it loudly (same operator action) — never re-instantiated blindly (idempotent
+    # provisioner), never armed-over.
+    local PROV RT_JSONL RT_TREE PROV_OUT WATCH_DUTY RT_HANDLE
     PROV="$(cd "$(dirname "$0")" && pwd -P)/provision_served.sh"
-    RT_TREE="-"; RT_JSONL="-"   # no durable writer triplet exists in the served surface: the "-" fields keep the wrapper a pure SLICE_TIMEOUT watcher (bounded_watcher semantics), upgradeable later by a full provision_served.sh run with real handles
-    if [ -x "$PROV" ] && [ -f "$SERVED/runtime.json" ]; then
-      # ARO_PROV_SKIP_HASHPIN: THIS invocation already holds the served single-flight
-      # lock AND verified its own SHA (verify_hash_record ran before the watcher leg) —
-      # a nested hash-pin would dead-lock on our own lock and refuse. The drift record
-      # is caller-owned on this path; the provisioner only asserts it exists.
-      if PROV_OUT=$(ARO_PROV_SKIP_HASHPIN=1 bash "$PROV" provision "$SERVED" "$RT_TREE" "$RT_JSONL" "-" 2>&1) && [ -f "$WRAP" ]; then
-        echo "WATCHER: wrapper provisioned by recovery (provision_served.sh; F1 surface was never provisioned — arm proceeds)"
+    # Writer-duty evidence, in priority order (all sources are pins/verifiable facts —
+    # ambient values never steer a pin):
+    #   1. the served chatkind_loop_instruction.md instantiation, when THIS controller wrote
+    #      the watched-worktree trio into it (a full provisioner run did — trustable);
+    #   2. the RECON_WATCH_RUN_TREE/RECON_WATCH_JSONL/RECON_WATCH_HANDLE served env pins
+    #      (a full provisioner surface records them in campaign-chat.env; read like every
+    #      pin — sourced from the served file only).
+    # Anything else: no trustable writer duty on THIS surface -> state (a).
+    RT_TREE=""; RT_JSONL=""; RT_HANDLE=""
+    if [ -f "$SERVED/campaign-chat.env" ]; then
+      RT_TREE=$(sed -n "s/^ARO_WATCH_RUN_TREE='\(.*\)'\$/\1/p" "$SERVED/campaign-chat.env" 2>/dev/null | head -1)
+      RT_JSONL=$(sed -n "s/^ARO_WATCH_WRITER_JSONL='\(.*\)'\$/\1/p" "$SERVED/campaign-chat.env" 2>/dev/null | head -1)
+      RT_HANDLE=$(sed -n "s/^ARO_WATCH_WRITER_HANDLE='\(.*\)'\$/\1/p" "$SERVED/campaign-chat.env" 2>/dev/null | head -1)
+    fi
+    WATCH_DUTY="none"
+    if [ -n "$RT_TREE" ] || [ -n "$RT_JSONL" ] || [ -n "$RT_HANDLE" ]; then
+      # SOME duty evidence exists — the full triplet is required (state b/c decision).
+      if [ -n "$RT_TREE" ] && [ -n "$RT_JSONL" ] && [ -n "$RT_HANDLE" ] \
+         && [ ! "${RT_TREE}" = "-" ] && [ ! "${RT_JSONL}" = "-" ] && [ ! "${RT_HANDLE}" = "-" ] \
+         && [ -d "$RT_TREE" ] && [ -d "$RT_TREE/.git" -o -f "$RT_TREE/.git" ] \
+         && [ -f "$RT_JSONL" ]; then
+        WATCH_DUTY="full"        # (c): trustable, complete, resolvable triplet
       else
-        echo "WATCHER: arm REFUSED wrapper-recovery-failed (provision_served.sh could not instantiate the wrapper — served pins/template missing; operator provisions per the START checklist)$( [ -n "${PROV_OUT:-}" ] && printf ' — %s' "$(printf '%s' "$PROV_OUT" | tail -1)")"
-        set -e; return 0
+        WATCH_DUTY="required"    # (b): duty present, triplet absent/incomplete/untrustworthy
       fi
-    else
+    fi
+    # (the defective-wrapper refusal ran ABOVE, before this branch — every path covered)
+    # REPAIR-3: the legacy byte-identical verdicts stand on the RECOVERY-INFEASIBLE surface
+    # (no provisioner/runtime.json — the pre-F1 shapes keep their exact lines; pair_ab
+    # legacy_no_refusal + the frozen no-refusal legs depend on them). The three-state
+    # classification applies on the FEASIBLE recovery surface only.
+    if [ ! -x "$PROV" ] || [ ! -f "$SERVED/runtime.json" ]; then
       if [ ! -f "$SERVED/watcher.pid" ]; then
         # NO pidfile AND no wrapper AND no recovery surface: the byte-identical legacy
         # FYI verdict stands (no arm attempt was possible; nothing refused).
@@ -1193,6 +1309,32 @@ except Exception: print("clear")' "$CAMPAIGN_STATE_PATH" 2>/dev/null) || sp_paus
       else
         echo "WATCHER: arm REFUSED watcher-env-missing (dead pidfile stands — no served arm_watcher_wrapper.sh to re-arm through; operator arms per the START checklist)"
       fi
+      set -e; return 0
+    fi
+    if [ "$WATCH_DUTY" = "none" ]; then
+      # (a) NO writer duty on a FEASIBLE recovery surface: the honest loud verdict — no arm
+      # attempt, no wrapper invented, no '-'-triplet instantiation.
+      if [ ! -f "$SERVED/watcher.pid" ]; then
+        echo "WATCHER: dead or pid-mismatch (walive=$walive wmatch=$wmatch) — no served arm_watcher_wrapper.sh and no writer duty derivable on this surface (no ARO_WATCH_* pins): pure slice-watcher duty NOT inferred — watcher surface not provisioned for a watched writer (operator FYI, not a controller send; a full provision_served.sh run with real handles arms the watched writer)"
+      else
+        echo "WATCHER: arm REFUSED watcher-env-missing (dead pidfile stands — no served arm_watcher_wrapper.sh to re-arm through and no writer duty derivable on this surface: no ARO_WATCH_* pins; operator arms per the START checklist)"
+      fi
+      set -e; return 0
+    fi
+    if [ "$WATCH_DUTY" = "required" ]; then
+      # (b) duty required, triplet untrustworthy: explicit REFUSED (never a doomed arm).
+      echo "WATCHER: arm REFUSED triplet-incomplete (writer duty required on this surface but the durable triplet is absent/incomplete/untrustworthy — run-tree/jsonl/handle: '${RT_TREE:-}'/'${RT_JSONL:-}'/'${RT_HANDLE:-}'; operator runs a FULL provision_served.sh provision <served> <run-tree> <writer-jsonl> <writer-handle>)"
+      set -e; return 0
+    fi
+    # (c) full valid triplet: recovery provisioning with the REAL handles.
+    # ARO_PROV_SKIP_HASHPIN: THIS invocation already holds the served single-flight
+    # lock AND verified its own SHA (verify_hash_record ran before the watcher leg) —
+    # a nested hash-pin would dead-lock on our own lock and refuse. The drift record
+    # is caller-owned on this path; the provisioner only asserts it exists.
+    if PROV_OUT=$(ARO_PROV_SKIP_HASHPIN=1 bash "$PROV" provision "$SERVED" "$RT_TREE" "$RT_JSONL" "$RT_HANDLE" 2>&1) && [ -f "$WRAP" ]; then
+      echo "WATCHER: wrapper provisioned by recovery (provision_served.sh; full durable triplet from the served pins — arm proceeds)"
+    else
+      echo "WATCHER: arm REFUSED wrapper-recovery-failed (provision_served.sh could not instantiate the wrapper — served pins/template missing; operator provisions per the START checklist)$( [ -n "${PROV_OUT:-}" ] && printf ' — %s' "$(printf '%s' "$PROV_OUT" | tail -1)")"
       set -e; return 0
     fi
   fi
@@ -1459,9 +1601,12 @@ rc_clear_after_fetch() {  # r2 leak-fix: post-fetch record removal — run after
 # cron-leg classification pass:
 #   absent  — nothing listed, or fired/completed rows removed/re-armed;
 #   dormant — a one-shot IS listed but disabled/paused/undeliverable (it never fires);
-#   present — active-and-enabled (a confirmed mechanism: never DEGRADED from the cron leg).
+#   unknown — a one-shot IS listed but its ADDRESSEE is unverifiable on this surface
+#             (REPAIR-3: origin without a witnessed create-origin, or a platform: token
+#             with no own-platform evidence — honest diagnostic, never present/dormant);
+#   present — active-and-enabled on a VERIFIED own addressee (never DEGRADED from the leg).
 # cron_chain_state_line prints the DEGRADED verdict (with the reason) when the state is
-# absent/dormant AND no live watcher (current pidfile probe — the WATCHER leg above may
+# absent/dormant/unknown AND no live watcher (current pidfile probe — the WATCHER leg above may
 # have just re-armed one, and that fresh mechanism is real) AND no active loop row. It is
 # wired at EVERY leg exit that can leave no mechanism: the dormant verdict, the failed
 # fired/completed removals, and the failed/unconfirmed live arm. A test-mode marker or a
@@ -1478,7 +1623,11 @@ cron_chain_state_line() {
   [ "$CRON_RETURN_STATE" != "present" ] || return 0
   [ "$W_LIVE" != "1" ] || return 0
   [ "$(row_state loop)" != "active" ] || return 0
-  if [ "$CRON_RETURN_STATE" = "dormant" ]; then
+  if [ "$CRON_RETURN_STATE" = "unknown" ]; then
+    # REPAIR-3: an UNVERIFIABLE-ADDRESSEE row is no confirmed mechanism — say degraded AND
+    # name the honest reason (never binned dormant, never counted present).
+    echo "CHAIN: DEGRADED — return one-shot addressee unverifiable on this surface (no confirmed mechanism), no active loop, no live watcher — autonomy degraded, operator return NOT scheduled"
+  elif [ "$CRON_RETURN_STATE" = "dormant" ]; then
     echo "CHAIN: DEGRADED — return one-shot dormant (paused/disabled; manual pause wins, no duplicate created), no active loop, no live watcher — autonomy degraded, operator return NOT scheduled"
   else
     echo "CHAIN: DEGRADED — no enabled return one-shot, no active loop, no live watcher — autonomy degraded, operator return NOT scheduled"
@@ -1604,22 +1753,54 @@ print("\n".join(out))' 2>/dev/null)
     # applicable deliver:
     #   enabled  $3: "1", or "-" (absent = host-table rows carry no enabled field, pre-fix shape)
     #   status   $4: "active", or "-" (absent, pre-fix shape); "completed" = already fired
-    #   deliver  $5: empty | "-" (absent, pre-fix shape) | platform:<own platform> (the
-    #                campaign's OWN channel class from the session env) are applicable;
-    #                EVERYTHING else — "dead-target", "other", unknown status tokens — is NOT:
+    #   deliver  $5: classify_own_deliver — ""/"-" (absent, pre-fix shape), platform:<own
+    #                platform>, or the arm's `origin` form ON A SURFACE THAT WITNESSES the
+    #                create-origin (REPAIR-3 HIGH-2: deliver=origin is the form THIS
+    #                controller's own arm creates; verified via OWN_ORIGIN_OK, never on name
+    #                alone). A SPECIFIC platform token with NO own-platform evidence, or
+    #                origin with no resolvable own target, is UNKNOWN — the honest diagnostic
+    #                verdict below, NEVER a silent present and NEVER the dormant wording
+    #                (REPAIR-3 MEDIUM: absent HERMES_SESSION_PLATFORM is missing evidence,
+    #                not a match-nothing "platform:" token). EVERYTHING else — "dead-target",
+    #                foreign platform with evidence, unknown tokens — stays INAPPLICABLE:
     #                dormant/DEGRADED direction (fail-open hole closed).
     local f_en f_st f_dl
     f_en=$(printf '%s\n' "$found" | awk '{print $3}')
     f_st=$(printf '%s\n' "$found" | awk '{print $4}')
     f_dl=$(printf '%s\n' "$found" | awk '{print $5}')
-    local own_deliver="platform:${OWN_PLATFORM:-}"
-    if [ "$f_en" != "1" ] && [ "$f_en" != "-" ]; then
+    CRON_ADDR_CLASS=$(classify_own_deliver "$f_dl"); CRON_ADDR_CLASS="${CRON_ADDR_CLASS:-inapplicable}"
+    # REPAIR-3 (table fallback): the table grammar historically LOST the deliver/enabled/
+    # status fields. cron_list_normalized now recovers the REAL bracket status (and a
+    # Deliver: line when a grammar carries one), but a row whose bracket is NOT [active]
+    # can never confirm an applicable addressee on this surface: emit the honest diagnostic
+    # — no silent "present", no dormant-bin wording (REPAIR-3 gate red_b3). A bracket-active
+    # absent-deliver row keeps the fc1-frozen pre-fix applicable shape (present verdict,
+    # amended below with the loud addressee caveat).
+    if [ "$HERMES_JSON_MODE" = "table" ] && [ "$f_dl" = "-" ] && [ "$f_st" != "active" ] && [ "$f_st" != "-" ]; then
+      CRON_ADDR_CLASS="unknown"; CRON_ADDR_WHY="table surface lost the deliver field and the listed status is '$f_st' — the addressee cannot be confirmed (row never fires as listed either)"
+    fi
+    if [ "$CRON_ADDR_CLASS" = "unknown" ]; then
+      # REPAIR-3: the addressee cannot be verified on this surface — honest diagnostic, no
+      # mechanism claim either way. The chain verdict (below) says DEGRADED: no CONFIRMED
+      # return mechanism exists when the addressee is unproven.
+      CRON_RETURN_STATE="unknown"
+      case "${CRON_ADDR_WHY:-}" in
+        "") case "$f_dl" in
+              origin) CRON_ADDR_WHY="deliver=origin with no resolvable own target — the cron wake cannot witness the create-origin";;
+              *) CRON_ADDR_WHY="deliver=$f_dl with no own-platform evidence (HERMES_SESSION_PLATFORM absent) — the row may be our own; the surface cannot prove it";;
+            esac;;
+      esac
+      rc_clear_after_fetch   # the survey fetch published a record — this exit never reaches the sweep window
+      echo "CRON: return one-shot listed but ADDRESSEE UNVERIFIABLE on this surface ($CRON_ADDR_WHY) — no silent present, no dormant bin, no duplicate create; the session-surface reconcile (the arm's own identity) is the verifier"
+      cron_chain_state_line
+      set -e; return 0
+    elif [ "$CRON_ADDR_CLASS" != "ok" ]; then
+      CRON_RETURN_STATE="dormant"
+    elif [ "$f_en" != "1" ] && [ "$f_en" != "-" ]; then
       CRON_RETURN_STATE="dormant"
     elif [ "$f_st" = "completed" ]; then
       CRON_RETURN_STATE="completed"
     elif [ "$f_st" != "active" ] && [ "$f_st" != "-" ]; then
-      CRON_RETURN_STATE="dormant"
-    elif [ "$f_dl" != "" ] && [ "$f_dl" != "-" ] && [ "$f_dl" != "$own_deliver" ]; then
       CRON_RETURN_STATE="dormant"
     fi
     # A9 M (ocr r6): full schedule token (strip only id+name) — a space-separated ISO schedule
@@ -1672,14 +1853,22 @@ print("\n".join(out))' 2>/dev/null)
       fi
       echo "CRON: 11:01 return one-shot COMPLETED — treated as absent, re-arming (dir 19)"
     else
-      # ACTIVE-AND-ENABLED on an applicable schedule: present (unchanged verdict — the
-      # frozen fc1 needle "11:01 return one-shot present" stays intact).
+      # ACTIVE-AND-ENABLED on an applicable schedule: present (the frozen fc1 needle
+      # "11:01 return one-shot present" stays intact).
       # Legacy one-shot rows (M-3) feed this classifier as six-field rows now: a legacy
       # row's synthetic state tokens can never equal 0|paused|completed|dead-target, so a
       # legacy row classifies active-and-enabled and exits here unchanged.
+      # REPAIR-3 (table fallback honesty): on the TABLE surface with an absent deliver
+      # field the addressee is NOT confirmed by this verdict — the caveat rides the line
+      # loudly (the fc1 pre-fix applicable shape stands, never a silent confirm).
       CRON_RETURN_STATE="present"
       rc_clear_after_fetch   # r2 leak-fix: the survey fetch published a record — PRESENT exits before the verdict-window clear and sweep ever run
-      echo "CRON: 11:01 return one-shot present ($found)"; set -e; return 0
+      if [ "$HERMES_JSON_MODE" = "table" ] && [ "$f_dl" = "-" ]; then
+        echo "CRON: 11:01 return one-shot present ($found) — deliver field ABSENT on this table surface: addressee unconfirmed (pre-fix shape; the session/JSON surface is the addressee verifier)"
+      else
+        echo "CRON: 11:01 return one-shot present ($found)"
+      fi
+      set -e; return 0
     fi
   fi
   # r2 H-1/M-1: the survey verdict names its fault class; a FAULTed survey exits fail-closed

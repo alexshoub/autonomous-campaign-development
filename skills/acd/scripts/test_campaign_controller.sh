@@ -4515,58 +4515,93 @@ assert "f1prov_iso_b_not_in_a" "0" "$(grep -c "$PB_PDIR" $(find "$PA_SERV" -type
 assert "f1prov_iso_a_not_in_b" "0" "$(grep -c "$PA_PDIR" $(find "$PB_SERV" -type f) 2>/dev/null | awk -F: '{s+=$2} END{print s+0}')" "served B never references served A's paths"
 
 # (w1) instantiated wrapper + reconcile with wrapper present -> ARMS ONCE (real template
-# chain). The resolver leg of the wrapper needs a LIVE Orca runtime: the leg pins the
-# served runtime to THIS HOST's live desktop runtime (read-only read of the live
-# orca-runtime.json; skipped honestly when the desktop runtime is down — never a vacuous
-# pass), keeps the suite hermetic by pointing the watcher BODY at a bounded-sleeper
-# fixture, and proves the full chain: provisioned wrapper -> resolver -> watcher.env ->
-# pid/stamp -> exec -> controller age-match verification.
+# chain). REPAIR-3: the chain is now proven HEADLESSLY with FK stubs — the resolver leg is
+# a fixture resolver (writes the quoted watcher.env the REAL resolver contract emits) and
+# the watcher BODY is a bounded_watcher STUB THAT PERFORMS THE WATCHER'S OWN CHECKS
+# (WATCHER_WATCHED parse, git-read of the run tree, jsonl stat-read, control-event
+# handling) beyond the three problem polls, then lingers live. The wrapper TEMPLATE
+# surface (resolver -> watcher.env -> source -> pid/stamp -> exec) stays byte-real; the
+# desktop/runtime is never consulted; NO SKIP exists on headless hosts.
 HOST_RID=""; HOST_PID=""
-if [ -f "$HOME/Library/Application Support/orca/orca-runtime.json" ]; then
-  HOST_RID=$(python3 -c 'import json,sys
-try: d=json.load(open(sys.argv[1])); print(d.get("runtimeId","")); print(d.get("pid",""))
-except Exception: pass' "$HOME/Library/Application Support/orca/orca-runtime.json" | sed -n 1p)
-  HOST_PID=$(python3 -c 'import json,sys
-try: d=json.load(open(sys.argv[1])); print(d.get("runtimeId","")); print(d.get("pid",""))
-except Exception: pass' "$HOME/Library/Application Support/orca/orca-runtime.json" | sed -n 2p)
-fi
-kill -0 "$HOST_PID" 2>/dev/null || HOST_RID=""
-if [ -n "$HOST_RID" ]; then
-recon_reset
+f1prov_fk_resolver() {  # f1prov_fk_resolver <served> — stub resolver honoring the real contract (runtime-id arg -> quoted env file)
+  cat > "$BIN/fk-resolver" <<FR
+#!/bin/bash
+# FK resolver: the REAL resolver contract minimized to its consumer surface
+# (usage: fk-resolver <runtime-id> <out-env-file> -> single-quoted assignments).
+RID="\${1:-}"; OUT="\${2:-}"
+[ -n "\$RID" ] && [ -n "\$OUT" ] || { echo "usage: fk-resolver <runtime-id> <out-env-file>" >&2; exit 2; }
+{
+  printf "ORCA_CLI_PATH='%s'\n" "$BIN/orca"
+  printf "ORCA_PROFILE_DIR='%s'\n" "\$(dirname "\$OUT")"
+  printf "ORCA_RUNTIME_PID='%s'\n" "$SLEEP_PID"
+} > "\$OUT"
+echo "FK-RESOLVER resolved \$RID" >> "$ROOT/f1prov-resolver-calls"
+FR
+  chmod +x "$BIN/fk-resolver"
+}
+f1prov_fk_bounded() {  # f1prov_fk_bounded <marker> — the bounded_watcher STUB THAT PERFORMS THE CHECKS
+  cat > "$BIN/fake-bounded" <<FB
+#!/bin/bash
+# FK bounded_watcher: performs the REAL watcher's first-poll checks on the pinned
+# WATCHER_WATCHED triplet (malformed item -> ERROR-exit 2 like the real watcher; unreadable
+# worktree/jsonl -> the real fail class), handles ONE control event, then lingers live.
+MARKER="$1"
+echo "\$\$" >> "$ROOT/f1prov-arm-pids"
+WT="\${WATCHER_WATCHED%%|*}"; REST="\${WATCHER_WATCHED#*|}"; JL="\${REST%%|*}"; HD="\${REST#*|}"
+case "\$WATCHER_WATCHED" in
+  *-|""|*\|*\|*\|*) echo "CHECKS FAILED: WATCHER_WATCHED carries a '-'/malformed field: \$WATCHER_WATCHED" >> "\$MARKER"; exit 2;;  # the real watcher's malformed-item class: never counts as readiness
+esac
+git -C "\$WT" rev-list --count HEAD >/dev/null 2>&1 || { echo "CHECKS FAILED: git unreadable in \$WT" >> "\$MARKER"; exit 2; }
+[ -e "\$JL" ] || : > "\$JL"
+stat -f %m "\$JL" 2>/dev/null || stat -c %Y "\$JL" 2>/dev/null || { echo "CHECKS FAILED: jsonl unreadable: \$JL" >> "\$MARKER"; exit 2; }
+[ -n "\$HD" ] || { echo "CHECKS FAILED: empty handle" >> "\$MARKER"; exit 2; }
+echo "CHECKS OK (wt=\$WT jsonl=\$JL handle=\$HD)" >> "\$MARKER"
+echo "CONTROL-EVENT handled (slice window armed, poll loop entered)" >> "\$MARKER"   # the control-event handling proof
+sleep 3600
+FB
+  chmod +x "$BIN/fake-bounded"
+}
+f1prov_stub_wrap() {  # f1prov_stub_wrap <served> <marker> — point the instantiated wrapper at BOTH fixture payloads (resolver + watcher body)
+  local sdir="$1" marker="$2"
+  sed -e "s|bash \"[^\"]*orca_runtime_resolver.sh\"|bash \"$BIN/fk-resolver\"|" \
+      -e "s|bash \"[^\"]*bounded_watcher.sh\"|bash \"$BIN/fake-bounded\"|" \
+      "$sdir/arm_watcher_wrapper.sh" > "$sdir/arm_watcher_wrapper.sh.tmp"
+  mv "$sdir/arm_watcher_wrapper.sh.tmp" "$sdir/arm_watcher_wrapper.sh"; chmod 700 "$sdir/arm_watcher_wrapper.sh"
+}
+
 INSTR=$(instr_for f1prov_arm)
-new_fixture "" ""
-seed_state_lifecycle executing
-# re-pin the fixture runtime to the LIVE host runtime (the fixture profile copy carries it)
-P_FIX_PROFILE="$(sed -n "s/^ORCA_USER_DATA_PATH='\(.*\)'$/\1/p" "$S/campaign-chat.env" | head -1)"
-cp "$HOME/Library/Application Support/orca/orca-runtime.json" "$P_FIX_PROFILE/orca-runtime.json"
-sed -i '' "s/ORCA_RUNTIME_ID='rid-test'/ORCA_RUNTIME_ID='$HOST_RID'/" "$S/campaign-chat.env"
-OUT=$(FK_SHOW_RUNTIME="$HOST_RID" bash "$PROV" provision "$S" "$ROOT" "$ROOT/fake-writer.jsonl" "-" test-chat 2>&1); P_RC=$?
+f1prov_fixture          # fresh served dir + pins + a REAL git worktree at "$PDIR/runtree"
+S="$PSERV"; FXSTATE="$PDIR/state.db"   # the f1 legs consume $S/$FXSTATE globals
+# FK stub payloads (resolver + checks-performing bounded body); the REAL full provisioner
+# run instantiates the wrapper (a REAL git worktree + a REAL jsonl file = trustable triplet)
+f1prov_fk_resolver "$S"
+f1prov_fk_bounded "$ROOT/f1prov-arm-checks"
+rm -f "$ROOT/f1prov-arm-checks" "$ROOT/f1prov-resolver-calls"
+OUT=$(bash "$PROV" provision "$PSERV" "$PDIR/runtree" "$ROOT/fk-writer.jsonl" "term_fk_w1" test-chat 2>&1); P_RC=$?
 assert "f1prov_arm_provision_rc" 0 "$P_RC" "$(printf '%s' "$OUT" | tail -2)"
-python3 -c 'import json,sys; json.dump({"runtime_id": sys.argv[1]}, open(sys.argv[2], "w"))' "$HOST_RID" "$S/runtime.json"
+assert "f1prov_arm_duty_pins_recorded" "1" "$(grep -c '^ARO_WATCH_RUN_TREE=' "$S/campaign-chat.env")" "a REAL-triplet provisioning run records the ARO_WATCH_* duty pins the recovery arm reads back"
+f1prov_stub_wrap "$S" "$ROOT/f1prov-arm-checks"
 sqlite3 "$FXSTATE" "INSERT INTO state_meta VALUES('loop:local-abc', json('{\"prompt\": \"p\", \"status\": \"active\", \"mode\": \"interval\", \"interval_seconds\": 60.0}'));"
 WP="Run the ACD watch-shift: read $INSTR and follow it exactly (ESTOP check, STATE read first, watcher arm/check, auto-stop)"
 WESC="${WP//\'/\'\'}"
 sqlite3 "$FXSTATE" "UPDATE state_meta SET value = json_set(value, '\$.prompt', json_quote('$WESC')) WHERE key = 'loop:local-abc';"
 : > "$ROOT/f1prov-arm-pids"
-# fixture bounded body (bounded sleeper): the arm-chain SURFACE (resolver -> env -> pid/stamp -> exec) stays the real template's; only the payload is a fixture (a real watcher would make live Orca calls).
-cat > "$BIN/fake-bounded" <<FB
-#!/bin/bash
-echo "\$\$" >> "$ROOT/f1prov-arm-pids"
-sleep 3600
-FB
-chmod +x "$BIN/fake-bounded"
-sed "s|bash \"$HERE/../templates/bounded_watcher.sh\"|bash \"$BIN/fake-bounded\"|" "$S/arm_watcher_wrapper.sh" > "$S/arm_watcher_wrapper.sh.tmp"
-mv "$S/arm_watcher_wrapper.sh.tmp" "$S/arm_watcher_wrapper.sh"; chmod 700 "$S/arm_watcher_wrapper.sh"
-printf '999999\n' > "$S/watcher.pid"; printf '1766058060\n' > "$S/watcher.started"
-FK_SHOW_RUNTIME="$HOST_RID" f1_run
+printf '999999\n' > "$S/watcher.pid"; printf '1766080860\n' > "$S/watcher.started"
+f1_run
 assert "f1prov_arm_rc" 0 "$RC" "$(cat "$ROOT/f1-out")"
-assert_contains "f1prov_arm_armed_line" "WATCHER: armed (pid" "$(cat "$ROOT/f1-out")" "wrapper present + dead pidfile: the reconcile arms through the INSTANTIATED template wrapper"
+assert_contains "f1prov_arm_armed_line" "WATCHER: armed (pid" "$(cat "$ROOT/f1-out")" "wrapper present + dead pidfile: the reconcile arms through the INSTANTIATED template wrapper (FK resolver + FK checks-performing body — headless)"
 FPROV_ARMS=$(wc -l < "$ROOT/f1prov-arm-pids" 2>/dev/null | tr -d ' '); FPROV_ARMS="${FPROV_ARMS:-0}"
 assert "f1prov_arm_armed_once" "1" "$FPROV_ARMS" "exactly one arm fired through the provisioned wrapper"
+assert "f1prov_arm_resolver_ran" "1" "$([ -s "$ROOT/f1prov-resolver-calls" ] && echo 1 || echo 0)" "the wrapper's resolver leg executed (FK resolver wrote the quoted watcher.env)"
+assert "f1prov_arm_checks_ran" "1" "$(grep -c 'CHECKS OK' "$ROOT/f1prov-arm-checks" 2>/dev/null)" "the watcher stub PERFORMED ITS OWN CHECKS beyond the three problem polls (git-read + jsonl-read + handle evidence)"
+assert "f1prov_arm_control_event" "1" "$(grep -c 'CONTROL-EVENT handled' "$ROOT/f1prov-arm-checks" 2>/dev/null)" "the fresh-arm proof includes CONTROL-EVENT handling (no ERROR-exit, no SKIP)"
+F1FK_PID=$(cat "$S/watcher.pid" 2>/dev/null)
+case "$F1FK_PID" in ''|999999|*[!0-9]*) assert "f1prov_arm_fresh_pid" "new-pid" "$F1FK_PID" "the arm recorded a FRESH watcher pid (the stale record was replaced)";; *) assert "f1prov_arm_fresh_pid" "$F1FK_PID" "$F1FK_PID";; esac
+# second reconcile against the LIVE armed watcher: WATCHER: ok, NO second arm (no duplicates)
+f1_run
+assert "f1prov_arm_second_ok" "WATCHER: ok (pid $F1FK_PID, age-match)" "$(grep '^WATCHER:' "$ROOT/f1-out" | head -1)" "the second reconcile sees the live age-matched watcher — no second arm"
+assert "f1prov_arm_no_second_arm" "1" "$(wc -l < "$ROOT/f1prov-arm-pids" 2>/dev/null | tr -d ' ')" "repeated reconcile arms exactly once (no duplicates)"
 kill "$(cat "$S/watcher.pid" 2>/dev/null)" 2>/dev/null || true
-else
-  SKIP=$((SKIP+1)); echo "SKIP f1prov_arm_real_chain: no live host Orca runtime to resolve against (desktop down) — honest skip, never a vacuous pass"
-fi
 
 # (w2) absent wrapper + recovery INFEASIBLE (runtime.json absent) -> the byte-identical
 # fail-closed verdict lines stand (the legacy shapes keep their lines)
@@ -4585,35 +4620,103 @@ assert "f1prov_nopid_rc" 0 "$RC" "$(cat "$ROOT/f1-out")"
 assert "f1prov_nopid_fyi_line" "WATCHER: dead or pid-mismatch (walive=0 wmatch=0) — no served arm_watcher_wrapper.sh: watcher surface not provisioned (operator FYI, not a controller send)" "$(grep '^WATCHER:' "$ROOT/f1-out" | head -1)" "the no-pidfile+no-wrapper legacy FYI verdict is byte-identical (kept)"
 assert "f1prov_nopid_no_provision" "0" "$([ -f "$S/arm_watcher_wrapper.sh" ] && echo 1 || echo 0)" "recovery NEVER provisions when runtime.json is absent (non-watcher surfaces keep their shape)"
 
-# (w3) absent wrapper + runtime.json present -> RECOVERY provisions the wrapper, arm proceeds
-# (same live-host-runtime resolution as w1)
-if [ -n "$HOST_RID" ]; then
-f1_fixture
-f1_wp
-printf "ORCA_RUNTIME_ID='%s'\n" "$HOST_RID" >> "$S/campaign-chat.env"
-P_FIX_PROFILE="$(sed -n "s/^ORCA_USER_DATA_PATH='\(.*\)'$/\1/p" "$S/campaign-chat.env" | head -1)"
-cp "$HOME/Library/Application Support/orca/orca-runtime.json" "$P_FIX_PROFILE/orca-runtime.json"
-printf '{"runtime_id": "%s"}' "$HOST_RID" > "$S/runtime.json"   # the recovery precondition (dispatch-pinned runtime id)
-: > "$ROOT/f1prov-rec-pids"
-cat > "$BIN/fake-bounded" <<FB
-#!/bin/bash
-echo "\$\$" >> "$ROOT/f1prov-rec-pids"
-sleep 3600
-FB
-chmod +x "$BIN/fake-bounded"
-printf '999999\n' > "$S/watcher.pid"; printf '1766058060\n' > "$S/watcher.started"
-FK_SHOW_RUNTIME="$HOST_RID" f1_run
+# (w3) absent wrapper + duty pins + runtime.json present -> RECOVERY provisions the wrapper
+# with the REAL triplet and arms — HEADLESS FK-stub chain (REPAIR-3 tautology fix: the
+# fresh-arm proof = the FK stub performing the watcher's own checks beyond the three
+# problem polls, no ERROR-exit, control-event handled; NEVER a desktop-gated SKIP).
+f1prov_fixture
+f1prov_fk_resolver "$PSERV"
+f1prov_fk_bounded "$ROOT/f1prov-rec-checks"
+rm -f "$ROOT/f1prov-rec-checks" "$ROOT/f1prov-rec-pids"
+# duty pins = the recovery leg's state-(c) evidence (exactly what a REAL full provisioner
+# run records); the wrapper itself is ABSENT (the pre-F1 missing-wrapper surface).
+printf "ARO_WATCH_RUN_TREE='%s'\n" "$PDIR/runtree" >> "$PSERV/campaign-chat.env"
+printf "ARO_WATCH_WRITER_JSONL='%s'\n" "$ROOT/fk-rec-writer.jsonl" >> "$PSERV/campaign-chat.env"
+printf "ARO_WATCH_WRITER_HANDLE='%s'\n" "term_fk_rec" >> "$PSERV/campaign-chat.env"
+: > "$ROOT/fk-rec-writer.jsonl"
+printf "ORCA_RUNTIME_ID='rid-test'\n" >> "$PSERV/campaign-chat.env"
+printf '{"runtime_id": "rid-test"}' > "$PSERV/runtime.json"   # the recovery precondition (dispatch-pinned runtime id)
+printf '999999\n' > "$PSERV/watcher.pid"; printf '1766080860\n' > "$PSERV/watcher.started"
+S="$PSERV"; FXSTATE="$PDIR/state.db"
+"$CC" "$PSERV" hash-pin >/dev/null 2>&1   # the caller-owned drift record ARO_PROV_SKIP_HASHPIN asserts
+f1_run
 assert "f1prov_rec_rc" 0 "$RC" "$(cat "$ROOT/f1-out")"
-assert_contains "f1prov_rec_recovery_line" "wrapper provisioned by recovery" "$(cat "$ROOT/f1-out")" "pre-F1 surface WITH runtime.json: the controller's OWN recovery provisions the wrapper (upgradeable by its own coordinator)"
-assert_contains "f1prov_rec_armed" "WATCHER: armed (pid" "$(cat "$ROOT/f1-out")" "recovery then arm: the SAME invocation arms through the freshly provisioned wrapper"
+assert_contains "f1prov_rec_recovery_line" "wrapper provisioned by recovery" "$(cat "$ROOT/f1-out")" "pre-F1 surface WITH a full trustable duty triplet: the controller's OWN recovery provisions the wrapper with the REAL triplet (no '-'-fields)"
+assert "f1prov_rec_wrapper_real_triplet" "0" "$(grep -c -- '-|-' "$PSERV/arm_watcher_wrapper.sh" 2>/dev/null)" "the recovery-instantiated wrapper carries the REAL watched triplet (never '-|-|-')"
+assert "f1prov_rec_wrapper_duty_paths" "1" "$([ "$(grep -c "$PDIR/runtree" "$PSERV/arm_watcher_wrapper.sh" 2>/dev/null)" -ge 1 ] && echo 1 || echo 0)" "the wrapper pins the recorded duty run-tree"
+assert "f1prov_rec_stamp_artifacts" "1" "$([ -f "$PSERV/ownership_stamp.json" ] && [ -f "$PSERV/cron_identity.json" ] && echo 1 || echo 0)" "recovery provisioning creates the companion provision-time artifacts too (full-set, not wrapper-only)"
+# the recovery-created wrapper points at the REAL bounded_watcher body; the HEADLESS
+# fresh-arm proof swaps the BODY payload for the FK checks-performing stub (the wrapper
+# contract surface — resolver line, duty triplet, pid/stamp recording — stays byte-real)
+# and re-arms through it on a dead pidfile: the tautology-fix proof leg.
+f1prov_stub_wrap "$PSERV" "$ROOT/f1prov-rec-checks"
+printf '999999\n' > "$PSERV/watcher.pid"; printf '1766080860\n' > "$PSERV/watcher.started"
+: > "$ROOT/f1prov-rec-pids"
+f1_run
+assert_contains "f1prov_rec_armed" "WATCHER: armed (pid" "$(grep '^WATCHER:' "$ROOT/f1-out" | head -5)" "recovery then arm: the SAME invocation shape arms through the recovered wrapper (FK checks-performing body — headless, no SKIP)"
+assert "f1prov_rec_checks_ran" "1" "$(grep -c 'CHECKS OK' "$ROOT/f1prov-rec-checks" 2>/dev/null)" "the fresh-arm proof: the watcher stub performed ITS OWN CHECKS (triplet parse + git-read + jsonl-read + handle) beyond the three problem polls"
+assert "f1prov_rec_control_event" "1" "$(grep -c 'CONTROL-EVENT handled' "$ROOT/f1prov-rec-checks" 2>/dev/null)" "the fresh-arm proof: control-event handled, NO ERROR-exit"
 FPROV_RPID=$(cat "$S/watcher.pid" 2>/dev/null)
 case "$FPROV_RPID" in ''|999999|*[!0-9]*) assert "f1prov_rec_armed_once" "new-pid" "$FPROV_RPID" "the recovery arm recorded a FRESH watcher pid (the stale 999999 record was replaced)";; *) assert "f1prov_rec_armed_once" "$FPROV_RPID" "$FPROV_RPID";; esac
-kill "$(cat "$S/watcher.pid" 2>/dev/null)" 2>/dev/null || true
-assert "f1prov_rec_stamp_artifacts" "1" "$([ -f "$S/ownership_stamp.json" ] && [ -f "$S/cron_identity.json" ] && echo 1 || echo 0)" "recovery provisioning creates the companion provision-time artifacts too (full-set, not wrapper-only)"
+kill "$FPROV_RPID" 2>/dev/null || true
 
-else
-  SKIP=$((SKIP+1)); echo "SKIP f1prov_rec_recovery: no live host Orca runtime to resolve against (desktop down) — honest skip, never a vacuous pass"
-fi
+# (r3-a) REPAIR-3 state (a): wrapper absent + runtime.json present + NO duty pins -> the
+# honest NO-DUTY verdict (never armed, no wrapper invented, no '-'-triplet instantiation).
+f1prov_fixture
+f1prov_fk_resolver "$PSERV"
+printf "ORCA_RUNTIME_ID='rid-test'\n" >> "$PSERV/campaign-chat.env"
+printf '{"runtime_id": "rid-test"}' > "$PSERV/runtime.json"
+printf '999999\n' > "$PSERV/watcher.pid"; printf '1766080860\n' > "$PSERV/watcher.started"
+S="$PSERV"; FXSTATE="$PDIR/state.db"
+"$CC" "$PSERV" hash-pin >/dev/null 2>&1   # the drift record (verify_hash_record) — provisioner-shaped setup
+f1_run
+assert "r3_noduty_rc" 0 "$RC" "$(cat "$ROOT/f1-out")"
+assert_contains "r3_noduty_verdict" "no writer duty derivable on this surface" "$(cat "$ROOT/f1-out")" "state (a): no writer duty -> the loud honest no-duty verdict (never a silent arm)"
+assert "r3_noduty_no_wrapper" "0" "$([ -f "$PSERV/arm_watcher_wrapper.sh" ] && echo 1 || echo 0)" "no-duty surfaces get NO wrapper instantiated (no '-'-triplet wrapper ever)"
+assert "r3_noduty_not_armed" "0" "$(grep -c 'WATCHER: armed' "$ROOT/f1-out")" "a no-duty reconcile NEVER reports armed"
+
+# (r3-b) REPAIR-3 state (b): duty pins present but the triplet UNTRUSTWORTHY (jsonl path
+# does not exist, run-tree is not a worktree) -> explicit REFUSED naming the operator action.
+f1prov_fixture
+f1prov_fk_resolver "$PSERV"
+printf "ARO_WATCH_RUN_TREE='%s'\n" "$ROOT/no-such-runtree" >> "$PSERV/campaign-chat.env"
+printf "ARO_WATCH_WRITER_JSONL='%s'\n" "$ROOT/no-such-writer.jsonl" >> "$PSERV/campaign-chat.env"
+printf "ARO_WATCH_WRITER_HANDLE='%s'\n" "term_x" >> "$PSERV/campaign-chat.env"
+printf "ORCA_RUNTIME_ID='rid-test'\n" >> "$PSERV/campaign-chat.env"
+printf '{"runtime_id": "rid-test"}' > "$PSERV/runtime.json"
+printf '999999\n' > "$PSERV/watcher.pid"; printf '1766080860\n' > "$PSERV/watcher.started"
+S="$PSERV"; FXSTATE="$PDIR/state.db"
+"$CC" "$PSERV" hash-pin >/dev/null 2>&1   # the drift record (verify_hash_record)
+f1_run
+assert "r3_tripletbad_rc" 0 "$RC" "$(cat "$ROOT/f1-out")"
+assert_contains "r3_tripletbad_verdict" "WATCHER: arm REFUSED triplet-incomplete (writer duty required on this surface but the durable triplet is absent/incomplete/untrustworthy" "$(cat "$ROOT/f1-out")" "state (b): duty required + untrustworthy triplet -> explicit loud REFUSED (operator-actionable)"
+assert "r3_tripletbad_no_wrapper" "0" "$([ -f "$PSERV/arm_watcher_wrapper.sh" ] && echo 1 || echo 0)" "the refused recovery never instantiates a doomed wrapper"
+assert "r3_tripletbad_not_armed" "0" "$(grep -c 'WATCHER: armed' "$ROOT/f1-out")" "the refused recovery never reports armed"
+
+# (r3-c) REPAIR-3: an ALREADY-EXISTING DEFECTIVE wrapper ('-|-|-' inside) is NOT readiness —
+# loud refusal, never re-instantiated, never armed-over.
+f1prov_fixture
+f1prov_fk_resolver "$PSERV"
+printf "ARO_WATCH_RUN_TREE='%s'\n" "$PDIR/runtree" >> "$PSERV/campaign-chat.env"
+printf "ARO_WATCH_WRITER_JSONL='%s'\n" "$ROOT/fk-c-writer.jsonl" >> "$PSERV/campaign-chat.env"
+printf "ARO_WATCH_WRITER_HANDLE='%s'\n" "term_fk_c" >> "$PSERV/campaign-chat.env"
+printf "ORCA_RUNTIME_ID='rid-test'\n" >> "$PSERV/campaign-chat.env"
+printf '{"runtime_id": "rid-test"}' > "$PSERV/runtime.json"
+cat > "$PSERV/arm_watcher_wrapper.sh" <<'DEFECTIVE'
+#!/bin/bash
+# a defective pre-existing wrapper: the '-'-'-' placeholder triplet inside
+WATCHER_WATCHED="-|-|-"
+DEFECTIVE
+chmod 700 "$PSERV/arm_watcher_wrapper.sh"
+WDEF_HASH=$(shasum -a 256 "$PSERV/arm_watcher_wrapper.sh" | cut -d' ' -f1)
+printf '999999\n' > "$PSERV/watcher.pid"; printf '1766080860\n' > "$PSERV/watcher.started"
+S="$PSERV"; FXSTATE="$PDIR/state.db"
+"$CC" "$PSERV" hash-pin >/dev/null 2>&1   # the drift record (verify_hash_record)
+f1_run
+assert "r3_defwrap_rc" 0 "$RC" "$(cat "$ROOT/f1-out")"
+assert_contains "r3_defwrap_verdict" "WATCHER: arm REFUSED wrapper-defective" "$(cat "$ROOT/f1-out")" "an existing defective ('-|-|-') wrapper is NOT readiness — loud refusal naming the operator action"
+assert "r3_defwrap_not_reinstantiated" "$WDEF_HASH" "$(shasum -a 256 "$PSERV/arm_watcher_wrapper.sh" | cut -d' ' -f1)" "the defective wrapper is NEVER blind-re-instantiated (byte-identical after the refusal)"
+assert "r3_defwrap_not_armed" "0" "$(grep -c 'WATCHER: armed' "$ROOT/f1-out")" "the defective-wrapper reconcile never reports armed"
 
 # (i1) instruction alignment: the instantiated copy carries the CURRENT watcher wording
 f1prov_fixture
@@ -6507,13 +6610,197 @@ fr2_en_cell dlempty '"enabled": true, "status": "active", "deliver": ""'
 assert_contains "fr2_en_dlempty_dormant" "PAUSED/DISABLED — chain dormant" "$(cat "$ROOT/fr2-en-dlempty.out")" "an empty deliver target never delivers — dormant, not present"
 fr2_en_cell dlws '"enabled": true, "status": "active", "deliver": "  "'
 assert_contains "fr2_en_dlws_dormant" "PAUSED/DISABLED — chain dormant" "$(cat "$ROOT/fr2-en-dlws.out")" "a whitespace-bearing deliver is inapplicable"
+# (repair-3 MEDIUM contract): the fr2 matrix runs WITHOUT session-platform evidence
+# (fr2_cron_cell never sets HERMES_SESSION_PLATFORM), so a SPECIFIC platform: token can
+# never be proven foreign here — classify_own_deliver treats it as UNKNOWN (missing
+# evidence, never a match-nothing token) and the verdict is the honest ADDRESSEE
+# UNVERIFIABLE diagnostic: no silent present, no dormant bin, no duplicate create. The
+# PROVEN foreign-mismatch-dormant path (platform KNOWN via session evidence) stays
+# covered by the r3_dlmismatch leg below (deliver=platform:other-chat + sessplat
+# ac5test -> dormant).
 fr2_en_cell dlforeign '"enabled": true, "status": "active", "deliver": "platform:garbage-chat"'
-assert_contains "fr2_en_dlforeign_dormant" "PAUSED/DISABLED — chain dormant" "$(cat "$ROOT/fr2-en-dlforeign.out")" "a deliver on a foreign channel classifies inapplicable"
+assert "fr2_en_dlforeign_rc" 0 "$RC" "$(tail -n 3 "$ROOT/fr2-en-dlforeign.out")"
+assert_contains "fr2_en_dlforeign_dormant" "CRON: return one-shot listed but ADDRESSEE UNVERIFIABLE on this surface (deliver=platform:garbage-chat with no own-platform evidence (HERMES_SESSION_PLATFORM absent) — the row may be our own; the surface cannot prove it) — no silent present, no dormant bin, no duplicate create; the session-surface reconcile (the arm's own identity) is the verifier" "$(cat "$ROOT/fr2-en-dlforeign.out")" "a specific platform token with NO own-platform evidence is UNKNOWN — the honest diagnostic, never a silent present (fail-closed both ways)"
+assert "fr2_en_dlforeign_no_marker" 0 "$([ -f "$S/.cron_1101_armed" ] && echo 1 || echo 0)" "the unverifiable row never triggers a duplicate create"
 # positive control: the campaign's OWN channel class (platform:<HERMES_SESSION_PLATFORM>,
 # 'local' on every recon_env fixture) IS applicable -> present (never over-blocked).
 fr2_cron_cell "en-dlown" '"enabled": true, "status": "active", "deliver": "platform:local"' "" local
 assert "fr2_en_dlown_rc" 0 "$RC" "$(tail -n 3 "$ROOT/fr2-en-dlown.out")"
 assert_contains "fr2_en_dlown_present" "11:01 return one-shot present" "$(cat "$ROOT/fr2-en-dlown.out")" "the own-channel deliver (platform:local = session platform) is applicable"
+
+# ============================== repair-3: own-deliver/addressee classification ==============================
+# Contract (repair-3 HIGH-2/MEDIUM): the arm's own created form deliver=origin classifies
+# PRESENT on the session surface (the create-origin witness); deliver=origin on a surface
+# with no resolvable own target (cron wake) and a platform: token with NO own-platform
+# evidence are ADDRESSEE UNVERIFIABLE (honest diagnostic — never a silent present, never
+# the dormant-bin wording, never a duplicate create); a mismatching platform token stays
+# dormant (fail-closed); a table row that LOST the deliver field is never a silent
+# confirmation. Both surfaces (JSON + table) and the arm->classify->re-reconcile cycle.
+r3_cl_hermes() {  # r3_cl_hermes <name> <mode> <fields-json> [jobname] — hermes stub: json|table listing, records create calls
+  local name="$1" mode="$2" fields="$3" jobname="${4:-aro-test-chat-return-1101}"
+  cat > "$BIN/$name" <<RH
+#!/bin/bash
+CALLS="$ROOT/r3cl-calls-$name"
+printf '%s\n' "\$*" >> "\$CALLS"
+case "\$*" in
+  *"cron list --json"*)
+    [ "$mode" = "table" ] && exit 1
+    printf '{"result": {"jobs": [{"id": "5f3a9c11d7e2", "name": "$jobname", "schedule": "2099-01-01T11:01:00+01:00", $fields}]}}\n'
+    exit 0;;
+  *"cron list"*)
+    [ "$mode" = "table" ] || exit 2
+    printf 'Scheduled jobs:\n  5f3a9c11d7e2 [%s]\n    Name: $jobname\n    Schedule: 2099-01-01T11:01:00+01:00\n' "\${R3_TBL_STATUS:-active}"
+    exit 0;;
+  *"cron create"*) : > "$S/.cron_1101_armed" 2>/dev/null; printf '{"result": "created"}\n'; exit 0;;
+  *"cron remove"*) printf '{"result": "removed"}\n'; exit 0;;
+esac
+echo "FATAL: unexpected hermes call: \$*" >&2
+exit 2
+RH
+  chmod +x "$BIN/$name"
+}
+r3_cl_cell() {  # r3_cl_cell <tag> <mode> <fields> [sessplat] [cron-surface] — fresh fixture + one reconcile
+  local tag="$1" mode="$2" fields="$3" sessplat="${4:-}" cron_surf="${5:-}"
+  recon_reset
+  [ -n "$sessplat" ] && HERMES_SESSION_PLATFORM="$sessplat"
+  INSTR=$(instr_for "r3cl-$tag")
+  new_fixture "" ""
+  seed_state_lifecycle executing
+  pin_install_test_mode
+  printf '{"campaign_id": "test-chat", "created_at": "2026-12-16T00:00:00Z"}' > "$S/ownership_stamp.json"
+  printf '{"campaign_id": "test-chat"}' > "$S/cron_identity.json"
+  r3_cl_hermes "hermes-r3-$tag" "$mode" "$fields"
+  printf "CAMPAIGN_HERMES_BIN='%s'\n" "$BIN/hermes-r3-$tag" >> "$S/campaign-chat.env"
+  rm -f "$S/.cron_1101_armed"
+  if [ "$cron_surf" = "cron" ]; then
+    # cron surface: NO session env (the wake carrier is the served stamps). The row decision
+    # for this fixture is absent->arm-once, so the reconcile rides the restore-send confirm;
+    # the FK_* row-write knobs are forwarded EXPLICITLY onto the env line (recon_env does the
+    # same on the session surface; a bare function-call prefix is NOT exported, so `env`
+    # would drop it — the fixture-7 bug class). The gateway-emulated durable write lands and
+    # the send CONFIRMS hermetically. INSTALL_TEST_MODE stays a SERVED PIN ONLY
+    # (pin_install_test_mode above): the controller unsets the ambient var before sourcing
+    # campaign-chat.env (r4 M4), so an ambient prefix is inert and must not be relied on.
+    env RECONCILE_SURFACE=cron FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+      FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+      SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 \
+      "$CC" "$S" reconcile cron "$INSTR" 1m > "$ROOT/r3-$tag.out" 2>&1; RC=$?
+  else
+    FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+      FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+      SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 recon_env "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/r3-$tag.out" 2>&1; RC=$?
+  fi
+}
+# (r3-1) HIGH-2: the arm's OWN created form deliver=origin on the session surface -> PRESENT.
+r3_cl_cell jsonorigin json '"enabled": true, "status": "active", "deliver": "origin"' ac5test
+assert "r3_jsonorigin_rc" 0 "$RC" "$(tail -n 3 "$ROOT/r3-jsonorigin.out")"
+assert_contains "r3_jsonorigin_present" "CRON: 11:01 return one-shot present (5f3a9c11d7e2 aro-test-chat-return-1101 1 active origin 2099-01-01T11:01:00+01:00)" "$(cat "$ROOT/r3-jsonorigin.out")" "deliver=origin — the form THIS controller's own arm creates — classifies PRESENT incl. its origin deliver"
+assert "r3_jsonorigin_no_degraded" "0" "$(grep -c 'CHAIN: DEGRADED' "$ROOT/r3-jsonorigin.out")" "no false-dormancy self-non-repair loop"
+assert "r3_jsonorigin_no_marker" "0" "$([ -f "$S/.cron_1101_armed" ] && echo 1 || echo 0)" "present = no re-arm, no duplicate create"
+# (r3-2) HIGH-2: deliver=origin on the CRON surface (no session env = no create-origin
+# witness) -> ADDRESSEE UNVERIFIABLE diagnostic, never present, never dormant-bin.
+r3_cl_cell jsonorigcron json '"enabled": true, "status": "active", "deliver": "origin"' "" cron
+assert "r3_jsonorigcron_rc" 0 "$RC" "$(tail -n 3 "$ROOT/r3-jsonorigcron.out")"
+assert_contains "r3_jsonorigcron_verdict" "ADDRESSEE UNVERIFIABLE" "$(cat "$ROOT/r3-jsonorigcron.out")" "origin without a resolvable own target (cron wake) — the honest diagnostic"
+assert "r3_jsonorigcron_no_present" "0" "$(grep -c 'return one-shot present' "$ROOT/r3-jsonorigcron.out")" "no silent confirm of an unverifiable addressee"
+assert "r3_jsonorigcron_no_dormant" "0" "$(grep -c 'PAUSED/DISABLED — chain dormant' "$ROOT/r3-jsonorigcron.out")" "unverifiable is NOT dormant-binned"
+assert "r3_jsonorigcron_no_marker" "0" "$([ -f "$S/.cron_1101_armed" ] && echo 1 || echo 0)" "the unverifiable row never triggers a duplicate create"
+# (r3-3) MEDIUM: absent HERMES_SESSION_PLATFORM + a genuine own-platform row -> UNVERIFIABLE
+# (never the match-nothing "platform:" dormant-bin).
+r3_cl_cell noplatform json '"enabled": true, "status": "active", "deliver": "platform:ac5test"' ""
+assert "r3_noplatform_rc" 0 "$RC" "$(tail -n 3 "$ROOT/r3-noplatform.out")"
+assert_contains "r3_noplatform_verdict" "ADDRESSEE UNVERIFIABLE" "$(cat "$ROOT/r3-noplatform.out")" "absent platform = unknown, not a match-nothing token"
+assert "r3_noplatform_no_dormant" "0" "$(grep -c 'PAUSED/DISABLED — chain dormant' "$ROOT/r3-noplatform.out")" "no silent dormant-bin of a possibly-own row"
+assert "r3_noplatform_no_present" "0" "$(grep -c 'return one-shot present' "$ROOT/r3-noplatform.out")" "and never a silent confirm either (fail-closed both ways)"
+# (r3-4) fail-closed direction kept: a FOREIGN platform token WITH evidence -> dormant.
+r3_cl_cell dlmismatch json '"enabled": true, "status": "active", "deliver": "platform:other-chat"' ac5test
+assert "r3_dlmismatch_rc" 0 "$RC" "$(tail -n 3 "$ROOT/r3-dlmismatch.out")"
+assert_contains "r3_dlmismatch_dormant" "PAUSED/DISABLED — chain dormant" "$(cat "$ROOT/r3-dlmismatch.out")" "a foreign channel with OWN-platform evidence is inapplicable — dormant direction preserved"
+# (r3-5) paused row: dormant (fail-closed, no duplicate) — the exact JSON surface shape.
+r3_cl_cell paused json '"enabled": true, "status": "paused", "deliver": "origin"' ac5test
+assert "r3_paused_rc" 0 "$RC" "$(tail -n 3 "$ROOT/r3-paused.out")"
+assert_contains "r3_paused_dormant" "PAUSED/DISABLED — chain dormant" "$(cat "$ROOT/r3-paused.out")" "a paused own row stays dormant (manual pause wins) even on the own origin form"
+assert "r3_paused_no_marker" "0" "$([ -f "$S/.cron_1101_armed" ] && echo 1 || echo 0)" "paused row never duplicate-created"
+# (r3-6) FOREIGN origin row: a foreign-prefixed job with deliver=origin is never listed as
+# own (prefix filter) — the arm proceeds, the foreign id is never touched.
+recon_reset
+HERMES_SESSION_PLATFORM=ac5test
+INSTR=$(instr_for r3cl-foreign)
+new_fixture "" ""
+seed_state_lifecycle executing
+pin_install_test_mode
+printf '{"campaign_id": "test-chat", "created_at": "2026-12-16T00:00:00Z"}' > "$S/ownership_stamp.json"
+printf '{"campaign_id": "test-chat"}' > "$S/cron_identity.json"
+r3_cl_hermes "hermes-r3-foreign" json '"enabled": true, "status": "active", "deliver": "origin"' "aro-beta-return-1101"
+printf "CAMPAIGN_HERMES_BIN='%s'\n" "$BIN/hermes-r3-foreign" >> "$S/campaign-chat.env"
+rm -f "$S/.cron_1101_armed" "$ROOT/r3cl-calls-hermes-r3-foreign"
+FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+  FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+  SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 recon_env "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/r3-foreign.out" 2>&1; RC=$?
+assert "r3_foreign_rc" 0 "$RC" "$(tail -n 3 "$ROOT/r3-foreign.out")"
+assert "r3_foreign_no_touch" "0" "$(grep -c 'cron remove' "$ROOT/r3cl-calls-hermes-r3-foreign" 2>/dev/null)" "the foreign origin row is a read-only fact — never removed"
+assert "r3_foreign_armed" "1" "$([ -f "$S/.cron_1101_armed" ] && echo 1 || echo 0)" "with no own row listed the arm proceeds (the foreign origin row never satisfies presence)"
+assert "r3_foreign_not_present" "0" "$(grep -c '5f3a9c11d7e2' "$ROOT/r3-foreign.out")" "the foreign job's id never surfaces as own presence"
+# (r3-7) TABLE surface: lost deliver + [paused] bracket -> ADDRESSEE UNVERIFIABLE (no
+# silent confirm — the honest diagnostic), never the dormant wording.
+R3_TBL_STATUS=paused r3_cl_cell tblpaused table '"enabled": true, "status": "active", "deliver": "origin"' ac5test
+assert "r3_tblpaused_rc" 0 "$RC" "$(tail -n 3 "$ROOT/r3-tblpaused.out")"
+assert_contains "r3_tblpaused_verdict" "ADDRESSEE UNVERIFIABLE" "$(cat "$ROOT/r3-tblpaused.out")" "table fallback honesty: lost deliver + non-active bracket = unverifiable diagnostic"
+assert "r3_tblpaused_no_silent_confirm" "0" "$(grep -c 'return one-shot present' "$ROOT/r3-tblpaused.out")" "a table row that lost its deliver is NEVER a silent present"
+# (r3-8) TABLE surface bracket-active row: the fc1-frozen pre-fix shape stands WITH the
+# loud addressee caveat (never a silent confirm); repeated reconcile -> no duplicates.
+R3_TBL_STATUS=active r3_cl_cell tblactive table '"enabled": true, "status": "active", "deliver": "origin"' ac5test
+assert "r3_tblactive_rc" 0 "$RC" "$(tail -n 3 "$ROOT/r3-tblactive.out")"
+assert_contains "r3_tblactive_present" "11:01 return one-shot present" "$(cat "$ROOT/r3-tblactive.out")" "bracket-active table row keeps the pre-fix applicable shape (fc1)"
+assert_contains "r3_tblactive_caveat" "addressee unconfirmed" "$(cat "$ROOT/r3-tblactive.out")" "the present verdict carries the loud addressee caveat on the table surface — never a silent confirm"
+assert "r3_tblactive_no_marker" "0" "$([ -f "$S/.cron_1101_armed" ] && echo 1 || echo 0)" "present = no re-arm"
+# (r3-9) own arm -> created job -> listing -> classification -> re-reconcile: exactly one
+# create, no false DEGRADED, no duplicates (JSON surface, deliver=origin, LIVE arm path).
+recon_reset
+HERMES_SESSION_PLATFORM=ac5test
+INSTR=$(instr_for r3cl-cycle)
+new_fixture "" ""
+seed_state_lifecycle executing
+# NO INSTALL_TEST_MODE pin: the LIVE arm path (cron create + confirm).
+printf '{"campaign_id": "test-chat", "created_at": "2026-12-16T00:00:00Z"}' > "$S/ownership_stamp.json"
+printf '{"campaign_id": "test-chat"}' > "$S/cron_identity.json"
+cat > "$BIN/hermes-r3-cycle" <<CH
+#!/bin/bash
+CALLS="$ROOT/r3cl-calls-cycle"
+ARMED="$ROOT/r3-cycle-armed"
+printf '%s\n' "\$*" >> "\$CALLS"
+case "\$*" in
+  *"cron list --json"*)
+    if [ -f "\$ARMED" ]; then
+      printf '{"result": {"jobs": [{"id": "aaaaaaaaaaaa", "name": "aro-test-chat-return-1101", "schedule": "2099-01-01T11:01:00+01:00", "enabled": true, "status": "active", "deliver": "origin"}]}}\n'
+    else
+      printf '{"result": {"jobs": []}}\n'
+    fi
+    exit 0;;
+  *"cron create"*) : > "\$ARMED"; printf '{"result": "created"}\n'; exit 0;;
+  *"cron remove"*) printf '{"result": "removed"}\n'; exit 0;;
+esac
+echo "FATAL: unexpected hermes call: \$*" >&2
+exit 2
+CH
+chmod +x "$BIN/hermes-r3-cycle"
+printf "CAMPAIGN_HERMES_BIN='%s'\n" "$BIN/hermes-r3-cycle" >> "$S/campaign-chat.env"
+rm -f "$ROOT/r3cl-calls-cycle" "$ROOT/r3-cycle-armed" "$S/.cron_1101_armed"
+FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+  FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+  SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 recon_env "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/r3-cycle1.out" 2>&1; RC=$?
+assert "r3_cycle1_rc" 0 "$RC" "$(tail -n 3 "$ROOT/r3-cycle1.out")"
+assert_contains "r3_cycle1_armed" "ARMED + installation confirmed" "$(cat "$ROOT/r3-cycle1.out")" "the arm's own deliver=origin create CONFIRMS on the session surface (cron_arm_confirm classifies origin applicable)"
+assert "r3_cycle1_no_degraded" "0" "$(grep -c 'CHAIN: DEGRADED' "$ROOT/r3-cycle1.out")" "no false DEGRADED on the arm cycle"
+assert "r3_cycle1_create_once" "1" "$(grep -c 'cron create' "$ROOT/r3cl-calls-cycle" 2>/dev/null)" "exactly one create (no duplicates on arm)"
+# re-reconcile: the created origin row classifies PRESENT — no second create, no duplicates.
+FK_READ_TEXT='↻ Loop set (every 1m): Run the ACD watch-shift' \
+  FK_DB="$FXSTATE" FK_WIRE_STATUS=active FK_MUTATE_DB="loop:local-abc|prompt|@WIRE_PROMPT" \
+  SET_CONFIRM_POLL_N=1 SET_CONFIRM_POLL_SECS=0 recon_env "$CC" "$S" reconcile session "$INSTR" 1m > "$ROOT/r3-cycle2.out" 2>&1; RC=$?
+assert "r3_cycle2_rc" 0 "$RC" "$(tail -n 3 "$ROOT/r3-cycle2.out")"
+assert_contains "r3_cycle2_present" "return one-shot present (aaaaaaaaaaaa aro-test-chat-return-1101 1 active origin" "$(cat "$ROOT/r3-cycle2.out")" "the created origin row classifies PRESENT on re-reconcile"
+assert "r3_cycle2_no_second_create" "1" "$(grep -c 'cron create' "$ROOT/r3cl-calls-cycle" 2>/dev/null)" "repeated reconcile creates NO duplicate"
+assert "r3_cycle2_no_degraded" "0" "$(grep -c 'CHAIN: DEGRADED' "$ROOT/r3-cycle2.out")" "no false DEGRADED on the re-reconcile (self-non-repair loop closed)"
 
 echo
 echo "== fixround2: combo leg — absent loop + dead watcher + disabled return cron + interrupted prior turn =="

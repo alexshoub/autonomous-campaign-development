@@ -150,6 +150,31 @@ PY
     bash -n "$WRAP" || { echo "FATAL: instantiated wrapper fails bash -n" >&2; rm -f "$WRAP"; exit 2; }
     echo "PROVISION: arm_watcher_wrapper.sh instantiated (bash -n ok)"
   fi
+  # REPAIR-3 HIGH-1: the watched-writer triplet is recorded as SERVED DUTY PINS the moment
+  # a real (non-"-") triplet provisions — the reconcile recovery arm reads
+  # ARO_WATCH_RUN_TREE / ARO_WATCH_WRITER_JSONL / ARO_WATCH_WRITER_HANDLE back to
+  # distinguish (a) no writer duty -> honest no-duty verdict, (b) duty with an
+  # incomplete/untrustworthy triplet -> explicit REFUSED, (c) a full trustable triplet ->
+  # recovery provisioning with the REAL values. A pure slice-timeout provisioning (any
+  # field "-") records NOTHING: "-" here means "no writer duty", never a watchable target.
+  # Recorded OUTSIDE the wrapper-absent guard: an idempotent re-run over an existing
+  # wrapper still supplies missing pins. Append-once: pins are created when absent and
+  # NEVER rewritten (a handles UPGRADE is the operator's full-provisioner decision, made
+  # by refreshing the pins on the served file).
+  # "-" as a FIELD VALUE means pure slice-timeout (no duty pins) — test each field
+  # EXACTLY (a path CONTAINING a dash is a legitimate real path, never a "-" field).
+  if [ "$RUN_TREE" = "-" ] || [ "$WRITER_JSONL" = "-" ] || [ "$WRITER_HANDLE" = "-" ]; then
+    :   # pure slice-timeout watcher — no duty pins recorded
+  else
+    if ! grep -q '^ARO_WATCH_RUN_TREE=' "$ENV_FILE" 2>/dev/null; then
+      {
+        printf "ARO_WATCH_RUN_TREE='%s'\n" "$RUN_TREE"
+        printf "ARO_WATCH_WRITER_JSONL='%s'\n" "$WRITER_JSONL"
+        printf "ARO_WATCH_WRITER_HANDLE='%s'\n" "$WRITER_HANDLE"
+      } >> "$ENV_FILE"
+      echo "PROVISION: ARO_WATCH_* duty pins recorded (real writer triplet)"
+    fi
+  fi
   # (5) runtime SHA record + pair observation. hash-pin resolves through the FULL
   #     controller env gate AND takes the served single-flight lock — so the RECOVERY
   #     caller (the reconcile arm leg, which ALREADY holds that lock and already

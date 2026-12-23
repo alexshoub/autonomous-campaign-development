@@ -238,15 +238,22 @@ AUTO-STOP done | native: <verbatim native controller reply> | lifecycle <value>
   reconcile restores the loop when execution resumes (Step 1 own-done
   restore).
 - lifecycle `executing` -> WATCHER DUTY IS THE CONTROLLER'S: the Step 1
-  reconcile ARMS the watcher itself when the pidfile is dead/absent (its
-  verdict line names the outcome - `WATCHER: armed (pid <pid>)`,
+  reconcile ARMS the watcher itself when the pidfile is dead/absent AND a
+  full trustable watched-writer triplet exists (the served `ARO_WATCH_*`
+  duty pins; a REAL-triplet `provision_served.sh provision` run records
+  them) — its verdict line names the outcome: `WATCHER: armed (pid <pid>)`,
   `WATCHER: ok (pid <pid>, age-match)`, or a
   `WATCHER: arm REFUSED <reason>` line that is relayed verbatim as this
-  tick's report). The tick DOES NOT spawn any watcher process, does NOT write
-  watcher.pid/watcher.started, and never runs an arm wrapper of its own: a
-  tick-spawned watcher would bypass the single-flight lock, duplicate a live
-  one, or outlive the tick's own bookkeeping. Relay the reconcile's watcher
-  verdict in the Step 3 report line.
+  tick's report. NO writer duty on the surface (no duty pins) is the honest
+  no-duty verdict — it is NEVER silently armed, and the migration path is a
+  FULL provisioning run with the real handles, never a `"-"`-triplet
+  instantiation (a `-|-|-` watcher ERROR-exits within seconds; an existing
+  defective wrapper is refused, not readiness). The tick DOES NOT spawn any
+  watcher process, does NOT write watcher.pid/watcher.started, and never runs
+  an arm wrapper of its own: a tick-spawned watcher would bypass the
+  single-flight lock, duplicate a live one, or outlive the tick's own
+  bookkeeping. Relay the reconcile's watcher verdict in the Step 3 report
+  line.
 
 ## Step 3 - report (routine tick)
 

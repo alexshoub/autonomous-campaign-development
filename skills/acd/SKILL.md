@@ -312,11 +312,15 @@ gateway), immediately after kickoff and BEFORE declaring the session autonomous:
    This instantiates the versioned templates with THIS surface's served pins:
    `ownership_stamp.json`, `runtime.json` (only when absent — the dispatch owns
    it), `runtime_shas.json` (via the controller's `hash-pin`),
-   `cron_identity.json`, `chatkind_loop_instruction.md` (the step-2 sed
+   cron_identity.json`, `chatkind_loop_instruction.md` (the step-2 sed
    instantiation below, done for you), and `arm_watcher_wrapper.sh` from
    `templates/arm_watcher_wrapper.template` (placeholders `@SERVED_DIR@
    @RUN_TREE@ @WRITER_JSONL@ @WRITER_HANDLE@ @RESOLVER_PATH@
-   @BOUNDED_WATCHER@` substituted at provision time). On pair-gate surfaces
+   @BOUNDED_WATCHER@` substituted at provision time; a provisioning run with a
+   REAL writer triplet also records the `ARO_WATCH_RUN_TREE` /
+   `ARO_WATCH_WRITER_JSONL` / `ARO_WATCH_WRITER_HANDLE` duty pins on the served
+   env — the reconcile recovery arm reads them back; a pure slice-timeout
+   provisioning (any field `-`) records NO duty pins). On pair-gate surfaces
    (bridge shapes) it also runs `provision_pair.sh`; a single-id dir gets the
    documented NO-PAIR skip. Idempotent (a re-run never duplicates, clobbers,
    or re-arms anything), live-watcher-safe (F4: an existing age-matched watcher
@@ -327,7 +331,16 @@ gateway), immediately after kickoff and BEFORE declaring the session autonomous:
    Re-run after ANY upgrade of the pinned runtime trio (hash-pin refresh) —
    an EXISTING pre-F1 campaign is upgradeable exactly this way: its OWN
    coordinator runs the NEW provisioner against its OWN served dir; a
-   reconcile never auto-mutates a foreign served dir.
+   reconcile never auto-mutates a foreign served dir. MIGRATION CONTRACT
+   (repair-3): the in-reconcile RECOVERY ARM is NOT a migration path — it
+   arms only from a FULL trustable triplet (real watched writer
+   worktree/jsonl/handle duty pins on the served env) and refuses loudly
+   otherwise (triplet-incomplete / wrapper-defective / no-duty verdicts);
+   a pre-F1 surface migrates via a FULL `provision_served.sh provision`
+   run with the real handles — or stands on the honest no-duty verdict.
+   The reconcile NEVER instantiates a `"-"`-triplet wrapper (a
+   `-|-|-` watcher ERROR-exits within seconds) and never counts an
+   existing defective wrapper as readiness.
 
    The instruction copy step remains visible for the record (a plain `cp`
    does NOT instantiate the metavariables; provisioning does the equivalent):
@@ -390,7 +403,12 @@ Every served artifact belongs to exactly one set; the boundary is WHO writes it.
   created when absent; consumer: the arm wrapper's runtime-id read),
   `arm_watcher_wrapper.sh` (instantiated template; consumer: the reconcile arm
   leg — with the wrapper present the F1 arm works; without it the fail-closed
-  verdicts stand).
+  verdicts stand; the arm leg distinguishes no-duty / triplet-incomplete /
+  wrapper-defective / full-triplet recovery — it NEVER arms a `"-"`-triplet
+  wrapper), and the `ARO_WATCH_RUN_TREE` / `ARO_WATCH_WRITER_JSONL` /
+  `ARO_WATCH_WRITER_HANDLE` duty pins on `campaign-chat.env` (provisioner,
+  real-triplet runs only; consumer: the recovery arm's writer-duty
+  classification).
 - Controller-runtime set (written by the pinned trio at RUN time, NEVER by the
   provisioner): `controller.lock(.claim)` (single-flight), `send_ledger.jsonl`
   (send audit), `watcher.pid` / `watcher.started` / `watcher-events.jsonl`

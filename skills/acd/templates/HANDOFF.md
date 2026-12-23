@@ -125,10 +125,18 @@ record any explicit override here; default applies when null}}
       `arm_watcher_wrapper.sh` (instantiated from
       `templates/arm_watcher_wrapper.template` — the surface the reconcile arm
       leg consumes; a served dir WITHOUT it fail-closes every arm with
-      `watcher surface not provisioned`), plus `provisioned_pair.json` on
-      pair-gate (bridge) surfaces. Idempotent and live-watcher-safe (F4: never
-      kills, overwrites, or re-arms an existing age-matched watcher). Verify
-      with `provision_served.sh inventory <served-dir>` before any later box.
+      `watcher surface not provisioned`; a REAL-triplet provisioning run also
+      records the `ARO_WATCH_*` duty pins the recovery arm reads back), plus
+      `provisioned_pair.json` on pair-gate (bridge) surfaces. Idempotent and
+      live-watcher-safe (F4: never kills, overwrites, or re-arms an existing
+      age-matched watcher). Verify with `provision_served.sh inventory
+      <served-dir>` before any later box. MIGRATION CONTRACT (repair-3): a
+      pre-F1 surface is upgraded by THIS full provisioning run with the REAL
+      writer triplet — NEVER by the in-reconcile recovery arm, which arms only
+      from a full trustable `ARO_WATCH_*` triplet and refuses loudly
+      (`triplet-incomplete` / `wrapper-defective` / no-duty verdicts) otherwise;
+      a `"-"`-triplet wrapper is never instantiated by a reconcile and an
+      existing defective (`-|-|-`) wrapper is never counted as readiness.
 - [ ] **Runtime SHA assert BEFORE any arm**: `runtime_shas.json` in
       `<served-dir>` records SHA-256 of the pinned runtime copies; the
       checklist re-verifies the controller self-hash against the served record
@@ -172,6 +180,19 @@ record any explicit override here; default applies when null}}
       auto-continue touches ONLY schedule-paused work; a manual pause is
       NEVER self-released by it. Campaign completion or terminal lifecycle
       REMOVES the campaign's own cron jobs (cleanup step + verification).
+      ADDRESSEE SEMANTICS (repair-3): the arm creates the job with
+      `--deliver origin` (the origin chat captured at CREATE time from the
+      session env). On a JSON listing the reconciling surface classifies the
+      row PRESENT only when the addressee is VERIFIED — deliver=origin counts
+      as the campaign's own channel ONLY on a surface whose verified session
+      identity IS the create-origin (the session/bridge reconcile); a cron
+      wake or a surface without own-platform evidence emits an honest
+      ADDRESSEE UNVERIFIABLE verdict (no silent present, no dormant bin, no
+      duplicate create) and treats the chain as NOT confirmed. On the table
+      fallback a row that LOST its deliver field is never a silent
+      confirmation: a non-active status bracket gets the unverifiable
+      diagnostic; a bracket-active row keeps the pre-fix shape with the loud
+      addressee caveat riding the verdict line.
 - [ ] **Watcher (Option A, PRIMARY)**: bounded watcher armed from
       [../templates/bounded_watcher.sh](../templates/bounded_watcher.sh) via
       the served `arm_watcher_wrapper.sh` (instantiated from
