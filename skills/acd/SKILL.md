@@ -1,7 +1,7 @@
 ---
 name: acd
 description: Orchestrate multi-agent dev campaigns in Orca worktrees
-version: 1.7.0
+version: 1.7.1
 metadata:
   hermes:
     category: software-development
@@ -301,15 +301,61 @@ gateway), immediately after kickoff and BEFORE declaring the session autonomous:
    `CAMPAIGN_STATE_PATH` (the campaign STATE json - MANDATORY in production;
    its creation is part of this normal START flow, no manual environment prep),
    plus the dispatch-pinned `runtime.json` (0700 on the directory).
-2. Copy the instruction template, instantiating the metavariables at copy time
-   (a plain `cp` does NOT instantiate them):
+2. Provision the FULL mandatory served-artifact set with the ONE canonical
+   entrypoint (the coordinator self-provisions everything — a plain hand-made
+   surface is the pre-F1 defect class that fail-closed every reconcile arm):
+
+   ```bash
+   skills/acd/scripts/provision_served.sh provision <served-dir> <run-tree> <writer-jsonl> <writer-handle> [campaign-id]
+   ```
+
+   This instantiates the versioned templates with THIS surface's served pins:
+   `ownership_stamp.json`, `runtime.json` (only when absent — the dispatch owns
+   it), `runtime_shas.json` (via the controller's `hash-pin`),
+   cron_identity.json`, `chatkind_loop_instruction.md` (the step-2 sed
+   instantiation below, done for you), and `arm_watcher_wrapper.sh` from
+   `templates/arm_watcher_wrapper.template` (placeholders `@SERVED_DIR@
+   @RUN_TREE@ @WRITER_JSONL@ @WRITER_HANDLE@ @RESOLVER_PATH@
+   @BOUNDED_WATCHER@` substituted at provision time; a provisioning run with a
+   REAL writer triplet also records the `ARO_WATCH_RUN_TREE` /
+   `ARO_WATCH_WRITER_JSONL` / `ARO_WATCH_WRITER_HANDLE` duty pins on the served
+   env — the reconcile recovery arm reads them back; a pure slice-timeout
+   provisioning (any field `-`) records NO duty pins). On pair-gate surfaces
+   (bridge shapes) it also runs `provision_pair.sh`; a single-id dir gets the
+   documented NO-PAIR skip. Idempotent (a re-run never duplicates, clobbers,
+   or re-arms anything), live-watcher-safe (F4: an existing age-matched watcher
+   is never killed, overwritten, or re-armed — the provisioner makes the arm
+   surface AVAILABLE, it never arms), and campaign-isolated (paths/pins read
+   from THIS served env only). Verify with `provision_served.sh inventory
+   <served-dir>` (exit 0 = the full provision-time set present).
+   Re-run after ANY upgrade of the pinned runtime trio (hash-pin refresh) —
+   an EXISTING pre-F1 campaign is upgradeable exactly this way: its OWN
+   coordinator runs the NEW provisioner against its OWN served dir; a
+   reconcile never auto-mutates a foreign served dir. MIGRATION CONTRACT
+   (repair-3): the in-reconcile RECOVERY ARM is NOT a migration path — it
+   arms only from a FULL trustable triplet (real watched writer
+   worktree/jsonl/handle duty pins on the served env) and refuses loudly
+   otherwise (triplet-incomplete / wrapper-defective / no-duty verdicts);
+   a pre-F1 surface migrates via a FULL `provision_served.sh provision`
+   run with the real handles — or stands on the honest no-duty verdict.
+   The reconcile NEVER instantiates a `"-"`-triplet wrapper (a
+   `-|-|-` watcher ERROR-exits within seconds) and never counts an
+   existing defective wrapper as readiness.
+
+   The instruction copy step remains visible for the record (a plain `cp`
+   does NOT instantiate the metavariables; provisioning does the equivalent):
 
    ```bash
    sed -e 's/{prefix}/<prefix>/g' -e "s|<served>|<served-dir>|g" \
      skills/acd/templates/chatkind_loop_instruction.md > <served-dir>/chatkind_loop_instruction.md
    ```
    (`{prefix}` becomes the campaign prefix, `<served>` the served dir path; the
-   template carries the same note.)
+   template carries the same note.) Identity binding contract: the surface
+   binding is accepted when `campaign_controller.sh <served-dir> identity-check`
+   exits 0 with `IDENTITY: ok` (pair-verified bridge surface); exit 0
+   `IDENTITY: none` = single-id gateway-routed shape, proceed as today; exit 3
+   `IDENTITY: refused` = the IDENTITY-REFUSED verdict as today. ESTOP-first
+   ordering unchanged; an unknown/absent pair on a bridge shape still refuses.
 3. Arm the backup loop DEFERRED - prepare the install parameters at START
    (served dir + instruction copy from step 2), then arm via `set --after-idle`;
    NEVER an immediate send (a busy coordinator turn makes the gateway refuse a
@@ -340,6 +386,37 @@ The watcher (Option A) stays the PRIMARY mechanism; the loop is a BACKUP tick
 only - it restores a vanished watcher (pid+start match) and watches lifecycle; it
 never replaces watcher verification. The chat-kind session is autonomous only when
 the watcher chain is proven AND the backup loop is confirmed.
+
+**Served-artifact contract (f1prov — provision-time vs controller-runtime).**
+Every served artifact belongs to exactly one set; the boundary is WHO writes it.
+
+- Provision-time set (self-created by `provision_served.sh provision` at START;
+  every one has a producer on the START path AND a consumer): `campaign-chat.env`
+  (operator START step; consumer: every controller invocation's pin gate),
+  `ownership_stamp.json` (provisioner; consumer: cron-surface identity gate +
+  receipt_waiter fail-closed identity), `runtime_shas.json` (hash-pin; consumer:
+  `verify_hash_record` — every arming call refuses on drift),
+  `provisioned_pair.json` (`provision_pair.sh`, pair-gate surfaces only; consumer:
+  the G1-G3 pair gate), `cron_identity.json` (provisioner; consumer: the
+  cron-surface STATE cross-check), `chatkind_loop_instruction.md` (instantiated
+  template; consumer: the installed loop tick), `runtime.json` (dispatch pin,
+  created when absent; consumer: the arm wrapper's runtime-id read),
+  `arm_watcher_wrapper.sh` (instantiated template; consumer: the reconcile arm
+  leg — with the wrapper present the F1 arm works; without it the fail-closed
+  verdicts stand; the arm leg distinguishes no-duty / triplet-incomplete /
+  wrapper-defective / full-triplet recovery — it NEVER arms a `"-"`-triplet
+  wrapper), and the `ARO_WATCH_RUN_TREE` / `ARO_WATCH_WRITER_JSONL` /
+  `ARO_WATCH_WRITER_HANDLE` duty pins on `campaign-chat.env` (provisioner,
+  real-triplet runs only; consumer: the recovery arm's writer-duty
+  classification).
+- Controller-runtime set (written by the pinned trio at RUN time, NEVER by the
+  provisioner): `controller.lock(.claim)` (single-flight), `send_ledger.jsonl`
+  (send audit), `watcher.pid` / `watcher.started` / `watcher-events.jsonl`
+  (the arm wrapper / watcher itself), `install_intent.json` /
+  `install_receipt.json` (the deferred scheduler), `invoker_identity.json`
+  (detached-surface snapshot), `pause_origin.json` (controller pause),
+  `.cleared_rearm_used`, `.cron_1101_armed`, `.cron_legacy_migration_noted`
+  (reconcile exactly-once / cron-arm markers).
 
 ### 8. Topology
 
@@ -385,6 +462,22 @@ dependents the same way - never on the executor's done message. Cleanup is manda
 tracked, and gates resource reuse.
 
 ### 11. State and monitoring
+
+Default quiet window (GLOBAL RULE, every campaign, enforced at EVERY stage - planning,
+HANDOFF, START, RESUME, and interrupt recovery): Monday-Friday, Europe/Warsaw;
+07:00-11:01 is a FULL development pause - writers, tests, builds, reviews, and automatic
+retries included (WRITERS PAUSE TOO, not just the coordinator). At 11:01 automatic
+continuation resumes schedule-paused work from its saved place. Saturday and Sunday have
+NO restrictions. A manual pause ALWAYS outranks automatic resumption - a manual-pause hold
+is never self-released. A campaign may override the schedule ONLY with an explicit override
+recorded in its frozen PLAN/HANDOFF package; absence of an override means the default
+applies. At window start interrupt in-flight writer sessions (`orca terminal send
+--interrupt`), leave uncommitted work in the tree, send a park message naming the resume
+time; at window end ping each parked writer to resume exactly where it stopped. No
+dispatches, nudges, OCR runs, or suite launches inside the window - a "finishing round"
+burns tokens at the peak rate the window exists to avoid. Fail-closed on every unreadable
+window check; warn the operator in advance if stopping or continuing on schedule is
+impossible.
 
 Canonical campaign state lives in the campaign directory as `{prefix}_STATE.json`
 (schema 2: lifecycle `planning`/`awaiting_fresh_session_start`/`executing`/`completed`

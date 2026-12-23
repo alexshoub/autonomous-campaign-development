@@ -14,9 +14,12 @@
 #   INSTALL_MAX_ATTEMPT_RECORDS (default 200; receipt attempts cap — lets a test drive the
 #   cap deterministically instead of relying on wall-clock hold accumulation).
 # Receipt (ATOMIC tmp+rename, 0600): <served>/install_receipt.json
-#   {status: installed|refused-agent-running|budget-exhausted|env-error, started_at, ended_at,
-#    attempts: [{at, exit_code, verdict_line, holds: [...]}], session_id, prompt_sha256,
-#    instruction_path, interval, test_mode}
+#   {status: installed|refused-agent-running|budget-exhausted|env-error|interrupted, started_at, ended_at,
+#    attempts: [{at, attempt_id, exit_code, verdict_line, holds: [...]}], session_id, prompt_sha256,
+#    instruction_path, interval, test_mode, attempt_id}
+#   attempt_id (aro t3, W2/directive 12): uuid generated at scheduler startup — the FINAL
+#   receipt carries it top-level (THE id the bounded waiter receipt_waiter.sh polls for);
+#   every attempt-log record carries it too. Additive field: legacy consumers unaffected.
 #   holds (operator-paused / campaign-state-pin / window / unknown-S2) are recorded PER ATTEMPT
 #   in the attempt records — NEVER a terminal status. Holds do NOT consume attempts: the
 #   scheduler keeps polling without invoking the gated child until the gate clears or the
@@ -130,6 +133,81 @@ case "$IVAL" in
   fail:*) echo "FATAL: install intent unusable (${IVAL#fail:})" >&2; exit 2;;
   *) echo "FATAL: install intent unusable (no verdict from the parser)" >&2; exit 2;;  # shrunk/partial file: parser emitted nothing
 esac
+# --- aro t3 attempt binding (W2/directive 12): THE attempt id must be learnable by the
+# coordinator BEFORE the receipt exists (the bounded waiter is ARMED from it) — the carrier
+# is the intent file itself. A scheduler (re)started on an intent that already carries a
+# valid attempt_id REUSES it (one intent record = one attempt = one id); otherwise a fresh
+# uuid is minted and written back into the intent (ATOMIC tmp+rename, 0600 — the intent
+# stays the arm-time record). No attempt may run undiscoverable: a failed intent write is
+# a FATAL startup fault (the coordinator could never arm the waiter). python+tail emission
+# = polluted-host stdout noise cannot ride the capture (same discipline as SCHED_T0).
+# A2/OCR MED-3: the whole read (probe) -> uuid mint -> write-back is ONE single-flight
+# critical section under an flock'd side-car (<served>/.lig-intent-aid.lock; python
+# open+flock LOCK_EX|LOCK_NB, held -> exit 3; flock is released by close/exit — a
+# SIGKILLed holder cannot wedge the next scheduler). WHY: the controller's overlapping-arm
+# refusal is a TOCTOU PRE-CHECK only — direct scheduler invocations bypass it, and two
+# racers could both observe attempt_id-less intent, mint DIFFERENT uuids, and let the last
+# rename-back win: the loser's waiter was armed from an id the intent no longer carries and
+# (with the intent's budget burnt) can never wake — a silent identity fork. One-file
+# side-car persists after the section (probe-d asserts only WAITER-made artifacts, which
+# this is not; r7-r10's controller.lock side-car is precedent).
+AID_LOCK="$SERVED/.lig-intent-aid.lock"
+# single-line emission + tail -n 1 + shape-validation = the A1 capture discipline: rc is
+# unusable through the pipe (tail's rc wins), so the ERROR CHANNEL is the emitted STRING —
+# a uuid = success, "held" = lost the race, anything else (incl. empty) = intent-write fault.
+AID_LOCK_OUT="$(AID_LOCK="$AID_LOCK" INTENT_IN="$INTENT" python3 - 2>/dev/null <<'PY' | tail -n 1
+import errno, fcntl, json, os, uuid
+lock_path = os.environ["AID_LOCK"]; intent_path = os.environ["INTENT_IN"]
+# A3/MED-2 (1): os.open of the side-car sits INSIDE its own handler — EACCES/EROFS-class
+# faults there used to escape as a raw traceback (suppressed by 2>/dev/null) and surfaced
+# as the generic "cannot write attempt_id" FATAL: fail-closed but misdiagnosed.
+try:
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+except OSError as e:
+    print("lockopen:%d" % e.errno); raise SystemExit(4)
+# A3/MED-2 (2): errno classes — ONLY real flock contention (EWOULDBLOCK/EAGAIN) means
+# another holder; every other OSError (ENOLCK/EOPNOTSUPP-class on filesystems without
+# real flock) is an environment fault and must take the explicit-FATAL path, never
+# 'held' (a healthy fresh process on such an FS must not refuse as 'held').
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except OSError as e:
+    if e.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
+        print("held"); raise SystemExit(3)
+    print("lockflock:%d" % e.errno); raise SystemExit(4)
+try:
+    try:
+        cur = str(json.load(open(intent_path)).get("attempt_id", ""))
+    except Exception:
+        cur = ""
+    valid = len(cur) == 36 and cur[8] == cur[13] == cur[18] == cur[23] == "-" and \
+            all(c in "0123456789abcdef" for c in (cur[:8] + cur[9:13] + cur[14:18] + cur[19:23] + cur[24:]))
+    if valid:
+        print(cur); raise SystemExit(0)
+    aid = str(uuid.uuid4())
+    d = json.load(open(intent_path))
+    d["attempt_id"] = aid
+    fd_tmp = intent_path + ".aid"
+    with open(fd_tmp, "w") as f:
+        json.dump(d, f, indent=1)
+    os.chmod(fd_tmp, 0o600)
+    os.replace(fd_tmp, intent_path)
+    print(aid); raise SystemExit(0)
+except SystemExit:
+    raise
+except Exception:
+    print(""); raise SystemExit(1)
+finally:
+    try: os.close(fd)   # releases the flock; side-car file persists (stable lock path)
+    except OSError: pass
+PY
+)"
+case "$AID_LOCK_OUT" in
+  ????????-????-????-????-????????????) ATTEMPT_ID="$AID_LOCK_OUT" ;;
+  "held") echo "FATAL: another scheduler holds the intent attempt-id section ($AID_LOCK) — concurrent arm, refusing to fork the identity" >&2; exit 2;;
+  lockopen:*|lockflock:*) echo "FATAL: intent attempt-id lock fault on $AID_LOCK (errno ${AID_LOCK_OUT#*:}) — environment cannot support the single-flight section, fail-closed" >&2; exit 2;;
+  *) echo "FATAL: cannot write attempt_id into the install intent ($INTENT) — the waiter could never discover THE attempt id (emission: '$AID_LOCK_OUT')" >&2; exit 2;;
+esac
 # budget = the intent's budget_secs EXCEPT that an explicitly provided INSTALL_BUDGET_SECS
 # may SHRINK it (harness knob for short-budget runs; it can never EXTEND the intent budget).
 # A5/OCR fix 9: the documented default (1800) must actually hold for standalone runs, and a
@@ -146,6 +224,9 @@ esac
 # the receipt NEVER re-reads install_intent.json (the intent may be corrupted/deleted mid-run;
 # the receipt must describe the run we STARTED, not whatever the file says later).
 R_SESSION_ID="$SESSION_ID"; R_PROMPT_SHA="$PROMPT_SHA"; R_INSTR_PATH="$INSTR_PATH"; R_INTERVAL="$INTERVAL_TOKEN"
+# ATTEMPT_ID was minted/reused from the intent ABOVE (aro t3 attempt binding, W2/directive
+# 12) — every attempt-log record and the receipt record carry it; the intent carries it for
+# pre-receipt discovery by the coordinator's waiter arm.
 
 # --- receipt writer: ATOMIC (tmp + rename in the SAME 0700 served dir), always 0600 ---
 # A5/OCR fix 6: bounded record growth — the attempts array is CAPPED (holds during a hold loop
@@ -189,7 +270,7 @@ finally:
     os.close(fd)
 ' || { rm -f "$CAP_OUT" 2>/dev/null; return 1; }
   STARTED_AT="$SCHED_T0" RECEIPT_PATH="$RECEIPT" RSTATUS="$1" ATTEMPTS_FILE="$CAP_OUT" TEST_MODE_ARG="$3" \
-  R_SID="$R_SESSION_ID" R_SHA="$R_PROMPT_SHA" R_IPATH="$R_INSTR_PATH" R_INT="$R_INTERVAL" \
+  R_SID="$R_SESSION_ID" R_SHA="$R_PROMPT_SHA" R_IPATH="$R_INSTR_PATH" R_INT="$R_INTERVAL" R_AID="$ATTEMPT_ID" \
   python3 <<'PY'
 import json, os, sys, tempfile, time
 receipt_path = os.environ["RECEIPT_PATH"]
@@ -199,6 +280,11 @@ out = {
     "attempts": attempts, "session_id": os.environ["R_SID"],
     "prompt_sha256": os.environ["R_SHA"], "instruction_path": os.environ["R_IPATH"],
     "interval": os.environ["R_INT"], "test_mode": os.environ["TEST_MODE_ARG"] == "1",
+    # aro t3 attempt binding (W2/directive 12): the FINAL receipt carries the id of THE
+    # attempt that produced it — exactly once per run, LAST id wins (the generation happens
+    # once at startup). Field is additive: legacy consumers that ignore unknown keys are
+    # unaffected (schema backward-compatible).
+    "attempt_id": os.environ["R_AID"],
 }
 if isinstance(attempts, dict) and attempts.get("__capped__"):
     out["attempts_capped"] = True
@@ -416,17 +502,17 @@ slice_sleep() {  # sleep $1 in <=0.5s slices, aborting early once the budget dea
 ATTEMPTS_FILE="$SERVED/.lig-attempts.$$"
 : > "$ATTEMPTS_FILE"
 append_hold() {  # append_hold <hold-line> — records the hold; the caller manages ATTEMPT_N
-  HOLD_LINE="$1" python3 - "$ATTEMPTS_FILE" <<'PY'
+  HOLD_LINE="$1" LIG_AID="$ATTEMPT_ID" python3 - "$ATTEMPTS_FILE" <<'PY'
 import json, os, sys, time
-rec = {"at": time.time(), "exit_code": None, "verdict_line": os.environ["HOLD_LINE"], "holds": [os.environ["HOLD_LINE"]]}
+rec = {"at": time.time(), "attempt_id": os.environ["LIG_AID"], "exit_code": None, "verdict_line": os.environ["HOLD_LINE"], "holds": [os.environ["HOLD_LINE"]]}
 with open(sys.argv[1], "a") as f:
     f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 PY
 }
 append_attempt() {  # append_attempt <rc> <verdict-line> — records a CONSUMED attempt
-  LIG_RC="$1" LIG_VERDICT="$2" python3 - "$ATTEMPTS_FILE" <<'PY'
+  LIG_RC="$1" LIG_VERDICT="$2" LIG_AID="$ATTEMPT_ID" python3 - "$ATTEMPTS_FILE" <<'PY'
 import json, os, sys, time
-rec = {"at": time.time(), "exit_code": int(os.environ["LIG_RC"]), "verdict_line": os.environ["LIG_VERDICT"], "holds": []}
+rec = {"at": time.time(), "attempt_id": os.environ["LIG_AID"], "exit_code": int(os.environ["LIG_RC"]), "verdict_line": os.environ["LIG_VERDICT"], "holds": []}
 with open(sys.argv[1], "a") as f:
     f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 PY

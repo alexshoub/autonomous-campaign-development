@@ -17,7 +17,8 @@
 
 # DEPLOY: @OVERLAY_PATH@ below is a placeholder that MUST be substituted with the
 # absolute path to skills/acd/templates/writer-omp-overlay.yml before use
-# (same pattern as @RESOLVER_PATH@ in arm_watcher_wrapper.template; raw
+# (same pattern as @RESOLVER_PATH@/@BOUNDED_WATCHER@ in
+# templates/arm_watcher_wrapper.template, substituted by the provisioner; raw
 # "@OVERLAY_PATH@" stays in the fork source). PI_CONFIG_FILES is an omp overlay
 # queue: any pre-existing value is APPENDED to (the overlay goes last), never
 # replaced. If the literal placeholder survives to runtime, this wrapper prints

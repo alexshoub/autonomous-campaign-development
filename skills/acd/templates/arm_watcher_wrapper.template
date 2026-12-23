@@ -2,12 +2,15 @@
 # arm_watcher_wrapper.template — arm the ШТАТНЫЙ ACD bounded_watcher.sh with the Orca
 # CLI/profile bound to the chat's VERIFIED runtime id.
 #
-# Placeholders (substituted by the campaign when the served dir is created):
+# Placeholders (ALL substituted mechanically by provision_served.sh at provision time —
+# the START checklist never hand-edits this file; re-running the provisioner is a no-op
+# on an existing instantiated copy):
 #   @SERVED_DIR@     served campaign dir (holds runtime.json, watcher.env, event files)
 #   @RUN_TREE@       writer worktree path (WATCHER_WATCHED, field 1)
 #   @WRITER_JSONL@   writer session jsonl path (WATCHER_WATCHED, field 2)
 #   @WRITER_HANDLE@  writer terminal handle (WATCHER_WATCHED, field 3)
 #   @RESOLVER_PATH@  absolute path to orca_runtime_resolver.sh (shipped next to this template)
+#   @BOUNDED_WATCHER@ absolute path to templates/bounded_watcher.sh (the ШТАТНЫЙ watcher body)
 # The verified runtime id itself lives in @SERVED_DIR@/runtime.json (dispatch-pinned;
 # verified via `orca agent show <own-session>` -> _meta.runtimeId).
 #
@@ -34,4 +37,4 @@ exec env ORCA_CLI_COMMAND="$ORCA_CLI_PATH" \
   WATCHER_EVENT_LOG="$S/watcher-events.jsonl" WATCHER_LOCK="$S/watcher.lock" \
   WATCHER_SLICE_BUDGET=3600 WATCHER_POLL_INTERVAL=20 \
   WATCHER_WATCHED="@RUN_TREE@|@WRITER_JSONL@|@WRITER_HANDLE@" \
-  bash /Users/alexshoub/.hermes-next/skills/acd/templates/bounded_watcher.sh
+  bash "@BOUNDED_WATCHER@"

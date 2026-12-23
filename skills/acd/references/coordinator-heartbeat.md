@@ -54,7 +54,13 @@ host - disclose that honestly rather than claiming it.
 2. **Baseline, then arm.** The watcher takes commit baselines at spawn; commits that
    landed before the spawn are the coordinator's own context, not events. Events arm
    from the second poll; the first exit wakes the coordinator with one JSON event
-   line.
+   line. Arm THROUGH the served `arm_watcher_wrapper.sh` (instantiated from
+   `templates/arm_watcher_wrapper.template` by the Action #0 provisioner,
+   `provision_served.sh provision <served-dir> <run-tree> <writer-jsonl>
+   <writer-handle> [campaign-id]`): resolver -> quoted `watcher.env` -> source ->
+   pid/stamp recording -> exec into the bounded watcher, so `watcher.pid` /
+   `watcher.started` stay authoritative for the reconcile health check. A manual
+   raw-template arm bypasses that recording and reads as dead to the loop's Step 2.
 3. **On wake: classify, act, re-arm or stop.** Read state/TODO/evidence, classify
    the event, and continue the campaign as already authorized (dispatch, review
    commissioning, integration - within the approved plan and attempt budget,
