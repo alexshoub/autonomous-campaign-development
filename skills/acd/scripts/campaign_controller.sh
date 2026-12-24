@@ -1189,6 +1189,31 @@ ps_elapsed_secs() {  # ps_elapsed_secs <pid> -> seconds on stdout, "" on any fai
   case "$secs$mins$hrs" in *[!0-9]*) return 1;; esac
   printf '%s\n' $(( hrs * 3600 + mins * 60 + secs ))
 }
+
+# REPAIR-6 (option B) — STRICT IN-GRAMMAR DUTY-VALUE VALIDATION (operator-approved).
+# Grammar = what the downstream parser represents: WATCHER_WATCHED is SPACE-SEPARATED
+# (bounded_watcher.sh `read -r -a _items`), fields '|'-separated, serialized into
+# campaign-chat.env single-quoted lines and instantiated into the wrapper double-quoted
+# duty line. A duty value is VALID iff every byte is in the allowlist class: Unicode
+# letters/digits + / . _ - ~ @ + , : % ( ) [ ]. ONE canonical predicate; this is the
+# controller's BYTE-IDENTICAL twin of provision_served.sh's duty_validate — the suite's
+# twin-equivalence leg diffs the TWIN-FINGERPRINT-marked bodies and asserts IDENTICAL
+# verdicts over a shared value matrix (valid values incl. Cyrillic; each deny char;
+# empty; '-').
+# TWIN-FINGERPRINT:BEGIN duty_validate_v1 (byte-identical in provision_served.sh)
+duty_ok() {  # duty_ok <value> -> rc 0 iff every byte is inside the duty grammar
+  DUTY_ARG="$(printf '%s' "$1" | base64)" python3 -c 'import base64,re,sys,os
+try:
+    v = base64.b64decode(os.environ["DUTY_ARG"]).decode("utf-8")
+except Exception:
+    v = None
+sys.exit(0 if v is not None and re.fullmatch(r"[\w/._~@+,:%()\[\]-]+", v) else 1)' 2>/dev/null
+}
+duty_validate() {  # duty_validate <field-name> <value> -> loud rc2 refuse outside the duty grammar
+  duty_ok "$2" || { echo "FATAL: duty value for $1 is unrepresentable in the duty grammar (allowlist: Unicode letters/digits and /._-~@+,:%()[] only; no space, quote, pipe, dollar, backtick, backslash, control bytes) — refused before any artifact is written" >&2; exit 2; }
+}
+# TWIN-FINGERPRINT:END duty_validate_v1
+
 reconcile_watcher_rearm() {  # reconcile_watcher_rearm <walive> <wmatch> -> prints the WATCHER verdict line; never aborts the reconcile
   local walive="$1" wmatch="$2"
   local WRAP S
@@ -1227,13 +1252,48 @@ except Exception: print("clear")' "$CAMPAIGN_STATE_PATH" 2>/dev/null) || sp_paus
     [ "$sp_pause" = "held" ] && { echo "WATCHER: arm REFUSED operator-pause (STATE pause actor=operator stands — pause wins, never self-released)"; set -e; return 0; }
   fi
   WRAP="$SERVED/arm_watcher_wrapper.sh"
-  # REPAIR-3: an ALREADY-EXISTING DEFECTIVE wrapper ("-|-|" placeholder triplet inside) is
-  # NOT readiness — it would ERROR-exit within seconds. Refuse loudly BEFORE any arm (the
-  # check runs on EVERY path, present-wrapper and post-recovery alike): never re-instantiated
-  # blindly (the idempotent provisioner would keep the defective copy) and never armed-over.
-  # F4/guard order unchanged: ESTOP and operator pause were refused above.
+  # REPAIR-3/REPAIR-4: an ALREADY-EXISTING wrapper whose WATCHER_WATCHED is not a FULL
+  # valid triplet is NOT readiness. The historical '-|-|-' placeholder keeps its exact
+  # verdict; a MIXED triplet (any '-' or EMPTY or MISSING field — e.g. 'tree|-|handle')
+  # gets the sibling verdict naming the defect, never an arm (it would ERROR-exit within
+  # seconds). F4/guard order unchanged: ESTOP and operator pause were refused above.
+  local WW_D WW_J WW_H WWRAP_LINE WW_RAW_D WW_RAW_J WW_RAW_H
+  WW_D="full"; WW_J="full"; WW_H="full"
+  if [ -f "$WRAP" ]; then
+    # EXTRACTED: marker separates "a duty line exists" from "the duty line is EMPTY" —
+    # an empty WATCHER_WATCHED value must classify as incomplete, never pass silently.
+    WWRAP_LINE=$(sed -n 's/^[[:space:]]*\(export \)\{0,1\}WATCHER_WATCHED="\([^"]*\)".*$/EXTRACTED:\2/p' "$WRAP" 2>/dev/null | head -1)
+    if [ -n "$WWRAP_LINE" ]; then
+      WWRAP_LINE="${WWRAP_LINE#EXTRACTED:}"
+      if [ -z "$WWRAP_LINE" ]; then
+        WW_D="bad"; WW_J="bad"; WW_H="bad"   # empty duty line: no watchable target at all
+      else
+        WW_D="${WWRAP_LINE%%|*}"; WWRAP_LINE="${WWRAP_LINE#*|}"
+        WW_J="${WWRAP_LINE%%|*}"
+        WW_H="${WWRAP_LINE#*|}"
+        WW_RAW_D="$WW_D"; WW_RAW_J="$WW_J"; WW_RAW_H="$WW_H"
+        case "$WW_D" in ""|-*) WW_D="bad";; *) WW_D="ok";; esac
+        case "$WW_J" in ""|-*) WW_J="bad";; *) WW_J="ok";; esac
+        case "$WW_H" in ""|-*) WW_H="bad";; *) WW_H="ok";; esac
+      fi
+    elif grep -qE '^[[:space:]]*(export[[:space:]]+)?WATCHER_WATCHED=' "$WRAP" 2>/dev/null; then
+      WW_D="bad"; WW_J="bad"; WW_H="bad"     # duty line present but unparsable/multi-line
+    else
+      :   # no duty line at all: legacy f1 fixture wrappers arm as today
+    fi
+    # REPAIR-6 (option B): deny bytes inside ANY WATCHER_WATCHED field are caught by this
+    # completeness gate (byte-in-grammar check per RAW field value) with the named
+    # refusal — a hand-forged wrapper is never armed.
+    if [ "${WW_D:-}" = "ok" ] && ! duty_ok "$WW_RAW_D"; then WW_D="deny"; fi
+    if [ "${WW_J:-}" = "ok" ] && ! duty_ok "$WW_RAW_J"; then WW_J="deny"; fi
+    if [ "${WW_H:-}" = "ok" ] && ! duty_ok "$WW_RAW_H"; then WW_H="deny"; fi
+  fi
   if [ -f "$WRAP" ] && grep -q -- '-|-|-' "$WRAP" 2>/dev/null; then
     echo "WATCHER: arm REFUSED wrapper-defective ($WRAP carries the '-'-'-' placeholder triplet — it ERROR-exits within seconds; run a FULL provision_served.sh provision <served> <run-tree> <writer-jsonl> <writer-handle> with the real handles (after removing the defective wrapper), or keep the watcher unarmed)"
+    set -e; return 0
+  fi
+  if [ -f "$WRAP" ] && { [ "$WW_D" = "bad" ] || [ "$WW_D" = "deny" ] || [ "$WW_J" = "bad" ] || [ "$WW_J" = "deny" ] || [ "$WW_H" = "bad" ] || [ "$WW_H" = "deny" ]; }; then
+    echo "WATCHER: arm REFUSED wrapper-incomplete ($WRAP carries an incomplete watcher duty triplet in existing wrapper — not readiness; re-provision with a full triplet; run-tree/jsonl/handle field states: ${WW_D}/${WW_J}/${WW_H}; state deny = a field byte is outside the duty grammar — unrepresentable)"
     set -e; return 0
   fi
   if [ ! -f "$WRAP" ] || [ ! -r "$WRAP" ]; then
@@ -1284,8 +1344,30 @@ except Exception: print("clear")' "$CAMPAIGN_STATE_PATH" 2>/dev/null) || sp_paus
       RT_JSONL=$(sed -n "s/^ARO_WATCH_WRITER_JSONL='\(.*\)'\$/\1/p" "$SERVED/campaign-chat.env" 2>/dev/null | head -1)
       RT_HANDLE=$(sed -n "s/^ARO_WATCH_WRITER_HANDLE='\(.*\)'\$/\1/p" "$SERVED/campaign-chat.env" 2>/dev/null | head -1)
     fi
-    WATCH_DUTY="none"
+    # REPAIR-6 (option B) — site 2: hand-edited ARO_WATCH_* pins are validated at the
+    # RECOVERY READ, BEFORE any wrapper instantiation / re-pin / watcher launch. A pin
+    # value outside the duty grammar (space/quote/pipe/dollar/backtick/backslash/control
+    # byte) cannot survive the downstream grammars (space-separated WATCHER_WATCHED items,
+    # '|'-fields, single-quoted env lines, double-quoted wrapper line): the refusal is
+    # LOUD and names the offending field + the deny reason. No wrapper is instantiated,
+    # no pin re-written, nothing armed.
+    if [ -n "$RT_TREE" ] && ! duty_ok "$RT_TREE"; then
+      echo "WATCHER: arm REFUSED duty-pin-unrepresentable (hand-edited/foreign ARO_WATCH_RUN_TREE pin is outside the duty grammar — allowlist: Unicode letters/digits and /._-~@+,:%()[] only, no space/quote/pipe/dollar/backtick/backslash/control bytes; run-tree: '$RT_TREE'; operator re-provisions with a full in-grammar triplet)"; set -e; return 0
+    fi
+    if [ -n "$RT_JSONL" ] && ! duty_ok "$RT_JSONL"; then
+      echo "WATCHER: arm REFUSED duty-pin-unrepresentable (hand-edited/foreign ARO_WATCH_WRITER_JSONL pin is outside the duty grammar — allowlist: Unicode letters/digits and /._-~@+,:%()[] only, no space/quote/pipe/dollar/backtick/backslash/control bytes; writer-jsonl: '$RT_JSONL'; operator re-provisions with a full in-grammar triplet)"; set -e; return 0
+    fi
+    if [ -n "$RT_HANDLE" ] && ! duty_ok "$RT_HANDLE"; then
+      echo "WATCHER: arm REFUSED duty-pin-unrepresentable (hand-edited/foreign ARO_WATCH_WRITER_HANDLE pin is outside the duty grammar — allowlist: Unicode letters/digits and /._-~@+,:%()[] only, no space/quote/pipe/dollar/backtick/backslash/control bytes; writer-handle: '$RT_HANDLE'; operator re-provisions with a full in-grammar triplet)"; set -e; return 0
+    fi
+    # REPAIR-4 G2: ANY pin present means writer duty EXISTS on this surface — the
+    # no-duty ("no writer duty derivable") wording is only for the TRUE no-pin case.
+    RT_HAS_DUTY=0
     if [ -n "$RT_TREE" ] || [ -n "$RT_JSONL" ] || [ -n "$RT_HANDLE" ]; then
+      RT_HAS_DUTY=1
+    fi
+    WATCH_DUTY="none"
+    if [ "$RT_HAS_DUTY" = "1" ]; then
       # SOME duty evidence exists — the full triplet is required (state b/c decision).
       if [ -n "$RT_TREE" ] && [ -n "$RT_JSONL" ] && [ -n "$RT_HANDLE" ] \
          && [ ! "${RT_TREE}" = "-" ] && [ ! "${RT_JSONL}" = "-" ] && [ ! "${RT_HANDLE}" = "-" ] \
@@ -1302,7 +1384,15 @@ except Exception: print("clear")' "$CAMPAIGN_STATE_PATH" 2>/dev/null) || sp_paus
     # legacy_no_refusal + the frozen no-refusal legs depend on them). The three-state
     # classification applies on the FEASIBLE recovery surface only.
     if [ ! -x "$PROV" ] || [ ! -f "$SERVED/runtime.json" ]; then
-      if [ ! -f "$SERVED/watcher.pid" ]; then
+      # REPAIR-4 G2: duty pins present + wrapper absent is operator-actionable PENDING
+      # duty — NEVER the no-duty wording and never a silent FYI (the pins exist on BOTH
+      # feasible and recovery-infeasible surfaces). Wording constraint: this verdict must
+      # not carry the legacy line's terms (the honest-no-duty wording stays exclusive to
+      # the true no-pin surface). The byte-identical legacy lines stand ONLY on the
+      # true no-pin surface (pair_ab legacy_no_refusal, frozen no-refusal legs).
+      if [ "$RT_HAS_DUTY" = "1" ]; then
+        echo "WATCHER: pending duty — the served ARO_WATCH_* pins carry an incomplete duty triplet (not readiness; re-provision with a full triplet); run-tree/jsonl/handle: '${RT_TREE:-}'/'${RT_JSONL:-}'/'${RT_HANDLE:-}'"
+      elif [ ! -f "$SERVED/watcher.pid" ]; then
         # NO pidfile AND no wrapper AND no recovery surface: the byte-identical legacy
         # FYI verdict stands (no arm attempt was possible; nothing refused).
         echo "WATCHER: dead or pid-mismatch (walive=$walive wmatch=$wmatch) — no served arm_watcher_wrapper.sh: watcher surface not provisioned (operator FYI, not a controller send)"
@@ -1313,7 +1403,8 @@ except Exception: print("clear")' "$CAMPAIGN_STATE_PATH" 2>/dev/null) || sp_paus
     fi
     if [ "$WATCH_DUTY" = "none" ]; then
       # (a) NO writer duty on a FEASIBLE recovery surface: the honest loud verdict — no arm
-      # attempt, no wrapper invented, no '-'-triplet instantiation.
+      # attempt, no wrapper invented, no '-'-triplet instantiation. (Reachable ONLY with
+      # zero ARO_WATCH_* pins — any pin routes to pending/required above.)
       if [ ! -f "$SERVED/watcher.pid" ]; then
         echo "WATCHER: dead or pid-mismatch (walive=$walive wmatch=$wmatch) — no served arm_watcher_wrapper.sh and no writer duty derivable on this surface (no ARO_WATCH_* pins): pure slice-watcher duty NOT inferred — watcher surface not provisioned for a watched writer (operator FYI, not a controller send; a full provision_served.sh run with real handles arms the watched writer)"
       else
@@ -1349,6 +1440,16 @@ except Exception: print("clear")' "$CAMPAIGN_STATE_PATH" 2>/dev/null) || sp_paus
   fi
   local NEWPID=$!
   disown "$NEWPID" 2>/dev/null || true
+  # REPAIR-4 (compat): record the spawn FACT before the confirm poll. The template wrapper
+  # records its own pid/stamp at exec, but a minimal/indented wrapper may exec straight into
+  # the watcher body and leave the stale record standing — the poll below would then refuse
+  # an arm that in fact launched. NEWPID IS the watcher pid (exec preserves it) and the
+  # epoch is its start: the same two facts the wrapper would write; a wrapper-side record
+  # overwrites ours with equivalent values (F4: replacing the dead stale record we own).
+  local SPAWN_T0
+  SPAWN_T0=$(date +%s)
+  printf '%s\n' "$NEWPID" > "$SERVED/watcher.pid" 2>/dev/null || true
+  printf '%s\n' "$SPAWN_T0" > "$SERVED/watcher.started" 2>/dev/null || true
   # (d) verify with the SAME age-match logic as the healthy leg: the wrapper records ITS pid
   # (exec preserves it) into watcher.pid + watcher.started; if the record is not (yet) ours,
   # the poll window decides arm-unconfirmed — the verdict is the loud operator surface.

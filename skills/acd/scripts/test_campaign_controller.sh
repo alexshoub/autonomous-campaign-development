@@ -4263,6 +4263,9 @@ f1_wrap_install() {  # f1_wrap_install <served> [delay-secs]
   cat > "$sdir/arm_watcher_wrapper.sh" <<WRAP
 #!/bin/bash
 # f123 F1 fixture: the START-time arm form minimized to its controller-consumed surface.
+# REPAIR-4: a full valid duty triplet line (the controller's arm-leg completeness gate
+# parses it; a '-'/empty field would be refused as an incomplete wrapper).
+WATCHER_WATCHED="$ROOT/f1-duty-tree|$ROOT/f1-duty.jsonl|f1-duty-term"
 echo \$\$ > "$sdir/watcher.pid"
 printf '%s' "\$(date +%s)" > "$sdir/watcher.started"
 echo "\$\$" >> "$ROOT/f1-armed-pids"
@@ -4456,7 +4459,7 @@ ENV
 
 # (p1) fresh empty served -> ALL mandatory provision-time artifacts created
 f1prov_fixture
-P_OUT=$(bash "$PROV" provision "$PSERV" "$PDIR/runtree" - - test-chat 2>&1); P_RC=$?
+P_OUT=$(bash "$PROV" provision "$PSERV" "$PDIR/runtree" "$ROOT/fk-writer-full.jsonl" "term_fk_full" test-chat 2>&1); P_RC=$?
 assert "f1prov_fresh_rc" 0 "$P_RC" "$(printf '%s' "$P_OUT" | tail -3)"
 for f in campaign-chat.env ownership_stamp.json runtime_shas.json cron_identity.json \
          chatkind_loop_instruction.md runtime.json arm_watcher_wrapper.sh; do
@@ -4476,7 +4479,7 @@ assert "f1prov_fresh_inventory_ok" "0" "$(bash "$PROV" inventory "$PSERV" >/dev/
 # (p2) idempotent second run: byte-stable no-op (no duplicates, no clobber)
 P_HASH_BEFORE=$(cat "$PSERV/arm_watcher_wrapper.sh" "$PSERV/chatkind_loop_instruction.md" "$PSERV/runtime.json" "$PSERV/ownership_stamp.json" "$PSERV/cron_identity.json" | shasum -a 256 | cut -d' ' -f1)
 printf '999999\n' > "$PSERV/watcher.pid"; printf '1000\n' > "$PSERV/watcher.started"   # stale pidfile present across re-provision
-P_OUT2=$(bash "$PROV" provision "$PSERV" "$PDIR/runtree" - - test-chat 2>&1); P_RC2=$?
+P_OUT2=$(bash "$PROV" provision "$PSERV" "$PDIR/runtree" "$ROOT/fk-writer-full.jsonl" "term_fk_full" test-chat 2>&1); P_RC2=$?
 assert "f1prov_idempotent_rc" 0 "$P_RC2" "$(printf '%s' "$P_OUT2" | tail -2)"
 P_HASH_AFTER=$(cat "$PSERV/arm_watcher_wrapper.sh" "$PSERV/chatkind_loop_instruction.md" "$PSERV/runtime.json" "$PSERV/ownership_stamp.json" "$PSERV/cron_identity.json" | shasum -a 256 | cut -d' ' -f1)
 assert "f1prov_idempotent_byte_stable" "$P_HASH_BEFORE" "$P_HASH_AFTER" "re-run leaves every instantiated artifact byte-identical"
@@ -4485,12 +4488,12 @@ assert "f1prov_idempotent_no_dup_wrapper" "1" "$(find "$PSERV" -name 'arm_watche
 
 # (p3) LIVE age-matched watcher present -> provisioning preserves pid/started, does NOT arm
 f1prov_fixture
-bash "$PROV" provision "$PSERV" "$PDIR/runtree" - - test-chat >/dev/null 2>&1
+bash "$PROV" provision "$PSERV" "$PDIR/runtree" "$ROOT/fk-writer-full.jsonl" "term_fk_full" test-chat >/dev/null 2>&1
 ensure_live_pid
 W_LIVE_STAMP=$(( $(date +%s) - 60 ))
 printf '%s\n' "$SLEEP_PID" > "$PSERV/watcher.pid"
 printf '%s\n' "$W_LIVE_STAMP" > "$PSERV/watcher.started"   # live pid, age-matched epoch record
-P_OUT3=$(bash "$PROV" provision "$PSERV" "$PDIR/runtree" - - test-chat 2>&1); P_RC3=$?
+P_OUT3=$(bash "$PROV" provision "$PSERV" "$PDIR/runtree" "$ROOT/fk-writer-full.jsonl" "term_fk_full" test-chat 2>&1); P_RC3=$?
 assert "f1prov_live_rc" 0 "$P_RC3" "$(printf '%s' "$P_OUT3" | tail -2)"
 assert "f1prov_live_pid_kept" "$SLEEP_PID" "$(cat "$PSERV/watcher.pid" 2>/dev/null)" "live age-matched watcher.pid preserved verbatim"
 assert "f1prov_live_stamp_kept" "$W_LIVE_STAMP" "$(cat "$PSERV/watcher.started" 2>/dev/null)" "watcher.started preserved verbatim"
@@ -4498,15 +4501,18 @@ assert "f1prov_live_no_new_arm" "1" "$([ -x "$PSERV/arm_watcher_wrapper.sh" ] &&
 
 # (p4) foreign-pid (mismatched) -> preserved untouched
 f1prov_fixture
-bash "$PROV" provision "$PSERV" "$PDIR/runtree" - - test-chat >/dev/null 2>&1
+bash "$PROV" provision "$PSERV" "$PDIR/runtree" "$ROOT/fk-writer-full.jsonl" "term_fk_full" test-chat >/dev/null 2>&1
 ensure_live_pid
 printf '%s\n' "$STUB_OWNER_PID" > "$PSERV/watcher.pid"    # live stub, NOT age-matched (epoch 1000)
 printf '1000\n' > "$PSERV/watcher.started"
-bash "$PROV" provision "$PSERV" "$PDIR/runtree" - - test-chat >/dev/null 2>&1; P_RC4=$?
+bash "$PROV" provision "$PSERV" "$PDIR/runtree" "$ROOT/fk-writer-full.jsonl" "term_fk_full" test-chat >/dev/null 2>&1; P_RC4=$?
 assert "f1prov_foreign_rc" 0 "$P_RC4"
 assert "f1prov_foreign_pid_kept" "$STUB_OWNER_PID" "$(cat "$PSERV/watcher.pid" 2>/dev/null)" "foreign/mismatched pidfile NEVER touched (F4: ownership elsewhere)"
 
 # (p5) campaign isolation: two served dirs do not cross-reference
+# LEGACY all-dash provisions (4515/4516): intended NO-DUTY per contract — '-' is the
+# no-duty marker; the no-duty path produces NO wrapper and NO duty pins, and this leg
+# asserts only cross-reference isolation, never wrapper/pin artifacts. Behavior unchanged.
 f1prov_fixture; PA_SERV="$PSERV"; PA_PDIR="$PDIR"
 f1prov_fixture; PB_SERV="$PSERV"; PB_PDIR="$PDIR"
 bash "$PROV" provision "$PA_SERV" "$PA_PDIR/runtree" - - test-chat >/dev/null 2>&1
@@ -4620,6 +4626,21 @@ assert "f1prov_nopid_rc" 0 "$RC" "$(cat "$ROOT/f1-out")"
 assert "f1prov_nopid_fyi_line" "WATCHER: dead or pid-mismatch (walive=0 wmatch=0) — no served arm_watcher_wrapper.sh: watcher surface not provisioned (operator FYI, not a controller send)" "$(grep '^WATCHER:' "$ROOT/f1-out" | head -1)" "the no-pidfile+no-wrapper legacy FYI verdict is byte-identical (kept)"
 assert "f1prov_nopid_no_provision" "0" "$([ -f "$S/arm_watcher_wrapper.sh" ] && echo 1 || echo 0)" "recovery NEVER provisions when runtime.json is absent (non-watcher surfaces keep their shape)"
 
+# (w2b) REPAIR-4 G2 honesty: duty pins present + wrapper ABSENT + recovery infeasible
+# (no runtime.json) = operator-actionable PENDING duty — NEVER the no-duty wording
+# (the frozen matrix duty_nowrap leg, in-suite mirror).
+f1_fixture
+f1_wp
+printf "ARO_WATCH_RUN_TREE='%s'\n" "$ROOT/duty-tree" >> "$S/campaign-chat.env"
+printf "ARO_WATCH_WRITER_JSONL='%s'\n" "$ROOT/no-such-writer.jsonl" >> "$S/campaign-chat.env"
+printf "ARO_WATCH_WRITER_HANDLE='%s'\n" "term_duty" >> "$S/campaign-chat.env"
+printf '999999\n' > "$S/watcher.pid"; printf '1766058060\n' > "$S/watcher.started"
+f1_run
+assert "r4_duty_nowrap_rc" 0 "$RC" "$(cat "$ROOT/f1-out")"
+assert "r4_duty_nowrap_not_noduty" "0" "$(grep -c 'no writer duty derivable' "$ROOT/f1-out")" "duty pins exist -> the no-duty wording is forbidden on this surface"
+assert "r4_duty_nowrap_loud" "1" "$(grep -c 'pending duty' "$ROOT/f1-out")" "duty present + wrapper absent = one loud operator-actionable pending-duty verdict"
+assert "r4_duty_nowrap_not_armed" "0" "$(grep -c 'WATCHER: armed' "$ROOT/f1-out")" "pending duty NEVER reports armed"
+
 # (w3) absent wrapper + duty pins + runtime.json present -> RECOVERY provisions the wrapper
 # with the REAL triplet and arms — HEADLESS FK-stub chain (REPAIR-3 tautology fix: the
 # fresh-arm proof = the FK stub performing the watcher's own checks beyond the three
@@ -4718,9 +4739,32 @@ assert_contains "r3_defwrap_verdict" "WATCHER: arm REFUSED wrapper-defective" "$
 assert "r3_defwrap_not_reinstantiated" "$WDEF_HASH" "$(shasum -a 256 "$PSERV/arm_watcher_wrapper.sh" | cut -d' ' -f1)" "the defective wrapper is NEVER blind-re-instantiated (byte-identical after the refusal)"
 assert "r3_defwrap_not_armed" "0" "$(grep -c 'WATCHER: armed' "$ROOT/f1-out")" "the defective-wrapper reconcile never reports armed"
 
+# (r3-d) REPAIR-4 G2: MIXED triplet wrappers ('tree|-|handle' — the literal '-|-|-' grep
+# is blind to these) and EMPTY-field wrappers are NOT readiness: loud sibling refusal.
+r3_mixed_wrap() {  # r3_mixed_wrap <tag> <triplet-line>
+  f1prov_fixture
+  printf '#!/bin/bash\nWATCHER_WATCHED="%s"\nSERVED_DIR="$PSERV"\nexec sleep 3600\n' "$2" > "$PSERV/arm_watcher_wrapper.sh"
+  chmod 700 "$PSERV/arm_watcher_wrapper.sh"
+  printf '999999\n' > "$PSERV/watcher.pid"; printf '1766080860\n' > "$PSERV/watcher.started"
+  INSTR=$(instr_for r3mx-$1)
+  S="$PSERV"; FXSTATE="$PDIR/state.db"
+  "$CC" "$PSERV" hash-pin >/dev/null 2>&1   # the drift record (verify_hash_record)
+  f1_run
+}
+r3_mixed_wrap mixed "tree-v|-|handle-v"
+assert "r3_mx_rc" 0 "$RC" "$(cat "$ROOT/f1-out")"
+assert "r3_mx_no_armed" "0" "$(grep -c 'WATCHER: armed' "$ROOT/f1-out")" "a mixed triplet wrapper (tree|-|handle) is NEVER armed"
+assert_contains "r3_mx_loud" "incomplete watcher duty triplet in existing wrapper" "$(cat "$ROOT/f1-out")" "mixed triplets beyond the literal '-|-|-' must be named loudly"
+r3_mixed_wrap empty 'tree-v||handle-v'
+assert "r3_me_no_armed" "0" "$(grep -c 'WATCHER: armed' "$ROOT/f1-out")" "an EMPTY field in the wrapper triplet is NEVER armed"
+assert_contains "r3_me_loud" "incomplete watcher duty triplet in existing wrapper" "$(cat "$ROOT/f1-out")" "empty-field wrappers must be named loudly"
+r3_mixed_wrap alldash "-|-|-"
+assert "r3_ad_no_armed" "0" "$(grep -c 'WATCHER: armed' "$ROOT/f1-out")" "the all-dash wrapper is NEVER armed"
+assert_contains "r3_ad_loud" "wrapper-defective" "$(cat "$ROOT/f1-out")" "the all-dash wrapper keeps its exact defective verdict"
+
 # (i1) instruction alignment: the instantiated copy carries the CURRENT watcher wording
 f1prov_fixture
-bash "$PROV" provision "$PSERV" "$PDIR/runtree" - - test-chat >/dev/null 2>&1
+bash "$PROV" provision "$PSERV" "$PDIR/runtree" "$ROOT/fk-writer-full.jsonl" "term_fk_full" test-chat >/dev/null 2>&1
 assert "f1prov_instr_current_wording" "1" "$(grep -c 'reconcile ARMS the watcher itself' "$PSERV/chatkind_loop_instruction.md")" "instantiated instruction contains the CURRENT watcher wording (f123 F1 step-2 contract: controller arms, tick relays)"
 assert "f1prov_instr_no_legacy_claim" "0" "$(grep -c 're-arm is the tick instruction' "$PSERV/chatkind_loop_instruction.md")" "no legacy self-arm claim survives in the instantiated copy"
 
@@ -6854,6 +6898,376 @@ COMBO_SEND_LINE=$(grep -n '^== send to campaign chat' "$ROOT/fr2-combo.out" | he
 assert "fr2_combo_degraded_pre_send_order" 1 "$([ -n "$COMBO_DEG_LINE" ] && [ -n "$COMBO_SEND_LINE" ] && [ "$COMBO_DEG_LINE" -lt "$COMBO_SEND_LINE" ] && echo 1 || echo 0)" "DEGRADED line $COMBO_DEG_LINE vs send line $COMBO_SEND_LINE — the DEGRADED reason must precede the restore send"
 assert "fr2_combo_send_landed" 0 "$(send_logged "$LOG")" "the absent-row arm proceeds through the derived 30m default"
 
+# ==================== REPAIR-4: condensed frozen-matrix mirror (r4) ====================
+# Condensed representative mirror of the FROZEN repair4 RED matrix (aro_evidence/t4/
+# repair4_red/matrix_red.sh, never modified): V,V,V / mixed partials / all-dash /
+# all-empty on BOTH paths (provision instantiation + controller arm through an existing
+# wrapper) + the migration re-provision + duty-present-wrapper-absent honesty. Hermetic
+# FK stubs only, no desktop gating, bounded output.
+R4V="$ROOT/r4-valid-tree"                    # a valid run-tree VALUE (existence not required by G1/G2)
+r4_provision() {  # r4_provision <tag> <rt> <jl> <hd> -> R4RC/R4OUT/nowrap-set
+  r4_mk
+  R4OUT=$(bash "$PROV" provision "$PSERV" "$2" "$3" "$4" test-chat 2>&1); R4RC=$?
+  R4NOWRAP=0; [ -f "$PSERV/arm_watcher_wrapper.sh" ] || R4NOWRAP=1
+}
+r4_mk() {  # fresh served fixture for one provision cell
+  f1prov_fixture
+  : > "$ROOT/r4-writer.jsonl" 2>/dev/null || : > /dev/null
+}
+# --- P-path: wrapper instantiated ONLY on V,V,V; mixed partials/all-empty refuse loudly;
+# all-dash = honest NO-DUTY (rc 0, no wrapper, NO 'PROVISION-OK' false-ok claim).
+r4_provision vvv "$R4V" "$ROOT/r4-writer.jsonl" handle-v
+assert "r4p_vvv_wrap" "1" "$([ "$R4NOWRAP" = 0 ] && echo 1 || echo 0)"
+assert "r4p_vvv_rc" "0" "$R4RC" "$(printf '%s' "$R4OUT" | tail -2)"
+assert "r4p_vvv_nodash" "0" "$(grep -c -- '-|-' "$PSERV/arm_watcher_wrapper.sh" 2>/dev/null)"
+assert_contains "r4p_vvv_ok" "PROVISION-OK" "$(printf '%s' "$R4OUT")"
+# LEGACY all-dash provision (6921): intended NO-DUTY per contract — rc0, NO wrapper, NO
+# pins, no PROVISION-OK claim; exactly what the three legs below assert. Unchanged.
+r4_provision ddd "-" "-" "-"
+assert "r4p_ddd_nowrap" "1" "$R4NOWRAP" "all-dash: honest no-duty -> NO wrapper"
+assert "r4p_ddd_rc" "0" "$R4RC" "$(printf '%s' "$R4OUT" | tail -2)"
+assert "r4p_ddd_no_false_ok" "0" "$(grep -c 'PROVISION-OK' <<<"$(printf '%s' "$R4OUT")")" "all-dash NEVER claims the full provision-time OK token"
+assert_contains "r4p_ddd_noduty_line" "PROVISION-NO-DUTY" "$(printf '%s' "$R4OUT")"
+# LEGACY dash/empty triplet calls (dvd/dee/edv below): intended INCOMPLETE-TRIPLET
+# refuse per contract — rc2 loud, no wrapper, no pins; each leg asserts exactly that.
+# Not all-dash, so no no-duty path applies. Behavior unchanged.
+r4_provision dvd "$R4V" "-" "handle-v"
+assert "r4p_dvd_nowrap" "1" "$R4NOWRAP" "mixed triplet (V,D,V): NO wrapper"
+assert "r4p_dvd_refuse_rc" "2" "$R4RC"
+assert_contains "r4p_dvd_loud" "incomplete duty triplet" "$(printf '%s' "$R4OUT")"
+r4_provision eee "" "" ""
+assert "r4p_eee_nowrap" "1" "$R4NOWRAP" "all-empty triplet: NO wrapper"
+assert "r4p_eee_refuse_rc" "2" "$R4RC"
+assert_contains "r4p_eee_loud" "incomplete duty triplet" "$(printf '%s' "$R4OUT")"
+r4_provision dee "$R4V" "-" ""
+assert "r4p_dee_refuse_rc" "2" "$R4RC"
+r4_provision edv "" "-" "handle-v"
+assert "r4p_edv_refuse_rc" "2" "$R4RC"
+# missing mandatory ARGS -> usage refuse rc 3, no wrapper, no artifacts
+r4_mk
+OUT=$(bash "$PROV" provision "$PSERV" "$R4V" 2>&1); MRC=$?
+assert "r4p_missing_args_refuse" "3" "$MRC" "out: $OUT"
+assert "r4p_missing_args_nowrap" "1" "$([ -f "$PSERV/arm_watcher_wrapper.sh" ] && echo 0 || echo 1)"
+# C-path: arm through an EXISTING wrapper — armed ONLY on V,V,V; any '-'/empty/missing
+# field -> loud verdict, never armed, never a silent no-duty claim.
+r4_arm() {  # r4_arm <tag> <rt> <jl> <hd> -> RC/OUT
+  f1prov_fixture
+  cat > "$PSERV/arm_watcher_wrapper.sh" <<WRAP
+#!/bin/bash
+WATCHER_WATCHED="$2|$3|$4" SERVED_DIR="$PSERV"
+echo "\$\$" > "$PSERV/watcher.pid"
+date +%s > "$PSERV/watcher.started"
+exec sleep 3600
+WRAP
+  chmod 700 "$PSERV/arm_watcher_wrapper.sh"
+  printf '999999\n' > "$PSERV/watcher.pid"; printf '1766080860\n' > "$PSERV/watcher.started"
+  INSTR=$(instr_for r4c-$1)
+  S="$PSERV"; FXSTATE="$PDIR/state.db"
+  "$CC" "$PSERV" hash-pin >/dev/null 2>&1
+  f1_run
+}
+r4_arm vvv "$R4V" "$ROOT/r4-writer.jsonl" handle-v
+assert "r4c_vvv_armed" "1" "$(grep -c 'WATCHER: armed' "$ROOT/f1-out")" "$(tail -3 "$ROOT/f1-out")"
+kill "$(cat "$PSERV/watcher.pid" 2>/dev/null)" 2>/dev/null || true
+r4_arm vvd "$R4V" "$ROOT/r4-writer.jsonl" "-"
+assert "r4c_vvd_no_armed" "0" "$(grep -c 'WATCHER: armed' "$ROOT/f1-out")"
+assert "r4c_vvd_loud" "1" "$(grep -cE 'REFUSED|DEGRADED|no-duty|not readiness|incomplete' "$ROOT/f1-out")"
+r4_arm eve "$R4V" "" ""
+assert "r4c_eve_no_armed" "0" "$(grep -c 'WATCHER: armed' "$ROOT/f1-out")"
+assert "r4c_eve_loud" "1" "$(grep -cE 'REFUSED|DEGRADED|no-duty|not readiness|incomplete' "$ROOT/f1-out")"
+# LEGACY all-dash arms (ddd/mig below): intended NO-DUTY per contract — the arm through
+# an existing wrapper must never arm on a dash triplet and must stay LOUD
+# (REFUSED/DEGRADED/incomplete); both legs assert exactly that. Unchanged.
+r4_arm ddd "-" "-" "-"
+assert "r4c_ddd_no_armed" "0" "$(grep -c 'WATCHER: armed' "$ROOT/f1-out")"
+assert "r4c_ddd_loud" "1" "$(grep -cE 'REFUSED|DEGRADED|no-duty|not readiness|incomplete' "$ROOT/f1-out")"
+r4_arm ede "-" "" "handle-v"
+assert "r4c_ede_no_armed" "0" "$(grep -c 'WATCHER: armed' "$ROOT/f1-out")"
+assert "r4c_ede_loud" "1" "$(grep -cE 'REFUSED|DEGRADED|no-duty|not readiness|incomplete' "$ROOT/f1-out")"
+# --- migration: old defective wrapper ('-|-|-') + full-triplet re-provision -> the
+# wrapper is UPGRADED in place (single WATCHER_WATCHED line, real values, no duplicates)
+# and the SAME reconcile arms through it.
+# LEGACY migration arm (mig): the dash triplet wrapper is the OLD DEFECTIVE shape; the
+# contract intent is loud no-arm, then the full re-provision below upgrades it in place.
+# The leg asserts exactly that (no armed + loud + upgrade). Unchanged.
+r4_arm mig "-" "-" "-"
+assert "r4m_mig_no_armed" "0" "$(grep -c 'WATCHER: armed' "$ROOT/f1-out")"
+assert "r4m_mig_loud" "1" "$(grep -cE 'REFUSED|DEGRADED|not readiness|incomplete|defective' "$ROOT/f1-out")"
+OUT=$(bash "$PROV" provision "$PSERV" "$R4V" "$ROOT/r4-writer.jsonl" handle-v test-chat 2>&1)
+assert "r4m_wrap" "1" "$([ -f "$PSERV/arm_watcher_wrapper.sh" ] && echo 1 || echo 0)"
+assert "r4m_nodash" "0" "$(grep -c -- '-|-' "$PSERV/arm_watcher_wrapper.sh" 2>/dev/null)"
+assert "r4m_single_line" "1" "$(grep -c 'WATCHER_WATCHED=' "$PSERV/arm_watcher_wrapper.sh")"
+assert "r4m_real_values" "1" "$(grep -c "WATCHER_WATCHED=\"$R4V|$ROOT/r4-writer.jsonl|handle-v\"" "$PSERV/arm_watcher_wrapper.sh")"
+printf '999999\n' > "$PSERV/watcher.pid"; printf '1766080860\n' > "$PSERV/watcher.started"
+f1_run
+assert "r4m_rearmed" "1" "$(grep -c 'WATCHER: armed' "$ROOT/f1-out")" "$(tail -3 "$ROOT/f1-out")" "after a full valid re-provision (in-place re-pin) the arm succeeds"
+kill "$(cat "$PSERV/watcher.pid" 2>/dev/null)" 2>/dev/null || true
+# --- duty-present + wrapper-absent = pending duty, NEVER a no-duty claim (G2 honesty)
+f1prov_fixture
+printf "ARO_WATCH_RUN_TREE='%s'\n" "$R4V" >> "$PSERV/campaign-chat.env"
+printf "ARO_WATCH_WRITER_JSONL='%s'\n" "$ROOT/r4-writer.jsonl" >> "$PSERV/campaign-chat.env"
+printf "ARO_WATCH_WRITER_HANDLE='%s'\n" "handle-v" >> "$PSERV/campaign-chat.env"
+printf '999999\n' > "$PSERV/watcher.pid"; printf '1766080860\n' > "$PSERV/watcher.started"
+INSTR=$(instr_for r4-duty)
+S="$PSERV"; FXSTATE="$PDIR/state.db"
+"$CC" "$PSERV" hash-pin >/dev/null 2>&1
+f1_run
+assert "r4d_not_noduty" "0" "$(grep -c 'no writer duty derivable' "$ROOT/f1-out")" "duty pins present -> the no-duty wording is FORBIDDEN"
+assert "r4d_loud" "1" "$(grep -c 'pending duty' "$ROOT/f1-out")" "duty present + wrapper absent = ONE operator-actionable pending-duty verdict"
+assert "r4d_not_armed" "0" "$(grep -c 'WATCHER: armed' "$ROOT/f1-out")"
+# --- REPAIR-4 mini-fix legs (aro_evidence/t4/repair4_red/mini_red.sh mirror) ---
+# (q) a duty-pin VALUE containing a single quote must REFUSE loudly BEFORE any artifact is
+# written: rc!=0, NO wrapper instantiated, and the SERVED env file stays byte-sourceable
+# (the hygiene case-pattern must match a REAL quote byte — an empty class never fires).
+r4_mk
+R4OUT=$(bash "$PROV" provision "$PSERV" "$R4V" "$ROOT/r4-writer.jsonl" "test'chat" test-chat 2>&1); R4RC=$?
+assert "r4q_refuse_rc" "2" "$R4RC" "$(printf '%s' "$R4OUT" | tail -1)"
+assert_contains "r4q_loud" "duty value for writer-handle is unrepresentable in the duty grammar" "$(printf '%s' "$R4OUT")" "the refuse names the offending field and the deny reason (REPAIR-6 duty-grammar validator message)"
+assert "r4q_nowrap" "1" "$([ -f "$PSERV/arm_watcher_wrapper.sh" ] && echo 0 || echo 1)" "a refused quote-bearing value instantiates NOTHING"
+assert "r4q_env_uncorrupted" "0" "$(bash -c ". '$PSERV/campaign-chat.env' >/dev/null 2>&1"; echo $?)" "the served env file must remain sourceable (no unterminated quote written)"
+# (ci) INDENTED (real-template-shape, two-space) wrappers are classified by the SAME gate:
+# a COMPLETE indented triplet ARMS (column-0 and indented forms treated equally); an
+# INCOMPLETE indented triplet gets the loud wrapper-incomplete REFUSE naming the states.
+r4_arm_ci() {  # r4_arm_ci <tag> <triplet> — indented wrapper in the template's exec-env shape
+  f1prov_fixture
+  cat > "$PSERV/arm_watcher_wrapper.sh" <<WRAP
+#!/bin/bash
+  WATCHER_WATCHED="$2" \
+  echo "\$\$" > "$PSERV/watcher.pid"
+  printf '%s' "\$(date +%s)" > "$PSERV/watcher.started"
+  sleep 3600
+WRAP
+  chmod 700 "$PSERV/arm_watcher_wrapper.sh"
+  printf '999999\n' > "$PSERV/watcher.pid"; printf '1766080860\n' > "$PSERV/watcher.started"
+  INSTR=$(instr_for r4ci-$1)
+  S="$PSERV"; FXSTATE="$PDIR/state.db"
+  "$CC" "$PSERV" hash-pin >/dev/null 2>&1
+  f1_run
+}
+r4_arm_ci ok "$R4V|$ROOT/r4-writer.jsonl|handle-v"
+assert "r4ci_complete_armed" "1" "$(grep -c 'WATCHER: armed' "$ROOT/f1-out")" "$(tail -3 "$ROOT/f1-out")" "a COMPLETE indented triplet arms — column-0 and indented forms are treated equally"
+kill "$(cat "$PSERV/watcher.pid" 2>/dev/null)" 2>/dev/null || true
+r4_arm_ci bad "$R4V|-|handle-v"
+assert "r4ci_incomplete_no_armed" "0" "$(grep -c 'WATCHER: armed' "$ROOT/f1-out")"
+assert_contains "r4ci_incomplete_loud" "incomplete watcher duty triplet in existing wrapper" "$(cat "$ROOT/f1-out")" "an INCOMPLETE indented triplet is caught by the completeness gate, naming the field states"
+# --- REPAIR-5 SYSTEMATIC duty-value legs (deny-set once per char; exact round-trip of a
+# space/Cyrillic path; refuse-leaves-no-artifacts; export-prefix grammar parity) ---
+# (5A) each deny-set char once: provision REFUSES rc!=0 naming the field, NO wrapper, no
+# env append, env stays sourceable. Values ride printf %b so escapes are literal bytes.
+r5_deny() {  # r5_deny <lbl> <bash-printf-escaped-value>
+  r4_mk
+  R5OUT=$(env -i PATH="$PATH" HOME="$HOME" bash "$PROV" provision "$PSERV" "$R4V" "$ROOT/r5-w.jsonl" "$(printf '%b' "$2")" test-chat 2>&1); R5RC=$?
+  assert "r5A_${1}_refused_rc" "2" "$R5RC" "$(printf '%s' "$R5OUT" | tail -1)"
+  assert_contains "r5A_${1}_named_field" "duty value for writer-handle" "$(printf '%s' "$R5OUT")" "the refuse names the offending field"
+  assert "r5A_${1}_nowrap" "1" "$([ -f "$PSERV/arm_watcher_wrapper.sh" ] && echo 0 || echo 1)" "refuse mutates nothing: no wrapper"
+  assert "r5A_${1}_no_pins" "0" "$(grep -c '^ARO_WATCH_' "$PSERV/campaign-chat.env" 2>/dev/null)" "refuse mutates nothing: no env duty-pin append"
+  assert "r5A_${1}_env_sourceable" "0" "$(bash -c ". '$PSERV/campaign-chat.env' >/dev/null 2>&1"; echo $?)" "served env stays byte-sourceable after the refuse"
+}
+r5_deny dq   'va"lue'
+r5_deny pipe 'va|lue'
+r5_deny dollar 'va$lue'
+r5_deny backtick 'va`lue'
+r5_deny backslash 'va\\lue'
+r5_deny cr   'va\rlue'
+r5_deny lf   'va\nlue'
+r5_deny sq   "va'lue"
+r5_deny tab  'va\tlue'
+# (5B) legit space/Cyrillic/unicode values PROVISION and round-trip EXACTLY: the sourced
+# env pin and the wrapper WATCHER_WATCHED field both carry the identical original string.
+r5_round() {  # r5_round <lbl> <jsonl-value> <handle-value>
+  r4_mk
+  R5OUT=$(bash "$PROV" provision "$PSERV" "$R4V" "$2" "$3" test-chat 2>&1); R5RC=$?
+  assert "r5B_${1}_rc0" "0" "$R5RC" "$(printf '%s' "$R5OUT" | tail -2)"
+  R5GOT=$(env -i bash -c ". '$PSERV/campaign-chat.env' >/dev/null 2>&1; printf '%s' \"\$ARO_WATCH_WRITER_JSONL\"")
+  assert "r5B_${1}_env_roundtrip" "$2" "$R5GOT" "sourced env pin carries the EXACT original value"
+  R5WW=$(grep -o 'WATCHER_WATCHED="[^"]*"' "$PSERV/arm_watcher_wrapper.sh" | head -1)
+  assert "r5B_${1}_wrapper_line" "WATCHER_WATCHED=\"$R4V|$2|$3\"" "$R5WW" "wrapper duty line carries the EXACT original values"
+}
+r5_round space "/tmp/my-trees/дерево-путь.jsonl" "term-händle"
+r5_round cyr    "/tmp/деревья/путь.jsonl" "handle-путь"
+r5_round uni    "/tmp/ünïcodé.jsonl" "händlé"
+# (5C) controller-side export-prefix classification parity: an EXISTING wrapper whose
+# duty line is export-prefixed (any leading indent, optional trailing continuation) is
+# classified by the SAME extraction grammar as the provisioner re-pin extractor: a
+# COMPLETE triplet is NOT refused as 'unparsable/multi-line' — it passes the
+# completeness gate and reaches the arm (the spawn fires; the export grammar itself
+# cannot exec — bash consumes the command word after an export assignment as a NAME
+# argument — so the arm's confirm window decides, honestly). An INCOMPLETE
+# export-prefixed triplet gets the loud wrapper-incomplete REFUSE, never an arm.
+r5_arm_exp() {  # r5_arm_exp <tag> <triplet> — export-prefixed wrapper, continuation form
+  f1prov_fixture
+  cat > "$PSERV/arm_watcher_wrapper.sh" <<WRAP
+#!/bin/bash
+  export WATCHER_WATCHED="$2" \
+  exec "$BIN/fake-bounded"
+WRAP
+  chmod 700 "$PSERV/arm_watcher_wrapper.sh"
+  printf '999999\n' > "$PSERV/watcher.pid"; printf '1766080860\n' > "$PSERV/watcher.started"
+  INSTR=$(instr_for r5x-$1)
+  S="$PSERV"; FXSTATE="$PDIR/state.db"
+  "$CC" "$PSERV" hash-pin >/dev/null 2>&1
+  f1_run
+}
+r5_arm_exp ok "$R4V|$ROOT/r4-writer.jsonl|handle-v"
+assert "r5C_exp_complete_no_incomplete_refuse" "0" "$(grep -c 'incomplete watcher duty triplet in existing wrapper' "$ROOT/f1-out")" "a COMPLETE export-prefixed triplet is classified by the SAME grammar (not 'unparsable/multi-line')"
+assert "r5C_exp_complete_spawn_fired" "1" "$(grep -cE 'WATCHER: (armed|arm REFUSED not-confirmed)' "$ROOT/f1-out")" "$(tail -3 "$ROOT/f1-out")" "the completeness gate PASSED the complete export-prefixed triplet — the arm reached the spawn/confirm window"
+assert "r5C_exp_complete_no_unparsable" "0" "$(grep -c 'wrapper-unparsable' "$ROOT/f1-out")" "no foreign-shape refusal for a parsable export-prefixed line"
+kill "$(cat "$PSERV/watcher.pid" 2>/dev/null)" 2>/dev/null || true
+r5_arm_exp bad "$R4V|-|handle-v"
+assert "r5C_exp_incomplete_no_armed" "0" "$(grep -c 'WATCHER: armed' "$ROOT/f1-out")"
+assert_contains "r5C_exp_incomplete_loud" "incomplete watcher duty triplet in existing wrapper" "$(cat "$ROOT/f1-out")" "an export-prefixed INCOMPLETE triplet is classified by the SAME completeness gate (parity), never armed"
+# --- REPAIR-6 (option B, operator-approved): STRICT IN-GRAMMAR duty validation ----------
+# (6A) TWIN EQUIVALENCE (MANDATORY, NON-VACUOUS): the controller and provisioner carry
+# duty validators whose duty_ok bodies must behave IDENTICALLY and match the approved
+# per-cell contract. Extraction is a VERBATIM byte-range capture (awk line-range from
+# `duty_ok() {` through the closing `}`) — NO de-indent, so the embedded multi-line
+# python payload keeps its exact bytes (the previous whitespace-stripping extraction
+# broke the payload's indentation -> IndentationError -> all-deny twins -> identical-but-
+# meaningless verdicts: the vacuous-leg bug class). A payload-integrity guard makes that
+# class a HARD leg FAIL; any extraction/sourcing/execution failure of EITHER twin is a
+# leg FAIL (ERR), never interpreted as a legitimate deny. The matrix runs the SAME 16
+# cells through BOTH twins: each twin must match the per-cell EXPECTED verdict AND the
+# twins must agree with each other. Mutation proofs inside the leg context (isolated
+# copies) show the machinery DETECTS: one allow-all twin (divergence), identical
+# all-deny twins (expected-check failure), originals still passing (restore).
+R6_PROV="$HERE/provision_served.sh"
+r6_extract_twin() {  # r6_extract_twin <src> <out> -> rc0 iff a non-empty duty_ok body was captured verbatim
+  awk '/duty_ok\(\) \{/{f=1} f{print} f&&/^[[:space:]]*\}[[:space:]]*$/{exit}' "$1" > "$2"
+  [ -s "$2" ] && return 0 || return 1
+}
+R6_TDIR="$ROOT/r6-twin"; mkdir -p "$R6_TDIR"
+r6_extract_twin "$CC" "$R6_TDIR/twin_controller.sh"; R6_CC_X=$?
+r6_extract_twin "$R6_PROV" "$R6_TDIR/twin_provisioner.sh"; R6_PROV_X=$?
+assert "r6A_twin_extraction_ok" "0" "$((R6_CC_X + R6_PROV_X))" "verbatim twin extraction succeeds in BOTH files (non-empty duty_ok body captured)"
+R6_GUARD_BAD=0
+for f in "$R6_TDIR/twin_controller.sh" "$R6_TDIR/twin_provisioner.sh"; do
+  if ! grep -q '^    v = base64' "$f" || grep -q '^v = base64' "$f"; then R6_GUARD_BAD=$((R6_GUARD_BAD+1)); fi
+done
+assert "r6A_twin_payload_intact" "0" "$R6_GUARD_BAD" "python payload bytes intact in BOTH extracted bodies ('^    v = base64' present, '^v = base64' absent — de-indent would be the vacuous all-deny leg)"
+r6_verdict() {  # r6_verdict <body-file> <raw-value> -> allow|deny|ERR (ERR = sourcing/execution failure — NEVER read as deny)
+  local body="$1" v="$2" rc
+  bash -n "$body" 2>/dev/null || { echo ERR; return; }
+  . "$body" 2>/dev/null || { echo ERR; return; }
+  duty_ok "$v" 2>/dev/null; rc=$?
+  if [ "$rc" -eq 0 ]; then echo allow; elif [ "$rc" -eq 1 ]; then echo deny; else echo ERR; fi
+}
+# 16-cell shared matrix; EXPECTED per the approved contract: the allowlist class over
+# Unicode letters/digits (+ / . _ ~ @ + , : % ( ) [ ]) — valid charset incl.
+# Cyrillic/unicode letters -> allow; space, ', ", |, $, backtick, backslash, CR, LF, tab,
+# EMPTY -> deny; '-' is the no-duty marker -> allow.
+R6_VALS=(
+  '/tmp/деревья-доказательство/сеанс-писатель.jsonl'   # 0 valid Cyrillic
+  '/tmp/ünïcode-писатель.jsonl'                        # 1 valid unicode letters
+  '/tmp/pl aces/w.jsonl'                               # 2 space
+  'val"ue'                                             # 3 double quote
+  "val'ue"                                             # 4 single quote
+  'va|lue'                                             # 5 pipe
+  'va$lue'                                             # 6 dollar
+  'va`lue'                                             # 7 backtick
+  'va\lue'                                             # 8 backslash
+  $'va\rlue'                                           # 9 CR
+  $'va\nlue'                                           # 10 LF
+  $'va\tlue'                                           # 11 tab
+  ''                                                   # 12 EMPTY (contract: DENY)
+  '-'                                                  # 13 no-duty marker
+  '/tmp/1234/refs.jsonl'                               # 14 plain valid
+  '/tmp/w"[0-9].jsonl'                                 # 15 quote bytes in class chars
+)
+R6_EXP=( allow allow deny deny deny deny deny deny deny deny deny deny deny allow allow deny )
+r6_matrix() {  # r6_matrix <body-file> -> "<i>:<verdict>" per cell
+  local body="$1" i
+  for i in "${!R6_VALS[@]}"; do echo "$i:$(r6_verdict "$body" "${R6_VALS[$i]}")"; done
+}
+R6_CC_M=$(r6_matrix "$R6_TDIR/twin_controller.sh")
+R6_PROV_M=$(r6_matrix "$R6_TDIR/twin_provisioner.sh")
+R6_CELL_FAIL=0
+R6_DIVERGE=0
+for i in "${!R6_VALS[@]}"; do
+  E="${R6_EXP[$i]}"
+  C="$(printf '%s\n' "$R6_CC_M" | sed -n "$((i+1))p" | cut -d: -f2)"
+  P="$(printf '%s\n' "$R6_PROV_M" | sed -n "$((i+1))p" | cut -d: -f2)"
+  [ "$C" = "$E" ] || { R6_CELL_FAIL=$((R6_CELL_FAIL+1)); echo "R6-CELL-MISMATCH controller cell$i: expected [$E] got [$C]"; }
+  [ "$P" = "$E" ] || { R6_CELL_FAIL=$((R6_CELL_FAIL+1)); echo "R6-CELL-MISMATCH provisioner cell$i: expected [$E] got [$P]"; }
+  [ "$C" = "$P" ] || { R6_DIVERGE=$((R6_DIVERGE+1)); echo "R6-TWIN-DIVERGENCE cell$i: controller [$C] vs provisioner [$P]"; }
+done
+assert "r6A_twin_matrix_contract" "0" "$R6_CELL_FAIL" "16-cell shared matrix: BOTH twins match the approved per-cell EXPECTED verdicts (Cyrillic/unicode/valid -> allow; space/quotes/pipe/dollar/backtick/backslash/CR/LF/tab/EMPTY -> deny; '-' -> allow); ERR = FAIL, never deny"
+assert "r6A_twins_agree" "0" "$R6_DIVERGE" "the twins give IDENTICAL verdicts on every cell"
+# --- MUTATION PROOFS (leg context; isolated copies — the real twins stay untouched) ---
+# M1: ONE twin mutated to allow-all -> the twins DIVERGE on a deny value (detected)
+sed 's/v is not None and re\.fullmatch(r"[^"]*", v)/True/' "$R6_TDIR/twin_controller.sh" > "$R6_TDIR/m1_controller.sh"
+M1_C="$( ( . "$R6_TDIR/m1_controller.sh" 2>/dev/null; duty_ok 'va|lue' >/dev/null 2>&1; echo $? ) )"
+M1_P="$( ( . "$R6_TDIR/twin_provisioner.sh" 2>/dev/null; duty_ok 'va|lue' >/dev/null 2>&1; echo $? ) )"
+assert "r6A_mut1_allow_all_diverges" "0" "$([ "$M1_C" != "$M1_P" ] && echo 0 || echo 1)" "mutating ONE twin to allow-all must be DETECTED as divergence (rc $M1_C vs $M1_P on 'va|lue')"
+# M2: BOTH twins mutated identically to all-deny -> they agree with each other but FAIL
+# the per-cell EXPECTED check (a valid value must be allow) — the vacuous-leg class
+# (identical-but-meaningless) is DETECTED.
+r6_mut_all_deny() { sed 's/v is not None and re\.fullmatch(r"[^"]*", v)/False/' "$1"; }
+r6_mut_all_deny "$R6_TDIR/twin_controller.sh" > "$R6_TDIR/m2_controller.sh"
+r6_mut_all_deny "$R6_TDIR/twin_provisioner.sh" > "$R6_TDIR/m2_provisioner.sh"
+M2_C="$( ( . "$R6_TDIR/m2_controller.sh" 2>/dev/null; duty_ok '/tmp/x.jsonl' >/dev/null 2>&1; echo $? ) )"
+M2_P="$( ( . "$R6_TDIR/m2_provisioner.sh" 2>/dev/null; duty_ok '/tmp/x.jsonl' >/dev/null 2>&1; echo $? ) )"
+assert "r6A_mut2_all_deny_vs_expected" "0" "$([ "$M2_C" -ne 0 ] && [ "$M2_P" -ne 0 ] && echo 0 || echo 1)" "identical all-deny twins must FAIL the per-cell expected comparison (cell0 valid value must be allow; got rc $M2_C/$M2_P)"
+# M3: the ORIGINALS still pass after the isolated mutation copies ran (restore proof)
+M3_C="$( ( . "$R6_TDIR/twin_controller.sh" 2>/dev/null; duty_ok '/tmp/1234/refs.jsonl' >/dev/null 2>&1; echo $? ) )"
+M3_P="$( ( . "$R6_TDIR/twin_provisioner.sh" 2>/dev/null; duty_ok '/tmp/1234/refs.jsonl' >/dev/null 2>&1; echo $? ) )"
+assert "r6A_mut3_restored_originals_pass" "0" "$([ "$M3_C" -eq 0 ] && [ "$M3_P" -eq 0 ] && echo 0 || echo 1)" "the un-mutated originals still ALLOW a valid value after the mutation copies ran (rc $M3_C/$M3_P)"
+# (6A2) the controller's PROVISION path itself agrees with its own twin: provision a
+# deny-byte value and a valid value and confirm rc 2 / rc 0 (provisioner-side verdicts
+# already covered by 5A/6B; this pins the CONSUMER side).
+# (6B) strict allowlist: SPACE is unrepresentable (repair-5 semantics REVERTED by the
+# operator directive); exotic-but-legal space-free values PROVISION and round-trip.
+r4_mk
+R6OUT=$(bash "$PROV" provision "$PSERV" "$R4V" "/tmp/my log.jsonl" "test-chat" test-chat 2>&1); R6RC=$?
+assert "r6B_space_refused_rc" "2" "$R6RC" "$(printf '%s' "$R6OUT" | tail -1)" "CRITICAL-1: space is unrepresentable in the duty grammar — refused"
+assert_contains "r6B_space_named" "duty value for writer-jsonl is unrepresentable in the duty grammar" "$(printf '%s' "$R6OUT")"
+assert "r6B_space_no_pins" "0" "$(grep -c '^ARO_WATCH_' "$PSERV/campaign-chat.env" 2>/dev/null)" "refusal precedes any served mutation"
+assert "r6B_space_nowrap" "1" "$([ -f "$PSERV/arm_watcher_wrapper.sh" ] && echo 0 || echo 1)"
+r4_mk
+R6OUT=$(bash "$PROV" provision "$PSERV" "$R4V" "/tmp/деревья/путь.jsonl" "händlé" test-chat 2>&1); R6RC=$?
+assert "r6B_cyrillic_rc0" "0" "$R6RC" "$(printf '%s' "$R6OUT" | tail -1)" "space-free Unicode stays LEGAL and round-trips"
+R6WW=$(grep -o 'WATCHER_WATCHED="[^"]*"' "$PSERV/arm_watcher_wrapper.sh" | head -1)
+assert "r6B_cyrillic_wrapper_line" "WATCHER_WATCHED=\"$R4V|/tmp/деревья/путь.jsonl|händlé\"" "$R6WW"
+# (6C) site 2 — hand-edited deny-byte ARO_WATCH_* pins never reach instantiation; the
+# refusal is LOUD (REFUSED/DEGRADED) and names the offending field.
+r6_pin_recon() {  # r6_pin_recon <tag> — pins (incl. one deny-byte jsonl) + stale pid, one reconcile
+  f1prov_fixture
+  printf "ARO_WATCH_RUN_TREE='%s'\n" "$R4V" >> "$PSERV/campaign-chat.env"
+  printf "ARO_WATCH_WRITER_JSONL='/tmp/w\"x.jsonl'\n" >> "$PSERV/campaign-chat.env"
+  printf "ARO_WATCH_WRITER_HANDLE='test-chat'\n" >> "$PSERV/campaign-chat.env"
+  printf '999999\n' > "$PSERV/watcher.pid"; printf '1766080860\n' > "$PSERV/watcher.started"
+  INSTR=$(instr_for r6p-$1)
+  S="$PSERV"; FXSTATE="$PDIR/state.db"
+  "$CC" "$PSERV" hash-pin >/dev/null 2>&1
+  f1_run
+}
+r6_pin_recon he
+assert "r6C_pin_no_instantiation" "0" "$([ -f "$PSERV/arm_watcher_wrapper.sh" ] && echo 1 || echo 0)" "hand-edited deny-byte pins must not instantiate a wrapper"
+assert "r6C_pin_loud" "1" "$(grep -cE 'REFUSED|DEGRADED' "$ROOT/f1-out")" "CRITICAL-2: the recovery-read refusal is loud (he_loud mirror)"
+assert_contains "r6C_pin_names_field" "ARO_WATCH_WRITER_JSONL pin is outside the duty grammar" "$(cat "$ROOT/f1-out")"
+assert "r6C_pin_no_armed" "0" "$(grep -c 'WATCHER: armed' "$ROOT/f1-out")"
+# (6D) site 3 — deny bytes inside an existing wrapper's WATCHER_WATCHED fields are caught
+# by the completeness gate with the named refusal, never armed.
+r6_wrap_recon() {  # r6_wrap_recon <tag> <triplet>
+  f1prov_fixture
+  cat > "$PSERV/arm_watcher_wrapper.sh" <<WRAP
+#!/bin/bash
+WATCHER_WATCHED="$2" \
+exec "$BIN/fake-bounded"
+WRAP
+  chmod 700 "$PSERV/arm_watcher_wrapper.sh"
+  printf '999999\n' > "$PSERV/watcher.pid"; printf '1766080860\n' > "$PSERV/watcher.started"
+  INSTR=$(instr_for r6w-$1)
+  S="$PSERV"; FXSTATE="$PDIR/state.db"
+  "$CC" "$PSERV" hash-pin >/dev/null 2>&1
+  f1_run
+}
+r6_wrap_recon deny "$R4V|/tmp/w x.jsonl|handle-v"
+assert "r6D_wrapdeny_no_armed" "0" "$(grep -c 'WATCHER: armed' "$ROOT/f1-out")"
+assert_contains "r6D_wrapdeny_loud" "incomplete watcher duty triplet in existing wrapper" "$(cat "$ROOT/f1-out")" "deny bytes inside wrapper fields are caught by the completeness gate"
+assert_contains "r6D_wrapdeny_deny_state" "state deny = a field byte is outside the duty grammar" "$(cat "$ROOT/f1-out")"
+r6_wrap_recon ok "$R4V|/tmp/w-x.jsonl|handle-v"
+assert "r6D_wrapok_armed_or_window" "1" "$(grep -cE 'WATCHER: (armed|arm REFUSED not-confirmed)' "$ROOT/f1-out")" "$(tail -3 "$ROOT/f1-out")" "an in-grammar wrapper still passes the gate (no over-refusal)"
+kill "$(cat "$PSERV/watcher.pid" 2>/dev/null)" 2>/dev/null || true
 echo
 echo "SUMMARY: PASS=$PASS FAIL=$FAIL SKIP=$SKIP"
 [ "$FAIL" -eq 0 ]
